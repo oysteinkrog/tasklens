@@ -593,6 +593,7 @@ impl Render for HostsEditor {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8. * s))
+                .child(div().w(px(LEAD_W * s)).flex_none())
                 .child(
                     TlTextInput::new(SharedString::from("HostAddName"), &self.add_name)
                         .size(TlInputSize::Sm)
