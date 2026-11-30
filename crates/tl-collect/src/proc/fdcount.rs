@@ -103,9 +103,12 @@ mod tests {
             .spawn()
             .expect("spawn sleep");
         let pid = child.id();
-        let comm = format!("/proc/{pid}/comm");
-        for _ in 0..200 {
-            if std::fs::read_to_string(&comm).is_ok_and(|c| c.trim_end() == "sleep") {
+        // Wait until `sleep` is in its nanosleep. Its name reads "sleep" as soon as exec starts,
+        // but the dynamic loader then still opens and closes the libraries, so an fd can come
+        // and go between the two counts below.
+        let wchan = format!("/proc/{pid}/wchan");
+        for _ in 0..400 {
+            if std::fs::read_to_string(&wchan).is_ok_and(|w| w.contains("nanosleep")) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));

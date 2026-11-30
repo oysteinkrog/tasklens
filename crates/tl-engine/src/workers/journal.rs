@@ -1008,9 +1008,32 @@ mod tests {
     fn fake_journalctl(name: &str, body: &str) -> PathBuf {
         let dir = scratch(name);
         let path = dir.join("journalctl");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ -n \"$FAKE_PROBE\" ] && exit 0\n{body}\n"),
+        )
+        .expect("write script");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        wait_executable(&path);
         dir
+    }
+
+    /// Runs the new script once in probe mode until exec stops failing with ETXTBSY. Another
+    /// test thread that forks while the script is still open for writing holds a copy of that
+    /// fd until its child execs, and exec of a file open for writing fails. Once one probe
+    /// runs, no such fd is left, so the test's own run cannot hit it.
+    fn wait_executable(path: &Path) {
+        const ETXTBSY: i32 = 26;
+        for _ in 0..200 {
+            match std::process::Command::new(path).env("FAKE_PROBE", "1").status() {
+                Ok(_) => return,
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("probe {}: {e}", path.display()),
+            }
+        }
+        panic!("{} stayed busy", path.display());
     }
 
     /// `dir` first on `PATH`, then the system directories for `sleep` and friends.
