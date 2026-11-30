@@ -35,6 +35,9 @@ use tl_ui_kit::components::switch::TlSwitch;
 
 const NAME_W: f32 = 140.0;
 const TARGET_W: f32 = 220.0;
+/// The first column: the On switch of a remote row, "This PC" in the local row. One width, so
+/// the name fields line up.
+const LEAD_W: f32 = 64.0;
 
 pub fn page(host: &HostContext, cx: &mut App) -> PageBuilder {
     let mut page = PageBuilder::new(host, PageId::Hosts);
@@ -437,8 +440,8 @@ impl HostsEditor {
 }
 
 impl HostsEditor {
-    /// This PC's row: its name field, labelled "This PC" where a remote row has its ssh
-    /// destination. It has no switch and cannot move or be removed.
+    /// This PC's row: "This PC" where a remote row has its switch, then the name field. It has
+    /// no ssh destination and cannot be turned off, moved or removed.
     fn local_row(
         &self,
         theme: &tl_ui_base::theme::TlTheme,
@@ -447,7 +450,8 @@ impl HostsEditor {
     ) -> gpui_kit::Div {
         let s = m.ui_scale;
         let mut label = div()
-            .w(px(TARGET_W * s))
+            .w(px(LEAD_W * s))
+            .flex_none()
             .text_color(theme.text_secondary)
             .child(tr(cx, "settings-hosts-local"));
         *label.text_style() = t_sm(m);
@@ -457,6 +461,7 @@ impl HostsEditor {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8. * s))
+                .child(label)
                 .child(
                     TlTextInput::new(SharedString::from("HostLocalName"), &self.local)
                         .size(TlInputSize::Sm)
@@ -464,8 +469,7 @@ impl HostsEditor {
                         .placeholder(self.local_placeholder.clone())
                         .invalid(self.local_error.is_some())
                         .aria_label(tr(cx, "settings-hosts-name")),
-                )
-                .child(label),
+                ),
         );
         if let Some(why) = &self.local_error {
             let mut el = div().text_color(theme.status.danger).child(why.clone());
@@ -532,10 +536,12 @@ impl Render for HostsEditor {
                     .items_center()
                     .gap(px(8. * s))
                     .child(
-                        TlSwitch::new(SharedString::from(format!("HostOn{i}")))
-                            .checked(row.on)
-                            .label(tr(cx, "settings-hosts-enabled"))
-                            .on_change(move |on, _, cx| hosts_edit::set_enabled(i, on, cx)),
+                        div().w(px(LEAD_W * s)).flex_none().child(
+                            TlSwitch::new(SharedString::from(format!("HostOn{i}")))
+                                .checked(row.on)
+                                .label(tr(cx, "settings-hosts-enabled"))
+                                .on_change(move |on, _, cx| hosts_edit::set_enabled(i, on, cx)),
+                        ),
                     )
                     .child(
                         TlTextInput::new(SharedString::from(format!("HostName{i}")), &row.name)
