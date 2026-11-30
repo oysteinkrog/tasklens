@@ -242,7 +242,10 @@ pub struct HostRegistry {
     synced: Option<Vec<HostEntry>>,
     /// Remote contexts made so far; spaces their action ids apart.
     made: u64,
-    local_name: Option<Arc<str>>,
+    /// The kernel's host name, read once.
+    kernel_name: Option<Arc<str>>,
+    /// The local host's tab name at the last sync.
+    synced_local: Option<Arc<str>>,
 }
 
 impl Global for HostRegistry {}
@@ -257,10 +260,23 @@ fn read_local_name() -> Arc<str> {
 }
 
 impl HostRegistry {
-    /// The local host's tab name: this PC's host name, read once.
-    pub fn local_name(cx: &mut App) -> Arc<str> {
+    /// This PC's host name from the kernel, read once. The local host's tab shows it while
+    /// `[local] name` is empty.
+    pub fn kernel_name(cx: &mut App) -> Arc<str> {
         let reg = cx.default_global::<HostRegistry>();
-        Arc::clone(reg.local_name.get_or_insert_with(read_local_name))
+        Arc::clone(reg.kernel_name.get_or_insert_with(read_local_name))
+    }
+
+    /// The local host's tab name: `[local] name` from Settings > Machines, else this PC's host
+    /// name.
+    pub fn local_name(cx: &mut App) -> Arc<str> {
+        if cx.has_global::<TlSettings>() {
+            let name = TlSettings::settings(cx).local.name.trim();
+            if !name.is_empty() {
+                return Arc::from(name);
+            }
+        }
+        Self::kernel_name(cx)
     }
 
     /// Every host tab, the local host first.
@@ -300,8 +316,17 @@ impl HostRegistry {
     /// Makes the remote hosts match the enabled `[[hosts]]` entries: keeps a host whose client
     /// is unchanged, builds a context for a new entry or one whose client was replaced, and
     /// stops the hosts that are gone. An entry the host manager refuses is logged and left out.
-    /// Returns true when the list of hosts changed.
+    /// Returns true when the list of hosts or the local host's name changed.
     pub fn sync(cx: &mut App) -> bool {
+        let local = Self::local_name(cx);
+        let reg = cx.default_global::<HostRegistry>();
+        let local_changed = reg.synced_local.as_ref().is_some_and(|old| *old != local);
+        reg.synced_local = Some(local);
+        Self::sync_remote(cx) || local_changed
+    }
+
+    /// The remote part of [`Self::sync`].
+    fn sync_remote(cx: &mut App) -> bool {
         let wanted: Vec<HostEntry> = if cx.has_global::<TlSettings>() {
             TlSettings::settings(cx)
                 .hosts

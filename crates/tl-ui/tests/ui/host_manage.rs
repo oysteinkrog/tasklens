@@ -215,7 +215,7 @@ fn settings_hosts_add_edit_remove_update_settings_and_tabs(cx: &mut TestAppConte
     });
     assert_eq!(
         editor.read_with(&svcx, |e, _| e.add_error()).as_deref(),
-        Some("The host needs a name.")
+        Some("The machine needs a name.")
     );
     assert_eq!(rig.entries().len(), 1);
     editor.update_in(&mut svcx, |e, window, cx| {
@@ -224,7 +224,7 @@ fn settings_hosts_add_edit_remove_update_settings_and_tabs(cx: &mut TestAppConte
     });
     assert_eq!(
         editor.read_with(&svcx, |e, _| e.add_error()).as_deref(),
-        Some("Another host already has this name.")
+        Some("Another machine already has this name.")
     );
     editor.update_in(&mut svcx, |e, window, cx| {
         e.type_add("lab", " me@lab ", window, cx);
@@ -259,7 +259,7 @@ fn settings_hosts_add_edit_remove_update_settings_and_tabs(cx: &mut TestAppConte
     });
     assert_eq!(
         editor.read_with(&svcx, |e, _| e.row_error(1)).as_deref(),
-        Some("The host needs a name.")
+        Some("The machine needs a name.")
     );
     assert_eq!(rig.entries()[1].0, "lab");
     editor.update_in(&mut svcx, |e, window, cx| {
@@ -307,6 +307,65 @@ fn settings_hosts_add_edit_remove_update_settings_and_tabs(cx: &mut TestAppConte
     assert_eq!(rig.entries(), [("home".into(), "me@home".into(), true)]);
     assert_eq!(rig.host_count(), 2);
     assert_eq!(editor.read_with(&svcx, |e, _| e.row_count()), 1);
+}
+
+/// This PC is the first row of Settings > Machines: its name renames the first tab, a name a
+/// remote host uses is refused, and an empty name goes back to the kernel's host name.
+#[gpui_kit::test]
+fn settings_machines_renames_this_pc(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["home"]);
+    let kernel = rig.tab_names()[0].clone();
+    let (editor, mut svcx) = rig.open_settings(cx);
+    assert_eq!(
+        editor.read_with(&svcx, |e, cx| e.local_text(cx)),
+        "",
+        "an empty field while the host name is used"
+    );
+
+    // A name a remote host already has writes nothing.
+    editor.update_in(&mut svcx, |e, window, cx| {
+        e.type_local("Home", window, cx);
+        e.commit_local(cx);
+    });
+    assert_eq!(
+        editor.read_with(&svcx, |e, _| e.local_error()).as_deref(),
+        Some("Another machine already has this name.")
+    );
+    assert_eq!(rig.tab_names()[0], kernel);
+
+    // A new name goes to `[local] name` and the first tab, with no restart.
+    editor.update_in(&mut svcx, |e, window, cx| {
+        e.type_local(" Workstation ", window, cx);
+        e.commit_local(cx);
+    });
+    draw(&mut svcx);
+    rig.draw();
+    assert_eq!(editor.read_with(&svcx, |e, _| e.local_error()), None);
+    assert_eq!(
+        svcx.update(|_, cx| TlSettings::settings(cx).local.name.clone()),
+        "Workstation"
+    );
+    assert_eq!(rig.tab_names(), ["Workstation", "home"]);
+
+    // A remote host cannot take this PC's new name.
+    editor.update_in(&mut svcx, |e, window, cx| {
+        e.type_add("workstation", "me@ws", window, cx);
+        e.add(cx);
+    });
+    assert_eq!(
+        editor.read_with(&svcx, |e, _| e.add_error()).as_deref(),
+        Some("Another machine already has this name.")
+    );
+
+    // An empty name goes back to the kernel's host name.
+    editor.update_in(&mut svcx, |e, window, cx| {
+        e.type_local("", window, cx);
+        e.commit_local(cx);
+    });
+    draw(&mut svcx);
+    rig.draw();
+    assert_eq!(rig.tab_names()[0], kernel);
+    assert!(svcx.update(|_, cx| TlSettings::settings(cx).local.name.is_empty()));
 }
 
 /// Closing Settings and opening it again builds a new editor whose Enter still applies a rename.

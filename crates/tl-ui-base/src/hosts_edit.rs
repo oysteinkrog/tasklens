@@ -5,7 +5,7 @@
 //! window watches the settings and adds, removes or renames the tabs without a restart.
 
 use gpui_kit::App;
-use tl_ui_settings::settings::{HostEntry, HostError, check_hosts};
+use tl_ui_settings::settings::{HostEntry, HostError, LocalHostSettings, check_hosts};
 
 use crate::host::HostRegistry;
 use crate::settings_global::TlSettings;
@@ -26,6 +26,32 @@ fn problem(list: &[HostEntry], at: usize, cx: &mut App) -> Option<HostError> {
 
 fn write(list: Vec<HostEntry>, cx: &mut App) {
     TlSettings::update(cx, |d| d.settings.hosts = list);
+}
+
+/// Sets this PC's tab name (`[local] name`). An empty name goes back to the kernel's host
+/// name. A name that a remote host already uses, or one with a control character, writes
+/// nothing.
+pub fn rename_local(name: &str, cx: &mut App) -> Result<(), HostError> {
+    let name = name.trim();
+    let local = LocalHostSettings {
+        name: name.to_owned(),
+    };
+    local.validate()?;
+    let key = if name.is_empty() {
+        HostRegistry::kernel_name(cx).trim().to_lowercase()
+    } else {
+        name.to_lowercase()
+    };
+    if hosts(cx).iter().any(|h| h.name.trim().to_lowercase() == key) {
+        return Err(HostError::DuplicateName);
+    }
+    TlSettings::update(cx, |d| d.settings.local = local);
+    Ok(())
+}
+
+/// The name typed for this PC in `[local] name`; empty while the kernel's host name is used.
+pub fn local_setting(cx: &App) -> String {
+    TlSettings::settings(cx).local.name.clone()
 }
 
 /// Appends a new, enabled host. The name and target are stored without spaces at the ends.

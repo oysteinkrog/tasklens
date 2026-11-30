@@ -31,6 +31,9 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// The key `Settings::clamp` reports when it drops an invalid `[[hosts]]` entry.
 pub const HOSTS_KEY: &str = "hosts";
 
+/// The key `Settings::clamp` reports when it clears an invalid `[local]` name.
+pub const LOCAL_KEY: &str = "local.name";
+
 /// `general.language` values in table (a) order. `"system"` follows the desktop locale.
 pub const LANGUAGES: [&str; 12] = [
     "system", "en-US", "de-DE", "es-ES", "fr-FR", "ja-JP", "ko-KR", "pt-BR", "ru-RU", "uk-UA",
@@ -1592,6 +1595,24 @@ pub struct DebugSettings {
     pub show_fps: bool,
 }
 
+/// `[local]`: this PC's entry in Settings > Machines.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalHostSettings {
+    /// This PC's tab name. Empty means the kernel's host name.
+    pub name: String,
+}
+
+impl LocalHostSettings {
+    /// Checks the name: it may be empty, but it cannot hold a control character.
+    pub fn validate(&self) -> Result<(), HostError> {
+        if self.name.chars().any(char::is_control) {
+            return Err(HostError::ControlChar);
+        }
+        Ok(())
+    }
+}
+
 /// One `[[hosts]]` entry: a remote PC the window reaches over ssh (UI-SHL-008). Its place in
 /// the list is its tab order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1641,7 +1662,7 @@ impl HostError {
             Self::ControlChar => "the name or destination has a control character",
             Self::TargetIsOption => "the ssh destination starts with a dash",
             Self::TargetHasSpace => "the ssh destination has a space",
-            Self::DuplicateName => "another host has the same name",
+            Self::DuplicateName => "another machine has the same name",
         }
     }
 }
@@ -1650,12 +1671,12 @@ impl HostError {
 impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::EmptyName => "The host needs a name.",
-            Self::EmptyTarget => "The host needs an ssh destination, such as user@host.",
+            Self::EmptyName => "The machine needs a name.",
+            Self::EmptyTarget => "The machine needs an ssh destination, such as user@host.",
             Self::ControlChar => "The name and the ssh destination cannot hold control characters.",
             Self::TargetIsOption => "The ssh destination cannot start with a dash.",
             Self::TargetHasSpace => "The ssh destination cannot hold a space.",
-            Self::DuplicateName => "Another host already has this name.",
+            Self::DuplicateName => "Another machine already has this name.",
         })
     }
 }
@@ -1736,6 +1757,8 @@ pub struct Settings {
     pub services: ServicesSettings,
     pub lowmem: LowmemSettings,
     pub debug: DebugSettings,
+    /// `[local]`: this PC's name in the host tabs and Settings > Machines.
+    pub local: LocalHostSettings,
     /// `[[hosts]]`: the remote PCs, in tab order (ADR-018, UI-SHL-008). The local host is
     /// implicit and always first, so it is never listed here.
     pub hosts: Vec<HostEntry>,
@@ -1766,6 +1789,7 @@ impl Default for Settings {
             services: ServicesSettings::default(),
             lowmem: LowmemSettings::default(),
             debug: DebugSettings::default(),
+            local: LocalHostSettings::default(),
             hosts: Vec::new(),
         }
     }
@@ -2372,6 +2396,11 @@ impl Settings {
         let pages = crate::layout_pages::convert_old_page_settings(&mut self.performance);
         if boxes || pages {
             c.push(LAYOUTS_CONVERTED_KEY);
+        }
+        // `[local]`: a name with a control character falls back to the kernel's host name.
+        if self.local.validate().is_err() {
+            self.local.name.clear();
+            c.push(LOCAL_KEY);
         }
         // `[[hosts]]`: an invalid entry is dropped, the others keep their order. The local
         // host's name is not known here, so a clash with it is the host manager's check.
@@ -3118,10 +3147,27 @@ mod tests {
         assert_eq!(s.hosts, vec![host("a", "b")]);
     }
 
+    /// `[local]` round trips, is left out of the file while empty, and a name with a control
+    /// character is cleared on load.
+    #[test]
+    fn local_name_round_trips_and_clamps() {
+        let mut s = Settings::default();
+        assert!(s.local.name.is_empty());
+        s.local.name = "Workstation".into();
+        let text = toml::to_string(&s).expect("serializes");
+        assert!(text.contains("[local]"), "{text}");
+        let (back, changed) = load_toml(&text);
+        assert_eq!(back.local.name, "Workstation");
+        assert!(changed.is_empty());
+        let (bad, changed) = load_toml("[local]\nname = \"a\\u0007b\"\n");
+        assert!(bad.local.name.is_empty());
+        assert!(changed.contains(&LOCAL_KEY), "{changed:?}");
+    }
+
     /// q4x76.28: a host error reads as a plain sentence, not as Debug text.
     #[test]
     fn host_error_display_is_plain() {
-        assert_eq!(HostError::EmptyName.to_string(), "The host needs a name.");
+        assert_eq!(HostError::EmptyName.to_string(), "The machine needs a name.");
         for e in [
             HostError::EmptyName,
             HostError::EmptyTarget,

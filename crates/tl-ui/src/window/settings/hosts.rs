@@ -1,6 +1,8 @@
-//! Settings window, Hosts page (UI-SHL-008, ADR-018 "Remote transport", tasklens-q4x76.28).
+//! Settings window, Machines page (UI-SHL-008, ADR-018 "Remote transport", tasklens-q4x76.28).
 //!
-//! One row per `[[hosts]]` entry: On switch, name, ssh destination, "Test connection", Move up,
+//! The first row is this PC: a name field only. Its name goes to `[local] name`, and an empty
+//! field shows the kernel's host name as its placeholder and uses it. Then one row per
+//! `[[hosts]]` entry: On switch, name, ssh destination, "Test connection", Move up,
 //! Move down and Remove. Under the rows, a form adds a host. Enter or leaving a field applies a
 //! change to the row's name or destination; a value that is not valid shows its reason under
 //! the row and writes nothing. Every write goes through [`tl_ui_base::hosts_edit`], and the main
@@ -20,7 +22,7 @@ use tl_ui_settings::settings::HostEntry;
 
 use super::{PageBuilder, PageId};
 use tl_ui_base::app_env::AppEnv;
-use tl_ui_base::host::HostContext;
+use tl_ui_base::host::{HostContext, HostRegistry};
 use tl_ui_base::hosts_edit;
 use tl_ui_base::i18n::{tr, tr_args};
 use tl_ui_base::selector::TlSelector;
@@ -93,8 +95,16 @@ struct Row {
     _subs: Vec<Subscription>,
 }
 
-/// The rows of Settings > Hosts and the add form.
+/// The rows of Settings > Machines and the add form.
 pub struct HostsEditor {
+    /// This PC's name field.
+    local: Entity<InputState>,
+    /// The `[local] name` the field last showed or wrote.
+    local_synced: Option<String>,
+    /// Why the last change of this PC's name was not applied.
+    local_error: Option<SharedString>,
+    /// The kernel's host name, shown in the empty name field.
+    local_placeholder: SharedString,
     rows: Vec<Row>,
     add_name: Entity<InputState>,
     add_target: Entity<InputState>,
@@ -108,7 +118,16 @@ impl HostsEditor {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let add_name = cx.new(|cx| InputState::new(window, cx));
         let add_target = cx.new(|cx| InputState::new(window, cx));
+        let local = cx.new(|cx| InputState::new(window, cx));
         let mut subs = vec![cx.observe_global::<TlSettings>(|_, cx| cx.notify())];
+        // Enter or leaving this PC's name field applies the name.
+        subs.push(
+            cx.subscribe_in(&local, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_local(cx);
+                }
+            }),
+        );
         // Enter in the add form adds the host.
         for input in [&add_name, &add_target] {
             subs.push(
@@ -120,6 +139,10 @@ impl HostsEditor {
             );
         }
         Self {
+            local,
+            local_synced: None,
+            local_error: None,
+            local_placeholder: SharedString::default(),
             rows: Vec::new(),
             add_name,
             add_target,
@@ -132,6 +155,14 @@ impl HostsEditor {
     /// Makes the rows match `[[hosts]]`. A row whose entry changed from outside takes the new
     /// text; a row whose entry is the same keeps what is typed in it.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let local = hosts_edit::local_setting(cx);
+        if self.local_synced.as_ref() != Some(&local) {
+            self.local_placeholder = HostRegistry::kernel_name(cx).to_string().into();
+            let text = local.clone();
+            self.local.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.local_synced = Some(local);
+            self.local_error = None;
+        }
         let list = hosts_edit::hosts(cx);
         self.rows.truncate(list.len());
         for (i, entry) in list.iter().enumerate() {
@@ -192,6 +223,19 @@ impl HostsEditor {
             test_gen: 0,
             _subs: subs,
         }
+    }
+
+    /// Applies the name typed for this PC.
+    pub fn commit_local(&mut self, cx: &mut Context<Self>) {
+        let name = self.local.read(cx).value().to_string();
+        if Some(name.trim()) == self.local_synced.as_deref() {
+            self.local_error = None;
+            return;
+        }
+        self.local_error = hosts_edit::rename_local(&name, cx)
+            .err()
+            .map(|why| SharedString::from(why.to_string()));
+        cx.notify();
     }
 
     /// Applies the name and destination typed in row `index`.
@@ -343,6 +387,21 @@ impl HostsEditor {
         hosts_edit::set_enabled(index, on, cx);
     }
 
+    /// Types `text` in this PC's name field.
+    pub fn type_local(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.local.clone();
+        input.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+    }
+
+    /// The text of this PC's name field.
+    pub fn local_text(&self, cx: &App) -> String {
+        self.local.read(cx).value().to_string()
+    }
+
+    pub fn local_error(&self) -> Option<SharedString> {
+        self.local_error.clone()
+    }
+
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }
@@ -377,6 +436,46 @@ impl HostsEditor {
     }
 }
 
+impl HostsEditor {
+    /// This PC's row: its name field, labelled "This PC" where a remote row has its ssh
+    /// destination. It has no switch and cannot move or be removed.
+    fn local_row(
+        &self,
+        theme: &tl_ui_base::theme::TlTheme,
+        m: &tl_ui_base::theme::UiMetrics,
+        cx: &App,
+    ) -> gpui_kit::Div {
+        let s = m.ui_scale;
+        let mut label = div()
+            .w(px(TARGET_W * s))
+            .text_color(theme.text_secondary)
+            .child(tr(cx, "settings-hosts-local"));
+        *label.text_style() = t_sm(m);
+        let mut row = div().flex().flex_col().gap(px(4. * s)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8. * s))
+                .child(
+                    TlTextInput::new(SharedString::from("HostLocalName"), &self.local)
+                        .size(TlInputSize::Sm)
+                        .width(px(NAME_W * s))
+                        .placeholder(self.local_placeholder.clone())
+                        .invalid(self.local_error.is_some())
+                        .aria_label(tr(cx, "settings-hosts-name")),
+                )
+                .child(label),
+        );
+        if let Some(why) = &self.local_error {
+            let mut el = div().text_color(theme.status.danger).child(why.clone());
+            *el.text_style() = t_sm(m);
+            row = row.child(el);
+        }
+        row
+    }
+}
+
 impl Render for HostsEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(window, cx);
@@ -395,6 +494,7 @@ impl Render for HostsEditor {
             .flex_col()
             .gap(px(8. * s))
             .w_full();
+        list = list.child(self.local_row(&theme, &m, cx));
         if self.rows.is_empty() {
             let mut empty = div()
                 .text_color(theme.text_secondary)
