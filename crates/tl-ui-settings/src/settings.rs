@@ -43,17 +43,18 @@ pub const LANGUAGES: [&str; 12] = [
 /// The Refresh menu choices for `processes.interval_ms`.
 pub const PROCESS_INTERVAL_MENU_MS: [u32; 6] = [250, 500, 1000, 2000, 5000, 10000];
 
-/// `general.start_tab` (R-024). `LastUsed` opens `state.toml` `last_tab`.
+/// `general.start_tab` (R-024). `LastUsed`, the default since 1.6.6 (owner request
+/// 2026-12-03), opens `state.toml` `last_tab` on the `last_host` machine.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartTab {
-    #[default]
     Processes,
     Performance,
     Services,
     Startup,
     Connections,
     Information,
+    #[default]
     LastUsed,
 }
 
@@ -388,7 +389,7 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
-            start_tab: StartTab::Processes,
+            start_tab: StartTab::LastUsed,
             language: "system".to_owned(),
         }
     }
@@ -1513,13 +1514,25 @@ pub struct WindowSettings {
     pub always_on_top: bool,
 }
 
-/// `[tray]` (P3).
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+/// `[tray]` (P3). All three are on by default since 1.6.6 (owner request 2026-12-03): tasklens
+/// lives in the tray, and Close and Minimize hide the window there instead of leaving a
+/// taskbar entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TraySettings {
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
     pub always_show: bool,
+}
+
+impl Default for TraySettings {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            minimize_to_tray: true,
+            always_show: true,
+        }
+    }
 }
 
 /// `[startup]`.
@@ -1827,12 +1840,16 @@ impl Default for WindowState {
 pub struct TabsState {
     /// Opened at start when `general.start_tab = "last_used"`.
     pub last_tab: Tab,
+    /// The machine tab shown last: a `[[hosts]]` name, or empty for this PC. Shown at start
+    /// when `general.start_tab = "last_used"` and the machine is still in the list.
+    pub last_host: String,
 }
 
 impl Default for TabsState {
     fn default() -> Self {
         Self {
             last_tab: Tab::Processes,
+            last_host: String::new(),
         }
     }
 }
@@ -2501,7 +2518,7 @@ mod tests {
     fn defaults_general_to_properties() {
         let s = Settings::default();
 
-        assert_eq!(s.general.start_tab, StartTab::Processes);
+        assert_eq!(s.general.start_tab, StartTab::LastUsed);
         assert_eq!(s.general.language, "system");
 
         assert_eq!(s.theme.active, "Default Dark");
@@ -2661,9 +2678,9 @@ mod tests {
         assert!(!s.window.close_with_esc);
         assert!(!s.window.always_on_top);
 
-        assert!(!s.tray.close_to_tray);
-        assert!(!s.tray.minimize_to_tray);
-        assert!(!s.tray.always_show);
+        assert!(s.tray.close_to_tray);
+        assert!(s.tray.minimize_to_tray);
+        assert!(s.tray.always_show);
 
         assert!(!s.startup.start_at_login);
         assert!(!s.startup.start_minimized);
@@ -2732,6 +2749,7 @@ mod tests {
             }
         );
         assert_eq!(s.tabs.last_tab, Tab::Processes);
+        assert_eq!(s.tabs.last_host, "");
         assert!(!s.processes.history_mode);
         let g = &s.processes.group_expanded;
         assert!(g.apps && g.background && g.system);

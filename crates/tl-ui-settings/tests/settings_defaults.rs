@@ -8,7 +8,7 @@ use tl_ui_settings::settings::{ColumnTables, Settings, UiState};
 const SETTINGS_TOML: &str = r#"schema_version = 1
 
 [general]
-start_tab = "processes"        # processes | performance | services | startup | connections | information | last_used
+start_tab = "last_used"        # processes | performance | services | startup | connections | information | last_used
 language = "system"            # system | en-US | de-DE | es-ES | fr-FR | ja-JP | ko-KR | pt-BR | ru-RU | uk-UA | zh-CN | nb-NO
 
 [theme]
@@ -115,9 +115,9 @@ close_with_esc = false
 always_on_top = false
 
 [tray]                          # P3
-close_to_tray = false
-minimize_to_tray = false
-always_show = false
+close_to_tray = true
+minimize_to_tray = true
+always_show = true
 
 [startup]
 start_at_login = false
@@ -154,6 +154,7 @@ maximized = false
 
 [tabs]
 last_tab = "processes"
+last_host = ""
 
 [processes]
 history_mode = false

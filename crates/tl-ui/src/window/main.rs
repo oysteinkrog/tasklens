@@ -887,7 +887,7 @@ fn main_handle(cx: &mut App) -> Option<WindowHandle<Root>> {
 /// `general.start_tab`, then activates it.
 pub fn reopen_main_window(cx: &mut App) {
     let tab = TlSettings::state(cx).tabs.last_tab;
-    let handle = match open_main_window_on(tab, cx) {
+    let handle = match open_main_window_with(tab, true, cx) {
         Ok(handle) => handle,
         Err(err) => {
             error!(target: "tasklens::ui", %err, "could not reopen the main window");
@@ -975,6 +975,19 @@ pub fn start_tab(cx: &App) -> Tab {
     } else {
         built.first().copied().unwrap_or(tab)
     }
+}
+
+/// The index of the remote host tab called `name`, compared without regard to case as the
+/// Machines list does. Index 0, this PC, never matches: an empty `name` means this PC.
+fn host_index_named<'a>(names: impl Iterator<Item = &'a str>, name: &str) -> Option<usize> {
+    if name.is_empty() {
+        return None;
+    }
+    names
+        .enumerate()
+        .skip(1)
+        .find(|(_, n)| n.to_lowercase() == name.to_lowercase())
+        .map(|(ix, _)| ix)
 }
 
 /// The restored window bounds: the saved size, at least 800 × 500, never a display or position
@@ -1085,11 +1098,28 @@ pub fn main_window_options(cx: &App) -> WindowOptions {
 /// GPUI error, which on Linux includes a renderer failure.
 pub fn open_main_window(cx: &mut App) -> gpui_kit::Result<WindowHandle<Root>> {
     let start = start_tab(cx);
-    open_main_window_on(start, cx)
+    open_main_window_with(start, start_on_last_host(cx), cx)
 }
 
-/// [`open_main_window`] on `start`. E20-A1's reopen path passes `UiState.tabs.last_tab`.
+/// The window opens on `UiState.tabs.last_host` at start: no `--tab`, and `general.start_tab`
+/// is `last_used`.
+fn start_on_last_host(cx: &App) -> bool {
+    cx.try_global::<StartOptions>().and_then(|s| s.tab).is_none()
+        && TlSettings::settings(cx).general.start_tab == StartTab::LastUsed
+}
+
+/// [`open_main_window`] on `start`, on this PC.
 pub fn open_main_window_on(start: Tab, cx: &mut App) -> gpui_kit::Result<WindowHandle<Root>> {
+    open_main_window_with(start, false, cx)
+}
+
+/// Opens the main window on `start`. `last_host` shows `UiState.tabs.last_host` when that
+/// machine is still in the list. E20-A1's reopen path passes `UiState.tabs.last_tab` and true.
+pub fn open_main_window_with(
+    start: Tab,
+    last_host: bool,
+    cx: &mut App,
+) -> gpui_kit::Result<WindowHandle<Root>> {
     let built = built_tabs(cx);
     let start = if built.contains(&start) {
         start
@@ -1101,7 +1131,13 @@ pub fn open_main_window_on(start: Tab, cx: &mut App) -> gpui_kit::Result<WindowH
     install_shell_api(cx);
     let options = main_window_options(cx);
     let (handle, view) = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| MainWindow::new(start, window, cx))
+        cx.new(|cx| {
+            let mut this = MainWindow::new(start, window, cx);
+            if last_host {
+                this.show_last_host(window, cx);
+            }
+            this
+        })
     })?;
     let handle = WindowHandle::<Root>::new(handle.window_id());
     let state = cx.default_global::<ShellState>();
@@ -1907,6 +1943,11 @@ impl MainWindow {
             .unwrap_or(0);
         self.hosts = hosts;
         self.sync_hosts(cx);
+        // A renamed shown machine keeps its saved name in step. This PC is never saved here, so
+        // a host list that fills in after the window opened does not clear `last_host`.
+        if self.shown != 0 {
+            self.save_last_host(cx);
+        }
         cx.notify();
     }
 
@@ -2093,7 +2134,28 @@ impl MainWindow {
         self.switch_to(next.active, false, window, cx);
         window.set_window_title(&main_window_title(&self.host));
         self.sync_host_tabs(cx);
+        self.save_last_host(cx);
         cx.notify();
+    }
+
+    /// Shows the host tab named `UiState.tabs.last_host`. Nothing when it is this PC or no
+    /// longer in the list.
+    pub fn show_last_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = TlSettings::state(cx).tabs.last_host.clone();
+        if let Some(ix) = host_index_named(self.hosts.iter().map(|s| &*s.name), &name) {
+            self.select_host(ix, window, cx);
+        }
+    }
+
+    /// Saves the shown host tab's name as `UiState.tabs.last_host`; empty for this PC.
+    fn save_last_host(&self, cx: &mut App) {
+        let name = match self.shown {
+            0 => String::new(),
+            ix => self.hosts.get(ix).map_or_else(String::new, |s| s.name.to_string()),
+        };
+        if TlSettings::state(cx).tabs.last_host != name {
+            TlSettings::update(cx, |d| d.state.tabs.last_host = name);
+        }
     }
 
     fn on_select_host(&mut self, a: &SelectHost, window: &mut Window, cx: &mut Context<Self>) {

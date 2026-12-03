@@ -1044,11 +1044,13 @@ impl Full {
         self.vcx.run_until_parked();
     }
 
+    /// Sets the two hide rows; Always show tray icon goes off, as it was by default before 1.6.6.
     fn set_tray(&mut self, close: bool, minimize: bool) {
         self.vcx.update(|_, cx| {
             TlSettings::update(cx, |d| {
                 d.settings.tray.close_to_tray = close;
                 d.settings.tray.minimize_to_tray = minimize;
+                d.settings.tray.always_show = false;
             })
         });
     }
@@ -1173,6 +1175,10 @@ fn settings_tray_rows_toggle_keys(cx: &mut TestAppContext) {
             (t.close_to_tray, t.minimize_to_tray, t.always_show)
         })
     };
+    // All three are on by default since 1.6.6; this test turns each one on from off.
+    assert_eq!(tray(&mut f), (true, true, true));
+    f.set_tray(false, false);
+    f.vcx.run_until_parked();
     assert_eq!(tray(&mut f), (false, false, false));
     // Visible window and no graphs: no main icon yet.
     assert!(!f.tick().is_some_and(|m| m.show_main_icon));

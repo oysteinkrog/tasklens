@@ -1984,6 +1984,14 @@ fn history_storage_radio(cx: &mut TestAppContext) {
 fn tray_and_privilege_checks_toggle(cx: &mut TestAppContext) {
     let r = rig(cx);
     tall_window(r.cx);
+    // The tray rows are on by default since 1.6.6; this test turns each one on from off.
+    r.cx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            d.settings.tray.close_to_tray = false;
+            d.settings.tray.minimize_to_tray = false;
+            d.settings.tray.always_show = false;
+        })
+    });
     type Read = fn(&Settings) -> bool;
     let rows: [(&str, Read); 5] = [
         ("Close to tray", |s| s.tray.close_to_tray),

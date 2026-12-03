@@ -149,7 +149,7 @@ PROC IDs below are prefixed `v1`, `r2` or `add` to say which file they come from
 
 ### R-024 Start tab setting
 - Sources in conflict: ADR-011 `general.start_tab` without `last_used`; APP-032 `startup.default_tab` with `last_used`; ADR `state.last_tab`.
-- Resolution: `general.start_tab = "processes"` with values `processes | performance | services | startup | connections | information | last_used`. `state.toml` keeps `last_tab`.
+- Resolution: `general.start_tab = "last_used"` (was `"processes"` until 1.6.6, owner request 2026-12-03) with values `processes | performance | services | startup | connections | information | last_used`. `state.toml` keeps `last_tab` and `last_host` (the shown machine; empty for this PC).
 - Rule: ADR-011 name; APP value list added.
 - Edits: APP-032.
 
@@ -2005,7 +2005,7 @@ Two files, both `#[serde(default)]`, both starting with `schema_version = 1`, bo
 schema_version = 1
 
 [general]
-start_tab = "processes"        # processes | performance | services | startup | connections | information | last_used
+start_tab = "last_used"        # processes | performance | services | startup | connections | information | last_used
 language = "system"            # system | en-US | de-DE | es-ES | fr-FR | ja-JP | ko-KR | pt-BR | ru-RU | uk-UA | zh-CN | nb-NO
 
 [theme]
@@ -2168,9 +2168,9 @@ close_with_esc = false
 always_on_top = false
 
 [tray]                          # P3
-close_to_tray = false
-minimize_to_tray = false
-always_show = false
+close_to_tray = true
+minimize_to_tray = true
+always_show = true
 
 [startup]
 start_at_login = false
@@ -2210,6 +2210,7 @@ maximized = false
 
 [tabs]
 last_tab = "processes"
+last_host = ""
 
 [processes]
 history_mode = false

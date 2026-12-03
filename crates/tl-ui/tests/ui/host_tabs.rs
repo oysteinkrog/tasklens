@@ -26,6 +26,7 @@ use tl_ui_base::host::HostContext;
 use tl_ui_base::hosts_api::{HostLinkStatus, HostsApi};
 use tl_ui_base::hub::LinkChanged;
 use tl_ui_base::registry::{GlobalRegistry, WindowKey};
+use tl_ui_base::settings_global::TlSettings;
 use tl_ui_kit::actions::{CancelWindowPick, StartWindowPick};
 use tl_ui_kit::components::window_frame::TlSecondaryWindow;
 use tl_ui_procs::pages::processes::ProcessesPage;
@@ -85,6 +86,15 @@ fn hosts_api(remotes: &HashMap<&'static str, Arc<FakeEngine>>, statuses: &Status
 }
 
 fn boot(cx: &mut TestAppContext, names: &[&'static str]) -> Rig {
+    boot_with(cx, names, StartTab::Processes, UiState::default())
+}
+
+fn boot_with(
+    cx: &mut TestAppContext,
+    names: &[&'static str],
+    start_tab: StartTab,
+    state: UiState,
+) -> Rig {
     let local = FakeEngine::new();
     let client: Arc<dyn EngineClient> = local.clone();
     let remotes: HashMap<&'static str, Arc<FakeEngine>> =
@@ -92,7 +102,7 @@ fn boot(cx: &mut TestAppContext, names: &[&'static str]) -> Rig {
     let statuses: Statuses = Arc::default();
     let (_tx, rx) = async_channel::bounded(4);
     let mut settings = Settings::default();
-    settings.general.start_tab = StartTab::Processes;
+    settings.general.start_tab = start_tab;
     settings.hosts = names
         .iter()
         .map(|n| HostEntry {
@@ -105,7 +115,7 @@ fn boot(cx: &mut TestAppContext, names: &[&'static str]) -> Rig {
     env.hosts = Some(hosts_api(&remotes, &statuses));
     let init = UiInit {
         settings,
-        state: UiState::default(),
+        state,
         themes_json: None,
         persist: Box::new(|_, _| {}),
         persist_themes: Box::new(|_| {}),
@@ -383,6 +393,53 @@ fn host_tabs_ctrl_digit(cx: &mut TestAppContext) {
     rig.draw();
     assert_eq!(rig.shown(), 0);
     assert_eq!(rig.active_tab(), Tab::Processes);
+}
+
+/// The shown machine is saved as `last_host` (empty for this PC), and a window that opens with
+/// `start_tab = "last_used"` shows that machine on the saved tab (owner request 2026-12-03).
+#[gpui_kit::test]
+fn host_tabs_last_host_saved_and_restored(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["home", "office"]);
+    let last_host = |rig: &mut Rig| {
+        rig.vcx
+            .update(|_, cx| TlSettings::state(cx).tabs.last_host.clone())
+    };
+    assert_eq!(last_host(&mut rig), "");
+    rig.vcx.simulate_keystrokes("ctrl-3");
+    rig.draw();
+    assert_eq!(last_host(&mut rig), "office");
+    rig.vcx.simulate_keystrokes("ctrl-1");
+    rig.draw();
+    assert_eq!(last_host(&mut rig), "");
+}
+
+/// A new start on the saved machine and tab. The name matches without regard to case.
+#[gpui_kit::test]
+fn host_tabs_start_on_last_host(cx: &mut TestAppContext) {
+    let mut state = UiState::default();
+    state.tabs.last_host = "OFFICE".to_owned();
+    state.tabs.last_tab = Tab::Performance;
+    let mut rig = boot_with(cx, &["home", "office"], StartTab::LastUsed, state);
+    assert_eq!(rig.shown(), 2);
+    assert_eq!(rig.active_tab(), Tab::Performance);
+}
+
+/// A fixed start tab opens on this PC.
+#[gpui_kit::test]
+fn host_tabs_fixed_start_tab_opens_on_this_pc(cx: &mut TestAppContext) {
+    let mut state = UiState::default();
+    state.tabs.last_host = "office".to_owned();
+    let mut rig = boot_with(cx, &["home", "office"], StartTab::Processes, state);
+    assert_eq!(rig.shown(), 0);
+}
+
+/// A saved machine that is no longer in the list falls back to this PC.
+#[gpui_kit::test]
+fn host_tabs_missing_last_host_opens_on_this_pc(cx: &mut TestAppContext) {
+    let mut state = UiState::default();
+    state.tabs.last_host = "gone".to_owned();
+    let mut rig = boot_with(cx, &["home", "office"], StartTab::LastUsed, state);
+    assert_eq!(rig.shown(), 0);
 }
 
 /// A failed host shows the reason as its tab tooltip; a connected one has none.
