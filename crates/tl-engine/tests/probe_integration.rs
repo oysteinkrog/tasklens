@@ -237,8 +237,9 @@ fn client_hello_deadline() {
         r.err()
     );
     let took = t.elapsed();
-    // 2 s of slack for a busy machine, still below the 8 s the fake probe sleeps on hello.
-    assert!(took < HELLO_DEADLINE + Duration::from_secs(2), "{took:?}");
+    // 4 s of slack for a busy machine, still below the 8 s the fake probe sleeps on hello.
+    // 2 s was not enough at load 114 on 32 threads (5.15 s, 2026-12-04).
+    assert!(took < HELLO_DEADLINE + Duration::from_secs(4), "{took:?}");
     assert_clean(&[]);
 }
 
