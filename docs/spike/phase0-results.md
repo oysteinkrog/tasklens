@@ -2788,6 +2788,10 @@ key input. Window geometry came from a KWin script. Screenshots are in
 Rows 1 to 9 and 14 to 15 ran with `appearance.decorations = "client"` in `settings.toml`, so
 they test the client-drawn title bar. The default has been `"server"` since D-035.
 
+Rows 10 to 12 ran later on the owner's real office desktop (tasklens-wlf.48, 2026-12-04, 03:04 to
+03:08, server-drawn title bar), driven by `/var/tmp/claude/tl-wlf48/run.sh`. Its log and shots
+stay local in `/var/tmp/claude/tl-wlf48/`, because they show the owner's screen.
+
 | # | Check | How | Result (PASS or FAIL) | Notes |
 |---|---|---|---|---|
 | 1 | Drag by the title bar | Nested KWin 6.8.2: drag the empty title bar area 200 px right, 100 px down | PASS | Window moved with the pointer (frame x 340 to 530, y 220 to 315). |
@@ -2799,9 +2803,9 @@ they test the client-drawn title bar. The default has been `"server"` since D-03
 | 7 | Move across all three monitors | Nested KWin 6.8.2: title bar drags from Virtual-0 to Virtual-1 to Virtual-2 and back | PASS | KWin reports the window on each output in turn. `c-07-v1.png`, `c-07-v2.png`. |
 | 8 | Straddle two monitors, content renders on both | Nested KWin 6.8.2: window at x 1262 to 2542, across the 1920 boundary; two shots 2 s apart | PASS | No seam at the boundary, and the pixels of both parts change between the shots (the charts move). `c-08-straddle-crop.png`. |
 | 9 | Maximize on each monitor | Nested KWin 6.8.2: on each output, double-click the title bar, then again | PASS | 1920x1200 at x 0, 1920 and 3840, restored each time. `c-09-max-v0.png` to `c-09-max-v2.png`. |
-| 10 | Unplug a monitor and plug it back | Not done. Closest real step in the nested KWin: `kscreen-doctor output.Virtual-2.disable`, then `.enable`, with the window on Virtual-2 | NOT RUN (needs the owner's real session) | A nested KWin has no cable to pull. The virtual output disabled and re-enabled: KWin moved the window to Virtual-1 and back, the app kept running and drew both times (`c-10-disabled-s.png`, `c-10-reenabled-s.png`). |
-| 11 | Lock and unlock | Not done | NOT RUN (needs the owner's real session) | The nested KWin runs with `--no-lockscreen`, and the real session must not be locked by an agent. |
-| 12 | One suspend and resume (zed#58382) | Not done | NOT RUN (needs the owner's real session) | Suspend is a whole-machine action; an agent must not suspend the real machine. |
+| 10 | Unplug a monitor and plug it back | Owner desktop (office, KWin 6.8, 3 monitors at 110 %), tasklens 1.6.6, run unattended at night on 2026-12-04 (tasklens-wlf.48, owner's go 2026-12-03): `kscreen-doctor output.DP-1.disable`, 10 s, then enable it at 3492,0, scale 1.1 | PASS | The app was on DP-3 when DP-1 went off and kept running. After DP-1 came back, KWin put the window back on DP-1 at 3492,0, and the shot shows it fully drawn with live data (`r10-replugged.png`). The output layout after the run matched the layout before it. |
+| 11 | Lock and unlock | Owner desktop (office, KWin 6.8, 3 monitors at 110 %), tasklens 1.6.6, run unattended at night on 2026-12-04 (tasklens-wlf.48, owner's go 2026-12-03): `loginctl unlock-session`, `lock-session`, 10 s, then unlock again | PASS | Same process (pid 934789) before and after. KWin listed the window both times, at the same place and size. |
+| 12 | One suspend and resume (zed#58382) | Owner desktop (office, KWin 6.8, 3 monitors at 110 %), tasklens 1.6.6, run unattended at night on 2026-12-04 (tasklens-wlf.48, owner's go 2026-12-03): screen locked, `rtcwake -m mem -s 90`, then unlock | PASS | rtcwake exit 0, resume after 95 s. Same process after resume. The shot 30 s after resume (`r12-resumed.png`) shows all text, icons, charts and the host chips intact. In an earlier run the same night, KWin moved the window from DP-1 to DP-3 over the suspend; the app drew on either output. |
 | 13 | 10-minute zed#64499 soak | Owner desktop, tasklens-wlf.20 | PASS | See [zed#64499 soak](#zed64499-soak): 0 stalls over 250 ms in 600 s. Not run again here. |
 | 14 | Minimize and restore re-renders (U-3) | Nested KWin 6.8.2: Performance tab, caption minimize button, pointer on another output, 30 s, restore through KWin (`minimized = false`, as a taskbar click does). A KWin script logged the window's `damaged` signal (each buffer the app commits) | PASS | 0 commits in the 29 s while minimized. After the restore, commits at 0, 18 and 31 ms, then steady. The first shot after the restore (taken by +1.6 s) shows new data: CPU 40.9 % against 55.9 % before, charts moved on by 30 s. `c-14-pre-vs-a.png`. |
 | 15 | Text sharpness at 110% | Nested KWin 6.8.2: `kscreen-doctor output.Virtual-0.scale.1.1`, the other two outputs off so the shot is not resampled; crop viewed at 2x nearest-neighbour | PASS | Glyph edges and 1 px lines are crisp, no smear or doubled strokes. A second look by Codex (GPT) agreed. Shot `/var/tmp/claude/tl-smoke/wlf23/shots/c-15-scale110.png`, zoom `c-15-scale110-zoom2x.png`. |
@@ -3593,7 +3597,7 @@ significant figures (counts round up to whole frames).
 | zed#64499 soak | 0 stalls over 250 ms in 10 min | 0 (wlf.20) | PASS | none |
 | Bridge: 10 Hz samples arrive | every run | 3 of 3 counted runs (wlf.42) | PASS | none |
 | Bridge: wake-to-render latency p99 | 20 ms | 35 ms (wlf.42, upper end of 25 to 35 ms) | FAIL | 44 ms |
-| Manual checklist (Wayland behaviour) | not set | 13 of 16 rows PASS in a nested KWin 6.8.2, rows 10 to 12 not run (wlf.23) | PASS (rows 10 to 12 open) | none |
+| Manual checklist (Wayland behaviour) | not set | 13 of 16 rows PASS in a nested KWin 6.8.2 (wlf.23); rows 10 to 12 PASS on the owner's desktop (wlf.48) | PASS | none |
 
 Decision: pass with relaxed gates (owner, 2026-11-06). GPUI is confirmed; production beads proceed.
 
