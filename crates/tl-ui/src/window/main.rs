@@ -1104,7 +1104,9 @@ pub fn open_main_window(cx: &mut App) -> gpui_kit::Result<WindowHandle<Root>> {
 /// The window opens on `UiState.tabs.last_host` at start: no `--tab`, and `general.start_tab`
 /// is `last_used`.
 fn start_on_last_host(cx: &App) -> bool {
-    cx.try_global::<StartOptions>().and_then(|s| s.tab).is_none()
+    cx.try_global::<StartOptions>()
+        .and_then(|s| s.tab)
+        .is_none()
         && TlSettings::settings(cx).general.start_tab == StartTab::LastUsed
 }
 
@@ -2151,7 +2153,10 @@ impl MainWindow {
     fn save_last_host(&self, cx: &mut App) {
         let name = match self.shown {
             0 => String::new(),
-            ix => self.hosts.get(ix).map_or_else(String::new, |s| s.name.to_string()),
+            ix => self
+                .hosts
+                .get(ix)
+                .map_or_else(String::new, |s| s.name.to_string()),
         };
         if TlSettings::state(cx).tabs.last_host != name {
             TlSettings::update(cx, |d| d.state.tabs.last_host = name);

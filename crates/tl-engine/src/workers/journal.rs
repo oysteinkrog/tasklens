@@ -1025,7 +1025,10 @@ mod tests {
     fn wait_executable(path: &Path) {
         const ETXTBSY: i32 = 26;
         for _ in 0..200 {
-            match std::process::Command::new(path).env("FAKE_PROBE", "1").status() {
+            match std::process::Command::new(path)
+                .env("FAKE_PROBE", "1")
+                .status()
+            {
                 Ok(_) => return,
                 Err(e) if e.raw_os_error() == Some(ETXTBSY) => {
                     std::thread::sleep(Duration::from_millis(10));

@@ -3185,7 +3185,10 @@ mod tests {
     /// q4x76.28: a host error reads as a plain sentence, not as Debug text.
     #[test]
     fn host_error_display_is_plain() {
-        assert_eq!(HostError::EmptyName.to_string(), "The machine needs a name.");
+        assert_eq!(
+            HostError::EmptyName.to_string(),
+            "The machine needs a name."
+        );
         for e in [
             HostError::EmptyName,
             HostError::EmptyTarget,

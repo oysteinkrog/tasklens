@@ -42,7 +42,10 @@ pub fn rename_local(name: &str, cx: &mut App) -> Result<(), HostError> {
     } else {
         name.to_lowercase()
     };
-    if hosts(cx).iter().any(|h| h.name.trim().to_lowercase() == key) {
+    if hosts(cx)
+        .iter()
+        .any(|h| h.name.trim().to_lowercase() == key)
+    {
         return Err(HostError::DuplicateName);
     }
     TlSettings::update(cx, |d| d.settings.local = local);
