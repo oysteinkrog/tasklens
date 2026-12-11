@@ -18,6 +18,19 @@ pub struct WgpuContext {
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
+    /// Unique per context, so a renderer can see that another window replaced the shared
+    /// context (a move from software to the real GPU).
+    id: u64,
+    /// Set when this context runs on a software adapter only because a real GPU failed:
+    /// when to try the GPU again.
+    #[cfg(not(target_family = "wasm"))]
+    software_fallback: Option<Mutex<crate::software_fallback::UpgradeSchedule>>,
+}
+
+static NEXT_CONTEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_context_id() -> u64 {
+    NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Errors reported by wgpu's device-wide callbacks.
@@ -151,7 +164,7 @@ impl WgpuContext {
 
         // Select an adapter by actually testing surface configuration with the real device.
         // This is the only reliable way to determine compatibility on hybrid GPU systems.
-        let (adapter, device, queue, dual_source_blending, color_texture_format) =
+        let (adapter, device, queue, dual_source_blending, color_texture_format, hardware_failed) =
             gpui::block_on(Self::select_adapter_and_device(
                 &instance,
                 device_id_filter,
@@ -160,14 +173,30 @@ impl WgpuContext {
                 reject_software,
             ))?;
 
-        Ok(Self::from_native_adapter_and_device(
+        let chosen_is_software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let forced_software = std::env::var_os("WGPU_ADAPTER_NAME").is_some();
+        let mut context = Self::from_native_adapter_and_device(
             instance,
             adapter,
             device,
             queue,
             dual_source_blending,
             color_texture_format,
-        ))
+        );
+        if crate::software_fallback::is_involuntary(
+            chosen_is_software,
+            hardware_failed,
+            forced_software,
+        ) {
+            log::warn!(
+                "Rendering on a software adapter because the GPU failed; \
+                 the GPU will be tried again while windows draw"
+            );
+            context.software_fallback = Some(Mutex::new(
+                crate::software_fallback::UpgradeSchedule::new(std::time::Instant::now()),
+            ));
+        }
+        Ok(context)
     }
 
     #[cfg(all(
@@ -286,6 +315,9 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            id: next_context_id(),
+            #[cfg(not(target_family = "wasm"))]
+            software_fallback: None,
         }
     }
 
@@ -384,6 +416,7 @@ impl WgpuContext {
             dual_source_blending,
             color_texture_format,
             errors,
+            id: next_context_id(),
         };
         Ok(PreparedWebGraphics { context, surface })
     }
@@ -491,6 +524,7 @@ impl WgpuContext {
         wgpu::Queue,
         bool,
         TextureFormat,
+        bool,
     )> {
         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
 
@@ -518,11 +552,75 @@ impl WgpuContext {
             );
         }
 
-        // Test each adapter by creating a device and configuring the surface
-        for adapter in adapters {
-            let info = adapter.get_info();
+        // Test each adapter by creating a device and configuring the surface. Hardware
+        // adapters go first, and when a real GPU fails they get more rounds before a
+        // software adapter is used: a GPU can fail once and work a moment later
+        // ("Parent device is lost" on NVIDIA, 2026-12-11).
+        let is_cpu = |a: &wgpu::Adapter| a.get_info().device_type == wgpu::DeviceType::Cpu;
+        let is_real_gpu = |a: &wgpu::Adapter| {
+            matches!(
+                a.get_info().device_type,
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+            )
+        };
+        let rounds = if reject_software {
+            1
+        } else {
+            crate::software_fallback::STARTUP_ROUNDS
+        };
+        let mut hardware_failed = false;
+        for round in 0..rounds {
+            if round > 0 {
+                if !hardware_failed {
+                    break;
+                }
+                log::warn!(
+                    "Trying the GPU again (round {} of {rounds}) before a software renderer",
+                    round + 1
+                );
+                std::thread::sleep(crate::software_fallback::STARTUP_ROUND_DELAY);
+            }
+            for index in 0..adapters.len() {
+                if is_cpu(&adapters[index]) {
+                    continue;
+                }
+                let info = adapters[index].get_info();
+                log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
+                match Self::try_adapter_with_surface(&adapters[index], surface).await {
+                    Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
+                        log::info!(
+                            "Selected GPU (passed configuration test): {} ({:?})",
+                            info.name,
+                            info.backend
+                        );
+                        return Ok((
+                            adapters.swap_remove(index),
+                            device,
+                            queue,
+                            dual_source_blending,
+                            color_atlas_texture_format,
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        hardware_failed |= is_real_gpu(&adapters[index]);
+                        log::info!(
+                            "  Adapter {} ({:?}) failed: {}, trying next...",
+                            info.name,
+                            info.backend,
+                            e
+                        );
+                    }
+                }
+            }
+        }
 
-            if reject_software && info.device_type == wgpu::DeviceType::Cpu {
+        for index in 0..adapters.len() {
+            if !is_cpu(&adapters[index]) {
+                continue;
+            }
+            let info = adapters[index].get_info();
+            if reject_software {
                 log::info!(
                     "Skipping software renderer: {} ({:?})",
                     info.name,
@@ -530,10 +628,8 @@ impl WgpuContext {
                 );
                 continue;
             }
-
             log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
-
-            match Self::try_adapter_with_surface(&adapter, surface).await {
+            match Self::try_adapter_with_surface(&adapters[index], surface).await {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
                     log::info!(
                         "Selected GPU (passed configuration test): {} ({:?})",
@@ -541,11 +637,12 @@ impl WgpuContext {
                         info.backend
                     );
                     return Ok((
-                        adapter,
+                        adapters.swap_remove(index),
                         device,
                         queue,
                         dual_source_blending,
                         color_atlas_texture_format,
+                        hardware_failed,
                     ));
                 }
                 Err(e) => {
@@ -723,6 +820,41 @@ impl WgpuContext {
     /// The device-wide error state, shared with renderers on this device.
     pub fn errors(&self) -> &Arc<DeviceErrorState> {
         &self.errors
+    }
+
+    /// Unique per context; differs after a window replaced the shared context.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// True when this context is on a software adapter only because a real GPU failed,
+    /// and the next attempt to move to the GPU is due.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn software_upgrade_due(&self) -> bool {
+        self.software_fallback
+            .as_ref()
+            .is_some_and(|s| s.lock().due(std::time::Instant::now()))
+    }
+
+    /// Records a failed attempt to move to the GPU, so the next one waits longer.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn software_upgrade_failed(&self) -> u32 {
+        match &self.software_fallback {
+            Some(s) => {
+                let mut s = s.lock();
+                s.failed(std::time::Instant::now());
+                s.attempts()
+            }
+            None => 0,
+        }
+    }
+
+    /// True when this context runs on a real GPU adapter (discrete or integrated).
+    pub fn is_real_gpu(&self) -> bool {
+        matches!(
+            self.adapter.get_info().device_type,
+            wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+        )
     }
 }
 

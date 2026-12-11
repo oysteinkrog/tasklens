@@ -372,6 +372,9 @@ pub struct WgpuRenderer {
     /// Suboptimal frames that were presented without a reconfigure.
     suboptimal_frames: u64,
     reconfigures: crate::surface_frame::ReconfigureTracker,
+    /// Id of the context this renderer was built on. A different id in the shared context
+    /// means another window replaced it, and this renderer must adopt the new one.
+    context_id: u64,
 }
 
 impl WgpuRenderer {
@@ -590,6 +593,7 @@ impl WgpuRenderer {
             needs_redraw: false,
             suboptimal_frames: 0,
             reconfigures: Default::default(),
+            context_id: context.id(),
         })
     }
 }
@@ -2575,9 +2579,29 @@ impl WgpuRenderer {
         self.state = RendererState::Released;
     }
 
-    /// Returns true if the GPU device was lost and recovery is needed.
+    /// Returns true if the GPU device was lost and recovery is needed. Also true when this
+    /// renderer is on a software adapter only because the GPU failed and a new try is due,
+    /// or when another window moved the shared context to the GPU: `recover` handles both.
     pub fn device_lost(&self) -> bool {
-        self.device_errors.device_lost()
+        self.device_errors.device_lost() || self.software_upgrade_pending()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn software_upgrade_pending(&self) -> bool {
+        let Some(shared) = self.context.as_ref() else {
+            return false;
+        };
+        let Ok(shared) = shared.try_borrow() else {
+            return false;
+        };
+        shared
+            .as_ref()
+            .is_some_and(|ctx| ctx.id() != self.context_id || ctx.software_upgrade_due())
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn software_upgrade_pending(&self) -> bool {
+        false
     }
 
     /// Returns true if a redraw is needed because GPU state was cleared.
@@ -2599,6 +2623,15 @@ impl WgpuRenderer {
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
+
+        if !self.device_errors.device_lost()
+            && gpu_context
+                .borrow()
+                .as_ref()
+                .is_some_and(|ctx| ctx.id() == self.context_id && ctx.software_upgrade_due())
+        {
+            return self.upgrade_from_software(window);
+        }
 
         // Check if another window already recovered the context
         let needs_new_context = gpu_context
@@ -2635,6 +2668,64 @@ impl WgpuRenderer {
             create_surface(instance, window_handle.as_raw())?
         };
 
+        let gpu_context = Rc::clone(gpu_context);
+        self.rebuild_on_shared_context(gpu_context, surface)?;
+        log::info!("GPU recovery complete");
+        Ok(())
+    }
+
+    /// Tries to move from a software adapter, chosen because the GPU failed, to the GPU.
+    /// On failure the renderer is rebuilt on the software context and the next try waits
+    /// longer (`software_fallback::upgrade_delay`), so the window always keeps a renderer.
+    #[cfg(not(target_family = "wasm"))]
+    fn upgrade_from_software<W>(&mut self, window: &W) -> anyhow::Result<()>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let gpu_context = Rc::clone(self.context.as_ref().expect("upgrade requires gpu_context"));
+        let window_handle = window
+            .window_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+
+        log::info!("Rendering is on a software adapter after a GPU failure; trying the GPU");
+        // A window surface holds one swapchain at a time, so release this one first.
+        self.state = RendererState::Released;
+
+        let attempt = (|| -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)> {
+            let instance = WgpuContext::instance(Some(Box::new(window.clone())));
+            let surface = create_surface(&instance, window_handle.as_raw())?;
+            let context =
+                WgpuContext::new_rejecting_software(instance, &surface, self.compositor_gpu)?;
+            anyhow::ensure!(context.is_real_gpu(), "the adapter found is not a real GPU");
+            Ok((context, surface))
+        })();
+
+        let surface = match attempt {
+            Ok((context, surface)) => {
+                log::info!("Rendering moved from the software adapter to the GPU");
+                *gpu_context.borrow_mut() = Some(context);
+                surface
+            }
+            Err(err) => {
+                let ctx_ref = gpu_context.borrow();
+                let context = ctx_ref.as_ref().expect("software context stays in place");
+                let attempts = context.software_upgrade_failed();
+                log::warn!(
+                    "GPU still unavailable after {attempts} tries, staying on the software adapter: {err:#}"
+                );
+                create_surface(&context.instance, window_handle.as_raw())?
+            }
+        };
+        self.rebuild_on_shared_context(gpu_context, surface)
+    }
+
+    /// Rebuilds this renderer on the shared context with a new surface for its window.
+    #[cfg(not(target_family = "wasm"))]
+    fn rebuild_on_shared_context(
+        &mut self,
+        gpu_context: GpuContext,
+        surface: wgpu::Surface<'static>,
+    ) -> anyhow::Result<()> {
         let config = WgpuSurfaceConfig {
             size: gpui::Size {
                 width: gpui::DevicePixels(self.surface_config.width as i32),
@@ -2643,7 +2734,6 @@ impl WgpuRenderer {
             transparent: self.surface_config.alpha_mode != wgpu::CompositeAlphaMode::Opaque,
             preferred_present_mode: Some(self.surface_config.present_mode),
         };
-        let gpu_context = Rc::clone(gpu_context);
         let ctx_ref = gpu_context.borrow();
         let context = ctx_ref.as_ref().expect("context should exist");
 
@@ -2660,8 +2750,6 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
-
-        log::info!("GPU recovery complete");
         Ok(())
     }
 }

@@ -1,5 +1,7 @@
 mod cosmic_text_system;
 mod half_float;
+#[cfg(not(target_family = "wasm"))]
+mod software_fallback;
 mod staging_ring;
 mod surface_frame;
 mod wgpu_atlas;
