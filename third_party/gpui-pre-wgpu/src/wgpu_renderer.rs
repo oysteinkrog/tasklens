@@ -375,6 +375,8 @@ pub struct WgpuRenderer {
     /// Id of the context this renderer was built on. A different id in the shared context
     /// means another window replaced it, and this renderer must adopt the new one.
     context_id: u64,
+    /// A rebuild on the software context failed after a failed GPU try; `recover` retries it.
+    rebuild_pending: bool,
 }
 
 impl WgpuRenderer {
@@ -594,6 +596,7 @@ impl WgpuRenderer {
             suboptimal_frames: 0,
             reconfigures: Default::default(),
             context_id: context.id(),
+            rebuild_pending: false,
         })
     }
 }
@@ -2583,7 +2586,7 @@ impl WgpuRenderer {
     /// renderer is on a software adapter only because the GPU failed and a new try is due,
     /// or when another window moved the shared context to the GPU: `recover` handles both.
     pub fn device_lost(&self) -> bool {
-        self.device_errors.device_lost() || self.software_upgrade_pending()
+        self.device_errors.device_lost() || self.rebuild_pending || self.software_upgrade_pending()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -2683,40 +2686,66 @@ impl WgpuRenderer {
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let gpu_context = Rc::clone(self.context.as_ref().expect("upgrade requires gpu_context"));
-        let window_handle = window
-            .window_handle()
-            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
-
         log::info!("Rendering is on a software adapter after a GPU failure; trying the GPU");
+        // Keep the software context until this window renders on the GPU, so any failure
+        // below can go back to it.
+        let software = gpu_context
+            .borrow_mut()
+            .take()
+            .expect("upgrade requires a software context");
         // A window surface holds one swapchain at a time, so release this one first.
         self.state = RendererState::Released;
 
-        let attempt = (|| -> anyhow::Result<(WgpuContext, wgpu::Surface<'static>)> {
-            let instance = WgpuContext::instance(Some(Box::new(window.clone())));
-            let surface = create_surface(&instance, window_handle.as_raw())?;
-            let context =
-                WgpuContext::new_rejecting_software(instance, &surface, self.compositor_gpu)?;
-            anyhow::ensure!(context.is_real_gpu(), "the adapter found is not a real GPU");
-            Ok((context, surface))
-        })();
-
-        let surface = match attempt {
-            Ok((context, surface)) => {
+        match self.try_gpu(window, &gpu_context) {
+            Ok(()) => {
                 log::info!("Rendering moved from the software adapter to the GPU");
-                *gpu_context.borrow_mut() = Some(context);
-                surface
+                Ok(())
             }
             Err(err) => {
-                let ctx_ref = gpu_context.borrow();
-                let context = ctx_ref.as_ref().expect("software context stays in place");
-                let attempts = context.software_upgrade_failed();
+                // Every failure counts as a try, so the backoff holds.
+                let attempts = software.software_upgrade_failed();
                 log::warn!(
                     "GPU still unavailable after {attempts} tries, staying on the software adapter: {err:#}"
                 );
-                create_surface(&context.instance, window_handle.as_raw())?
+                self.state = RendererState::Released;
+                *gpu_context.borrow_mut() = Some(software);
+                let back = (|| {
+                    let window_handle = window
+                        .window_handle()
+                        .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+                    let surface = {
+                        let ctx_ref = gpu_context.borrow();
+                        let context = ctx_ref.as_ref().expect("software context restored");
+                        create_surface(&context.instance, window_handle.as_raw())?
+                    };
+                    self.rebuild_on_shared_context(Rc::clone(&gpu_context), surface)
+                })();
+                if back.is_err() {
+                    // `device_lost` stays true, so the next frame rebuilds on the software
+                    // context through `recover`.
+                    self.rebuild_pending = true;
+                }
+                back
             }
-        };
-        self.rebuild_on_shared_context(gpu_context, surface)
+        }
+    }
+
+    /// Builds a context on a real GPU, puts it in the shared slot and rebuilds this
+    /// renderer on it. On error the caller puts the software context back.
+    #[cfg(not(target_family = "wasm"))]
+    fn try_gpu<W>(&mut self, window: &W, gpu_context: &GpuContext) -> anyhow::Result<()>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        let window_handle = window
+            .window_handle()
+            .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
+        let instance = WgpuContext::instance(Some(Box::new(window.clone())));
+        let surface = create_surface(&instance, window_handle.as_raw())?;
+        let context = WgpuContext::new_rejecting_software(instance, &surface, self.compositor_gpu)?;
+        anyhow::ensure!(context.is_real_gpu(), "the adapter found is not a real GPU");
+        *gpu_context.borrow_mut() = Some(context);
+        self.rebuild_on_shared_context(Rc::clone(gpu_context), surface)
     }
 
     /// Rebuilds this renderer on the shared context with a new surface for its window.

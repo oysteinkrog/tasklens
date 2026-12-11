@@ -174,7 +174,16 @@ impl WgpuContext {
             ))?;
 
         let chosen_is_software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-        let forced_software = std::env::var_os("WGPU_ADAPTER_NAME").is_some();
+        // Software was asked for when the adapter name filter names the adapter chosen
+        // (tasklens sets WGPU_ADAPTER_NAME=llvmpipe for `rendering.gpu = "software"`).
+        let forced_software = std::env::var("WGPU_ADAPTER_NAME").is_ok_and(|name| {
+            !name.is_empty()
+                && adapter
+                    .get_info()
+                    .name
+                    .to_lowercase()
+                    .contains(&name.to_lowercase())
+        });
         let mut context = Self::from_native_adapter_and_device(
             instance,
             adapter,
@@ -568,6 +577,41 @@ impl WgpuContext {
         } else {
             crate::software_fallback::STARTUP_ROUNDS
         };
+        // A software adapter picked by ZED_DEVICE_ID is tested first: the user asked for it.
+        if !reject_software
+            && let Some(id) = device_id_filter
+            && id != 0
+            && let Some(index) = adapters
+                .iter()
+                .position(|a| is_cpu(a) && a.get_info().device == id)
+        {
+            let info = adapters[index].get_info();
+            log::info!("Testing adapter: {} ({:?})...", info.name, info.backend);
+            match Self::try_adapter_with_surface(&adapters[index], surface).await {
+                Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
+                    log::info!(
+                        "Selected GPU (passed configuration test): {} ({:?})",
+                        info.name,
+                        info.backend
+                    );
+                    return Ok((
+                        adapters.swap_remove(index),
+                        device,
+                        queue,
+                        dual_source_blending,
+                        color_atlas_texture_format,
+                        false,
+                    ));
+                }
+                Err(e) => log::info!(
+                    "  Adapter {} ({:?}) failed: {}, trying next...",
+                    info.name,
+                    info.backend,
+                    e
+                ),
+            }
+        }
+
         let mut hardware_failed = false;
         for round in 0..rounds {
             if round > 0 {
