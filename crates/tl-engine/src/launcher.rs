@@ -189,15 +189,8 @@ impl Host for RealHost {
         child.pid
     }
 
-    fn detach(&self, cx: &Cx, child: Arc<Spawned>) {
-        let reaper = cx.spawn(move |cx| async move {
-            if let Ok(mut wait) = cx.spawn_blocking(move |_| tl_ops::launch::wait_exit(&child)) {
-                let _ = wait.join(&cx).await;
-            }
-        });
-        if reaper.is_err() {
-            tracing::warn!("launcher: reaper task not started");
-        }
+    fn detach(&self, _cx: &Cx, child: Arc<Spawned>) {
+        spawn_reaper(child, "launcher");
     }
 
     async fn poll(&self, cx: &Cx, child: &Arc<Spawned>) -> Result<Probe, ActionError> {
@@ -812,6 +805,21 @@ fn spawn_error(program: &str, e: &OpsError) -> ActionError {
 
 fn internal(reason: &str) -> ActionError {
     ActionError::Internal(reason.into())
+}
+
+/// Reaps `child` on a thread of its own. A launched app can run for days, and `wait_exit`
+/// blocks until it exits, so it must not hold one of the 4 blocking-pool threads: four
+/// open apps would stall every later action and probe (Astra review, 2026-12-12).
+pub(crate) fn spawn_reaper(child: Arc<Spawned>, who: &'static str) {
+    let started = std::thread::Builder::new()
+        .name("tl-reaper".to_owned())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = tl_ops::launch::wait_exit(&child);
+        });
+    if started.is_err() {
+        tracing::warn!("{who}: reaper thread not started");
+    }
 }
 
 #[cfg(test)]

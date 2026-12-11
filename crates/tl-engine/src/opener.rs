@@ -83,14 +83,7 @@ impl Spawn for Detached {
             }
             Err(_) => return Err(internal("spawn job failed")),
         };
-        let reaper = cx.spawn(move |cx| async move {
-            if let Ok(mut wait) = cx.spawn_blocking(move |_| tl_ops::launch::wait_exit(&child)) {
-                let _ = wait.join(&cx).await;
-            }
-        });
-        if reaper.is_err() {
-            tracing::warn!("opener: reaper task not started");
-        }
+        crate::launcher::spawn_reaper(Arc::new(child), "opener");
         Ok(())
     }
 }
