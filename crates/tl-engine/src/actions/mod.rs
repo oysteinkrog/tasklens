@@ -775,6 +775,28 @@ impl Gate {
     }
 }
 
+impl Gate {
+    /// Frees the slot and units of every action whose task ended without its `ActionFinished`
+    /// reaching the reducer: the send timed out, the reducer queue closed, or the task was
+    /// cancelled. Otherwise each such action would count against the in-flight cap and hold its
+    /// units for the rest of the session (tasklens-91d0w). An action whose message was sent is
+    /// left for `finished`, which also picks its refresh.
+    fn reap_lost(&mut self) {
+        let lost: SmallVec<[ActionId; 4]> = self
+            .in_flight
+            .iter()
+            .filter(|(_, f)| {
+                f.handle.is_finished() && !f.ended.finish_sent.load(Ordering::Acquire)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lost {
+            tracing::debug!(target: "tasklens::action", id = id.0, "freeing the slot of an action whose ActionFinished was dropped");
+            let _ = self.finished(id);
+        }
+    }
+}
+
 impl ActionGate for Gate {
     fn caps(&self) -> tl_model::health::EngineCaps {
         self.caps
@@ -797,6 +819,7 @@ impl ActionGate for Gate {
         view: &AdmissionView<'_>,
         route: ActionRoute,
     ) {
+        self.reap_lost();
         let admission = match admit(&req, view, self.in_flight.len(), &self.busy_units) {
             Admission::Run { .. }
                 if needs_desktop(&req.kind) && !self.ctx.config.desktop.is_present() =>
@@ -1115,7 +1138,7 @@ async fn run_with(
     }
     let finished = EngineMsg::ActionFinished { id: route.id };
     match crate::time_util::timeout(cx, EVENT_SEND_TIMEOUT, actx.msgs.send(cx, finished)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => ended.finish_sent.store(true, Ordering::Release),
         Ok(Err(_)) => {
             tracing::warn!(target: "tasklens::action", id = req.id.0, "reducer gone, ActionFinished dropped");
         }
@@ -1350,6 +1373,10 @@ struct EndLock {
     ended: Mutex<bool>,
     /// The gate's count of events dropped because the action had ended.
     late: Arc<AtomicU64>,
+    /// Set by the task once its `ActionFinished` is in the reducer's queue. A finished task
+    /// without it never reaches `Gate::finished`, so the gate frees its slot itself
+    /// (tasklens-91d0w).
+    finish_sent: AtomicBool,
 }
 
 impl EndLock {
@@ -1357,6 +1384,7 @@ impl EndLock {
         EndLock {
             ended: Mutex::new(false),
             late,
+            finish_sent: AtomicBool::new(false),
         }
     }
 
@@ -2054,6 +2082,83 @@ mod tests {
                 ActionState::OutcomeUnknown(Arc::from(ENGINE_STOPPED))
             )]
         );
+    }
+
+    /// tasklens-91d0w: an action whose `ActionFinished` is dropped (the reducer queue stayed full
+    /// for 1 s) still frees its slot. Before the fix only `finished` freed it, so each such
+    /// action counted against the in-flight cap for the rest of the session.
+    #[test]
+    fn dropped_action_finished_frees_the_slot() {
+        use asupersync::time;
+        use asupersync::types::Budget;
+        use asupersync::{LabConfig, LabRuntime};
+
+        let (events_tx, _events) = async_channel::bounded(256);
+        // One slot, filled before the action runs, so its `ActionFinished` waits and times out.
+        let (msgs_tx, msgs) = mpsc::channel(1);
+        msgs_tx.try_send(EngineMsg::Tick).expect("room for one");
+        let ctx = Arc::new(ActionCtx {
+            events: events_tx,
+            msgs: msgs_tx,
+            ops: Arc::new(NoOps),
+            boot_id: BOOT,
+            uid: 1000,
+            config: Arc::new(EngineConfig::new(
+                crate::config::EngineMode::Full,
+                std::path::PathBuf::from("/nonexistent"),
+            )),
+            systemd_system: ManagerConnSlot::new(),
+            systemd_user: ManagerConnSlot::new(),
+            openers: None,
+            helper: None,
+            destroy_support_sent: AtomicBool::new(false),
+            unit_bus_override: None,
+            startup_paths: crate::actions::startup::StartupPaths::from_env(),
+        });
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&counts);
+        let mut lab = LabRuntime::new(LabConfig::new(7).max_steps(100_000));
+        let root = lab.state.create_root_region(Budget::INFINITE);
+        let (task, _handle) = lab
+            .state
+            .create_task(root, Budget::INFINITE, async move {
+                let cx = Cx::current().expect("task has a Cx");
+                let _msgs = msgs;
+                let mut gate = Gate::new(ctx);
+                let f = Fixture::new();
+                let view = AdmissionView {
+                    boot_id: BOOT,
+                    live: &f.live,
+                    exited_within_linger: &f.exited,
+                    remote: false,
+                    remote_admin: false,
+                };
+                let open = |id| {
+                    let mut req = request(
+                        ActionKind::OpenUri(Arc::from("https://example.org")),
+                        vec![],
+                    );
+                    req.id = ActionId(id);
+                    req
+                };
+                gate.submit(&cx, open(1), &view);
+                sink.lock().unwrap().push(gate.in_flight());
+                // Past the 1 s send timeout: action 1 has ended without its message.
+                time::sleep(cx.now(), EVENT_SEND_TIMEOUT * 2).await;
+                gate.submit(&cx, open(2), &view);
+                sink.lock().unwrap().push(gate.in_flight());
+                drop(gate);
+            })
+            .expect("task is created");
+        lab.scheduler.lock().schedule(task, 0);
+        lab.run_until_idle();
+        for _ in 0..3 {
+            lab.advance_time(EVENT_SEND_TIMEOUT.as_nanos() as u64);
+            lab.step_for_test();
+            lab.run_until_idle();
+        }
+        // Action 2 is the only one left in flight; action 1's slot was freed.
+        assert_eq!(*counts.lock().unwrap(), [1, 1]);
     }
 
     /// q4x76.17: an aborted task whose event waits for room in the channel pushes nothing after
