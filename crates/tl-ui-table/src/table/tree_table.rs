@@ -5,6 +5,7 @@
 //! them by identity (`RowId`), never by index. The table draws them and reports gestures back.
 //! Every geometry constant here is in logical px at 100% and is multiplied by `ui_scale` at use.
 
+#[cfg(any(test, debug_assertions, feature = "test-hooks"))]
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hash};
 use std::ops::Range;
