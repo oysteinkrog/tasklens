@@ -1503,6 +1503,26 @@ polkit.addRule(function(action, subject) {{
         assert!(!engine.remote_admin());
     }
 
+    /// tasklens-pgcbi: a file from before 1.6.8 that cannot be read is an error, never "not
+    /// ours": `state` fails and `off` does not report Reverted with the grant still in place.
+    #[test]
+    fn an_unreadable_old_host_wide_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = Rig::new();
+        let legacy = rig.root().join(LEGACY_RULE);
+        fs::write(&legacy, rule_text(&own_user())).expect("write legacy");
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::read(&legacy).is_ok() {
+            return; // Running as root: every file is readable, so there is nothing to test.
+        }
+        let setup = rig.setup();
+        assert!(setup.state().is_err());
+        let out = setup.command(Step::Off).stderr(Stdio::null()).output().expect("run script");
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Reverted"));
+        assert!(legacy.exists());
+    }
+
     /// q4x76.31: when the save of `off` fails, the rule stays as it was, and so does the setting.
     #[test]
     fn off_save_fails_so_the_rule_stays() {

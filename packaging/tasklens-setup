@@ -299,7 +299,19 @@ remote_admin_user() {
 # True when the rules file from before 1.6.8 grants this user. A file that names another user
 # is that user's grant and stays until they run on or off themselves.
 remote_admin_legacy_is_ours() {
-    [ -e "$REMOTE_ADMIN_LEGACY" ] && grep -qF "subject.user != \"$user\")" "$REMOTE_ADMIN_LEGACY"
+    [ -e "$REMOTE_ADMIN_LEGACY" ] || return 1
+    # grep exits 1 for no match and 2 when it cannot read the file. A read error must not
+    # count as "not ours", or off would report Reverted and leave the grant in place.
+    found=0
+    grep -qF "subject.user != \"$user\")" "$REMOTE_ADMIN_LEGACY" || found=$?
+    case $found in
+        0) return 0 ;;
+        1) return 1 ;;
+        *)
+            echo "tasklens-setup: cannot read $REMOTE_ADMIN_LEGACY" >&2
+            exit 1
+            ;;
+    esac
 }
 
 remote_admin_on() {
