@@ -2,14 +2,14 @@
 //! D-038, leader decision on tasklens-q4x76.13).
 //!
 //! Remote admin needs two things on the host: the polkit rule
-//! `/etc/polkit-1/rules.d/49-tasklens-remote-admin.rules`, which only root can write, and
+//! `/etc/polkit-1/rules.d/49-tasklens-remote-admin-<uid>.rules`, which only root can write, and
 //! `remote_admin = true` in `engine.toml`, which only the engine service writes. This command runs
 //! as the user. It runs `tasklens-setup` through pkexec only to write or remove the rule, and it
 //! saves the setting through the engine socket, as a control-only client (no snapshots).
 //!
 //! `on` and `off` are one transaction each. The command holds an exclusive `flock` on
 //! `$XDG_RUNTIME_DIR/tasklens/remote-admin.lock` for the whole run. The path is the same for
-//! every `--app-id`, because there is one rules file per host. A second command waits up to
+//! every `--app-id`, because each user has one rules file per host. A second command waits up to
 //! `LOCK_WAIT`, then fails. Before it changes anything it asks `tasklens-setup remote-admin
 //! state` whether the rules file is present or absent and keeps the answer itself. Then one rule
 //! decides what is undone (leader decisions on tasklens-q4x76.31):
@@ -119,7 +119,7 @@ pub fn main(app_id: Option<&str>, what: What) -> ExitCode {
 
 /// The engine socket for this instance and the lock file. The socket is under
 /// `$XDG_RUNTIME_DIR/<app>`. The lock is always `$XDG_RUNTIME_DIR/tasklens/remote-admin.lock`,
-/// whatever the `--app-id`: every instance changes the same polkit rules file, so every instance
+/// whatever the `--app-id`: every instance changes this user's one polkit rules file, so every instance
 /// takes the same lock.
 fn endpoints(
     runtime: Option<&std::ffi::OsStr>,
@@ -747,7 +747,14 @@ mod tests {
 
     use super::*;
 
-    const RULE: &str = "etc/polkit-1/rules.d/49-tasklens-remote-admin.rules";
+    const RULES_DIR: &str = "etc/polkit-1/rules.d";
+    /// The rules file from before 1.6.8, one for the whole host.
+    const LEGACY_RULE: &str = "etc/polkit-1/rules.d/49-tasklens-remote-admin.rules";
+
+    /// This user's rules file, under the fake root.
+    fn own_rule() -> String {
+        format!("{RULES_DIR}/49-tasklens-remote-admin-{}.rules", server::own_uid())
+    }
     const HOST: &str = "home";
 
     /// What the test engine does with a save.
@@ -928,7 +935,7 @@ mod tests {
         }
 
         fn rule(&self) -> PathBuf {
-            self.root().join(RULE)
+            self.root().join(own_rule())
         }
 
         fn lock(&self) -> PathBuf {
@@ -1253,12 +1260,13 @@ polkit.addRule(function(action, subject) {{
     fn on_script_fails_after_writing_the_rule_so_the_rules_file_is_as_it_was() {
         let own = rule_text(&own_user());
         // The first `on` runs the real script, notes that the rule was written, and fails.
+        let rule = own_rule();
         let fail_after = |run: &str, code: u8| {
             format!(
                 "if [ \"$3\" = on ] && [ ! -e \"$r/failed-once\" ]; then\n\
                  : > \"$r/failed-once\"\n\
                  {run}\n\
-                 [ -e \"$r/{RULE}\" ] && : > \"$r/rule-was-written\"\n\
+                 [ -e \"$r/{rule}\" ] && : > \"$r/rule-was-written\"\n\
                  exit {code}\n\
                  fi\n\
                  exec sh \"$@\""
@@ -1444,6 +1452,54 @@ polkit.addRule(function(action, subject) {{
         let (code, out, err) = rig.run(What::Off, &setup, &unused_polkit, "");
         assert_eq!(code, 0, "{out}{err}");
         assert!(!rig.rule().exists());
+        assert!(!engine.remote_admin());
+    }
+
+    /// tasklens-pgcbi: each user has their own rules file. Another user's file, and the file
+    /// from before 1.6.8 when it names another user, survive this user's `on` and `off`, and
+    /// do not count as this user's grant.
+    #[test]
+    fn on_and_off_never_touch_another_users_grant() {
+        let rig = Rig::new();
+        let other = rig.root().join(RULES_DIR).join("49-tasklens-remote-admin-4242.rules");
+        fs::write(&other, rule_text("bob")).expect("write other");
+        let legacy = rig.root().join(LEGACY_RULE);
+        fs::write(&legacy, rule_text("bob")).expect("write legacy");
+        let engine = TestEngine::start(&rig.socket(), false, Saves::Work, 4);
+        let setup = rig.setup();
+        assert_eq!(setup.state(), Ok(RuleFile::Absent));
+        let (code, out, err) = rig.run(What::On, &setup, &unused_polkit, "y\n");
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(rig.rule_file(), Some(rule_text(&own_user())));
+        assert_eq!(setup.state(), Ok(RuleFile::Present));
+        let (code, out, err) = rig.run(What::Off, &setup, &unused_polkit, "");
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(!rig.rule().exists());
+        assert!(!engine.remote_admin());
+        assert_eq!(fs::read_to_string(&other).expect("other"), rule_text("bob"));
+        assert_eq!(fs::read_to_string(&legacy).expect("legacy"), rule_text("bob"));
+    }
+
+    /// tasklens-pgcbi: the file from before 1.6.8 that names this user counts as their grant;
+    /// `on` moves it to this user's own file and `off` removes it.
+    #[test]
+    fn the_old_host_wide_file_for_this_user_is_moved_then_removed() {
+        let rig = Rig::new();
+        let legacy = rig.root().join(LEGACY_RULE);
+        fs::write(&legacy, rule_text(&own_user())).expect("write legacy");
+        let setup = rig.setup();
+        assert_eq!(setup.state(), Ok(RuleFile::Present));
+        let engine = TestEngine::start(&rig.socket(), true, Saves::Work, 4);
+        let (code, out, err) = rig.run(What::On, &setup, &unused_polkit, "y\n");
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(rig.rule_file(), Some(rule_text(&own_user())));
+        assert!(!legacy.exists());
+        fs::write(&legacy, rule_text(&own_user())).expect("write legacy again");
+        let (code, out, err) = rig.run(What::Off, &setup, &unused_polkit, "");
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(!rig.rule().exists());
+        assert!(!legacy.exists());
+        assert_eq!(setup.state(), Ok(RuleFile::Absent));
         assert!(!engine.remote_admin());
     }
 

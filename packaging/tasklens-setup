@@ -39,7 +39,10 @@ SAVED="$STATE_DIR/sensors-saved"
 SAVED_CONF="$STATE_DIR/lm_sensors.before"
 SAVED_ENABLED="$STATE_DIR/lm_sensors-service.enabled"
 POLKIT_RULE="$ROOT/etc/polkit-1/rules.d/49-tasklens.rules"
-REMOTE_ADMIN_RULE="$ROOT/etc/polkit-1/rules.d/49-tasklens-remote-admin.rules"
+# Each user has their own remote-admin rules file, named by uid, so one user's on or off never
+# changes another user's grant. Before 1.6.8 there was one file for the whole host.
+REMOTE_ADMIN_DIR="$ROOT/etc/polkit-1/rules.d"
+REMOTE_ADMIN_LEGACY="$REMOTE_ADMIN_DIR/49-tasklens-remote-admin.rules"
 
 # Runs an external system command, or prints it in test mode.
 run() {
@@ -275,20 +278,33 @@ linger() {
 # this through pkexec and saves remote_admin in engine.toml itself, through the engine socket;
 # this script never writes engine.toml. The command asks `remote-admin state` first and keeps
 # the answer itself; to undo a failed change it runs `on` (present) or `off` (absent).
-remote_admin_on() {
+
+# Sets $user to the name of PKEXEC_UID and $rule to that user's rules file. The name goes
+# into a JavaScript string, so only these characters are allowed.
+remote_admin_user() {
     check_pkexec_uid
     user=$(id -nu -- "$PKEXEC_UID" 2>/dev/null) || {
         echo "tasklens-setup: no user with uid $PKEXEC_UID" >&2
         exit 1
     }
-    # The name goes into a JavaScript string, so only these characters are allowed.
     case $user in
         '' | -* | *[!A-Za-z0-9._-]*)
             echo 'tasklens-setup: the user name has characters a polkit rule cannot hold' >&2
             exit 1
             ;;
     esac
-    tmp="$REMOTE_ADMIN_RULE.tmp"
+    rule="$REMOTE_ADMIN_DIR/49-tasklens-remote-admin-$PKEXEC_UID.rules"
+}
+
+# True when the rules file from before 1.6.8 grants this user. A file that names another user
+# is that user's grant and stays until they run on or off themselves.
+remote_admin_legacy_is_ours() {
+    [ -e "$REMOTE_ADMIN_LEGACY" ] && grep -qF "subject.user != \"$user\")" "$REMOTE_ADMIN_LEGACY"
+}
+
+remote_admin_on() {
+    remote_admin_user
+    tmp="$rule.tmp"
     cat > "$tmp" <<EOF
 polkit.addRule(function(action, subject) {
     if (subject.user != "$user") {
@@ -306,19 +322,24 @@ polkit.addRule(function(action, subject) {
 });
 EOF
     chmod 0644 "$tmp"
-    mv -f "$tmp" "$REMOTE_ADMIN_RULE"
+    mv -f "$tmp" "$rule"
+    if remote_admin_legacy_is_ours; then rm -f "$REMOTE_ADMIN_LEGACY"; fi
     echo 'Enabled'
 }
 
 remote_admin_off() {
-    rm -f "$REMOTE_ADMIN_RULE"
+    remote_admin_user
+    rm -f "$rule"
+    if remote_admin_legacy_is_ours; then rm -f "$REMOTE_ADMIN_LEGACY"; fi
     echo 'Reverted'
 }
 
-# Prints "present" when the rules file exists, else "absent". A user cannot read
-# /etc/polkit-1/rules.d (root:polkitd 0750), so the command asks this.
+# Prints "present" when this user's rules file exists (or the file from before 1.6.8 names
+# them), else "absent". A user cannot read /etc/polkit-1/rules.d (root:polkitd 0750), so the
+# command asks this.
 remote_admin_state() {
-    if [ -e "$REMOTE_ADMIN_RULE" ]; then echo 'present'; else echo 'absent'; fi
+    remote_admin_user
+    if [ -e "$rule" ] || remote_admin_legacy_is_ours; then echo 'present'; else echo 'absent'; fi
 }
 
 usage() {
