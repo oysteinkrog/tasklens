@@ -25,8 +25,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use tl_model::ids::{NodeId, ProcessSeriesId};
-use tl_model::process::{ProcessExtras, ProcessExtrasP2, ProcessRecord};
+use tl_model::ids::{NodeId, ProcessKey, ProcessSeriesId};
+use tl_model::process::{AppCgroupSample, GroupRow, ProcessExtras, ProcessExtrasP2, ProcessRecord};
 use tl_model::remote_proto::{
     DeviceHistoryDelta, HEADER_LEN, KeyedDelta, MAX_FRAME_LEN, Part, ProcessChange,
     ProcessRecordPatch, ProcessRow, ProcessSeriesDelta, ProcessesDelta, ProtoError, SeriesSetDelta,
@@ -44,13 +44,13 @@ pub const COMPLETE_EVERY_NS: TimeNs = 60_000_000_000;
 /// The default size limit of one encoded frame: the envelope's 64 MiB less room for the
 /// `ServerMsg` tag around the frame.
 pub const FRAME_LIMIT: usize = MAX_FRAME_LEN - 16;
-/// The most memory, in bytes, that the series of one applied snapshot may hold: `series`,
-/// `process_series` and `device_history` together. Each frame is capped at 64 MiB, but deltas
-/// add to what the client already holds, so without this a remote engine could grow them
-/// without end. A complete frame must carry all of them within 64 MiB encoded, and an encoded
-/// sample is never under a third of its size in memory, so a real snapshot stays far below
-/// four frames' worth.
-pub const SERIES_BYTES_MAX: usize = 4 * MAX_FRAME_LEN;
+/// The most memory, in bytes, that the parts of one applied snapshot that deltas add to may
+/// hold: the series (`series`, `process_series`, `device_history`) and the rows (`processes`,
+/// `table`), counted by `grown_bytes`. Each frame is capped at 64 MiB, but deltas add to what the
+/// client already holds, so without this a remote engine could grow them without end. A
+/// complete frame must carry all of them within 64 MiB encoded, and their encoding is never
+/// under a third of their size in memory, so a real snapshot stays far below four frames' worth.
+pub const SNAPSHOT_BYTES_MAX: usize = 4 * MAX_FRAME_LEN;
 
 #[derive(Debug)]
 pub enum DeltaError {
@@ -71,8 +71,8 @@ pub enum DeltaError {
         len: usize,
         max: usize,
     },
-    /// The applied snapshot's series would hold more than `SERIES_BYTES_MAX` bytes.
-    SeriesTooLarge {
+    /// The applied snapshot's series and rows would hold more than `SNAPSHOT_BYTES_MAX` bytes.
+    SnapshotTooLarge {
         bytes: usize,
         max: usize,
     },
@@ -96,10 +96,10 @@ impl fmt::Display for DeltaError {
                     "snapshot frame of {len} bytes exceeds the limit of {max}"
                 )
             }
-            DeltaError::SeriesTooLarge { bytes, max } => {
+            DeltaError::SnapshotTooLarge { bytes, max } => {
                 write!(
                     f,
-                    "snapshot series hold {bytes} bytes, over the limit of {max}"
+                    "snapshot series and rows hold {bytes} bytes, over the limit of {max}"
                 )
             }
             DeltaError::Proto(e) => e.fmt(f),
@@ -618,8 +618,8 @@ fn device_history_delta(
 /// Builds the snapshot of `frame`. A complete frame (`base` 0) starts from
 /// `Snapshot::empty`; a delta needs `installed_frame` to be its base and starts from `installed`,
 /// reusing the installed `Arc` of every part the frame does not carry. `sequence` is the client's
-/// own (ADR-005 hub check across engine restarts). A snapshot whose series would hold more than
-/// `SERIES_BYTES_MAX` bytes is an error.
+/// own (ADR-005 hub check across engine restarts). A snapshot whose series and rows would hold
+/// more than `SNAPSHOT_BYTES_MAX` bytes is an error.
 pub fn apply(
     installed: &Snapshot,
     installed_frame: u64,
@@ -631,17 +631,17 @@ pub fn apply(
         installed_frame,
         frame,
         sequence,
-        SERIES_BYTES_MAX,
+        SNAPSHOT_BYTES_MAX,
     )
 }
 
-/// `apply` with `series_max` in place of `SERIES_BYTES_MAX`.
+/// `apply` with `max` in place of `SNAPSHOT_BYTES_MAX`.
 fn apply_limited(
     installed: &Snapshot,
     installed_frame: u64,
     frame: &SnapshotFrame,
     sequence: u64,
-    series_max: usize,
+    max: usize,
 ) -> Result<Snapshot, DeltaError> {
     let empty;
     let base = if frame.base == 0 {
@@ -686,14 +686,106 @@ fn apply_limited(
         )?,
         host_settings: pick(&base.host_settings, &frame.host_settings),
     };
-    let bytes = series_bytes(&snap);
-    if bytes > series_max {
-        return Err(DeltaError::SeriesTooLarge {
-            bytes,
-            max: series_max,
-        });
+    let bytes = grown_bytes(&snap);
+    if bytes > max {
+        return Err(DeltaError::SnapshotTooLarge { bytes, max });
     }
     Ok(snap)
+}
+
+/// The bytes the series and rows of `snap` take in memory: the parts a delta adds to.
+fn grown_bytes(snap: &Snapshot) -> usize {
+    series_bytes(snap) + row_bytes(&snap.processes) + table_bytes(&snap.table)
+}
+
+/// The bytes of a string's text.
+fn text(s: &str) -> usize {
+    s.len()
+}
+
+/// The bytes of an optional string's text.
+fn opt_text(s: &Option<Arc<str>>) -> usize {
+    s.as_deref().map_or(0, text)
+}
+
+/// The bytes of the process rows: the records, their extras and their texts. A text shared by
+/// several rows counts once per row, which only overstates.
+fn row_bytes(p: &ProcessSnapshot) -> usize {
+    let records: usize = p
+        .records
+        .iter()
+        .map(|r| {
+            let m = &r.meta;
+            std::mem::size_of::<ProcessRecord>()
+                + text(&m.comm)
+                + text(&m.name)
+                + opt_text(&m.exe)
+                + opt_text(&m.cmdline)
+                + text(&m.user)
+                + opt_text(&m.cgroup)
+                + opt_text(&m.app_id)
+                + opt_text(&m.icon)
+                + opt_text(&m.description)
+                + opt_text(&m.desktop_path)
+                + text(&m.search_lower)
+        })
+        .sum();
+    let extras: usize = p
+        .extras
+        .iter()
+        .map(|e| {
+            std::mem::size_of::<ProcessExtras>()
+                + text(&e.exe_name)
+                + text(&e.exe_path)
+                + e.wine
+                    .as_deref()
+                    .map_or(0, |w| opt_text(&w.prefix) + opt_text(&w.image))
+        })
+        .sum();
+    let extras_p2: usize = p
+        .extras_p2
+        .iter()
+        .map(|e| {
+            std::mem::size_of::<ProcessExtrasP2>()
+                + opt_text(&e.security_label)
+                + opt_text(&e.sandbox)
+                + opt_text(&e.sched_policy_text)
+                + opt_text(&e.tty)
+                + opt_text(&e.cwd)
+                + e.package.as_deref().map_or(0, |k| {
+                    text(&k.name)
+                        + text(&k.version)
+                        + opt_text(&k.description)
+                        + opt_text(&k.packager)
+                        + opt_text(&k.url)
+                })
+        })
+        .sum();
+    let apps: usize = p
+        .apps
+        .iter()
+        .map(|a| std::mem::size_of::<AppCgroupSample>() + text(&a.cgroup.rel_path))
+        .sum();
+    records
+        + extras
+        + extras_p2
+        + apps
+        + p.coverage.pss_uss.len() * std::mem::size_of::<ProcessKey>()
+}
+
+/// The bytes of the table's rows and group rows.
+fn table_bytes(t: &ProcessTableView) -> usize {
+    let groups = |g: &[GroupRow]| -> usize {
+        g.iter()
+            .map(|g| {
+                std::mem::size_of::<GroupRow>()
+                    + text(&g.name)
+                    + opt_text(&g.icon)
+                    + opt_text(&g.note)
+            })
+            .sum()
+    };
+    t.rows.len() * std::mem::size_of::<TableRow>() + groups(&t.groups) + groups(&t.subtree)
 }
 
 /// The bytes the samples and points of `snap`'s series take in memory.
@@ -2028,7 +2120,7 @@ mod tests {
     fn growing_series_hit_the_total_cap() {
         // Each frame appends 100 samples to one series: small frames, a growing series.
         let mut installed = fixture(3);
-        let limit = series_bytes(&installed) + 250 * std::mem::size_of::<Sample>();
+        let limit = grown_bytes(&installed) + 250 * std::mem::size_of::<Sample>();
         let mut installed_frame = 4;
         let mut ended = None;
         for round in 0..10u64 {
@@ -2066,9 +2158,60 @@ mod tests {
         };
         assert_eq!(round, 2);
         assert!(
-            matches!(e, DeltaError::SeriesTooLarge { max, .. } if max == limit),
+            matches!(e, DeltaError::SnapshotTooLarge { max, .. } if max == limit),
             "{e}"
         );
-        assert!(series_bytes(&installed) <= limit);
+        assert!(grown_bytes(&installed) <= limit);
+    }
+
+    #[test]
+    fn growing_rows_hit_the_total_cap() {
+        // Each frame adds 50 processes by key: small frames, a growing process list.
+        let grown = |base: &Snapshot, n: u32| {
+            let mut s = base.clone();
+            edit_processes(&mut s, |pids, p| {
+                let next = pids.iter().max().copied().unwrap_or(0) + 1;
+                pids.extend(next..next + n);
+                rebuild(p, pids);
+            });
+            s
+        };
+        let base = fixture(3);
+        // Room for 100 more processes: rounds 0 and 1 fit, round 2 is over the cap.
+        let limit = grown_bytes(&grown(&base, 100));
+        let mut installed = base;
+        let mut installed_frame = 4;
+        let mut ended = None;
+        for round in 0..10u64 {
+            let new = grown(&installed, 50);
+            let frame = wire(&encode(
+                Some((installed_frame, &installed)),
+                &new,
+                installed_frame + 1,
+            ));
+            assert!(
+                matches!(&frame.processes, Some(Part::Delta(_))),
+                "round {round} sends a delta"
+            );
+            match apply_limited(&installed, installed_frame, &frame, round, limit) {
+                Ok(snap) => {
+                    installed = snap;
+                    installed_frame += 1;
+                }
+                Err(e) => {
+                    ended = Some((round, e));
+                    break;
+                }
+            }
+        }
+        let Some((round, e)) = ended else {
+            panic!("the rows grew past the cap")
+        };
+        assert_eq!(round, 2);
+        assert!(
+            matches!(e, DeltaError::SnapshotTooLarge { max, .. } if max == limit),
+            "{e}"
+        );
+        assert_eq!(installed.processes.records.len(), 103);
     }
 }
