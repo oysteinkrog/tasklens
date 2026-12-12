@@ -230,6 +230,8 @@ pub async fn kill_tree(cx: &Cx, actx: &ActionCtx, targets: &[ActionTarget]) -> V
 
 /// The three passes of `kill_tree`. A `None` key is a non-process target: `Rejected(Unsupported)`.
 /// A failed open skips the target; a failed stop or kill marks it failed and the passes go on.
+/// A target that stopped but whose kill failed gets SIGCONT, so it is not left stopped
+/// (tasklens-nv7ao).
 fn tree_passes(ops: &dyn ActionOps, keys: &[Option<ProcessKey>], boot: BootId) -> Vec<ActionState> {
     let mut states = Vec::with_capacity(keys.len());
     let mut fds = Vec::with_capacity(keys.len());
@@ -245,14 +247,25 @@ fn tree_passes(ops: &dyn ActionOps, keys: &[Option<ProcessKey>], boot: BootId) -
         states.push(state);
         fds.push(fd);
     }
+    let mut stopped = vec![false; fds.len()];
     for sig in [Signal::Stop, Signal::Kill] {
-        for (state, fd) in states.iter_mut().zip(&fds) {
+        for ((state, fd), stopped) in states.iter_mut().zip(&fds).zip(&mut stopped) {
             let Some(fd) = fd else { continue };
-            if let Err(e) = ops.send_signal(fd, sig)
-                && *state == ActionState::Succeeded
-            {
-                *state = map_ops_error(&e);
+            match ops.send_signal(fd, sig) {
+                Ok(()) => *stopped = sig == Signal::Stop,
+                Err(e) => {
+                    if *state == ActionState::Succeeded {
+                        *state = map_ops_error(&e);
+                    }
+                }
             }
+        }
+    }
+    for (fd, stopped) in fds.iter().zip(&stopped) {
+        if let (Some(fd), true) = (fd, *stopped)
+            && ops.send_signal(fd, Signal::Cont).is_err()
+        {
+            tracing::warn!(target: "tasklens::action", kind = "KillTree", "resume after a failed kill failed");
         }
     }
     for fd in fds.into_iter().flatten() {
@@ -901,6 +914,35 @@ mod tests {
         );
         // Every fd is still closed.
         assert_eq!(log[log.len() - 3..], [1, 2, 3].map(Call::Close));
+    }
+
+    /// tasklens-nv7ao: a target that stopped but could not be killed is resumed, not left
+    /// stopped. The other targets get no SIGCONT.
+    #[test]
+    fn kill_tree_failed_kill_resumes_target() {
+        let eperm = OpsError::Os(Errno::PERM.raw_os_error());
+        let (states, log) = tree(vec![(2, Some(Signal::Kill), eperm)]);
+        assert_eq!(states[1], ActionState::Failed(ActionError::PermissionDenied));
+        let stop = Call::Send(Signal::Stop);
+        let kill = Call::Send(Signal::Kill);
+        assert_eq!(
+            log,
+            [
+                Call::Open(1),
+                Call::Open(2),
+                Call::Open(3),
+                stop,
+                stop,
+                stop,
+                kill,
+                kill,
+                kill,
+                Call::Send(Signal::Cont),
+                Call::Close(1),
+                Call::Close(2),
+                Call::Close(3),
+            ]
+        );
     }
 
     #[test]
