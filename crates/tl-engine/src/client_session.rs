@@ -1794,17 +1794,19 @@ impl ClientSessions {
         self.sessions.iter_mut()
     }
 
-    /// The linked sessions whose snapshot carries their table (`table_demanded`) but whose
-    /// table was not built from `processes`, the processes published with it. A sweep while no
-    /// session asks for the table updates only the processes (`processes::history_only`), so a
-    /// session shown again would get its old table, whose rows name records by index, over the
-    /// new processes. The reducer rebuilds these tables before it publishes.
+    /// The local session and the linked sessions whose snapshot carries their table
+    /// (`table_demanded`) but whose table was not built from `processes`, the processes
+    /// published with it. A sweep while no session asks for the table updates only the
+    /// processes (`processes::history_only`), so a session shown again would get its old table,
+    /// whose rows name records by index, over the new processes. The local session counts too:
+    /// its snapshot always pairs its table with the current processes (tasklens-6rm6x). The
+    /// reducer rebuilds these tables before it publishes.
     pub(crate) fn stale_tables(&self, processes: &Arc<ProcessSnapshot>) -> Vec<ClientSessionId> {
         let current = Arc::downgrade(processes);
         self.sessions
             .iter()
             .filter(|s| {
-                s.link.is_some()
+                (s.id == ClientSessionId::LOCAL || s.link.is_some())
                     && table_demanded(&s.demand)
                     && !Weak::ptr_eq(&s.table_of, &current)
             })

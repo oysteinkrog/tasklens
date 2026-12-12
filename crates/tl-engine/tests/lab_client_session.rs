@@ -603,6 +603,40 @@ fn a_session_gets_only_the_parts_its_demand_asks_for() {
     assert!(Arc::ptr_eq(&kept.table, &back.table));
 }
 
+/// tasklens-6rm6x: the local window hides its table, a history-only sweep replaces the
+/// processes, and the window shows the table again before the next full sweep. The local
+/// snapshot pairs its table with the current processes, so the table must be rebuilt from them.
+#[test]
+fn local_session_shown_again_gets_a_current_table() {
+    let mut rig = Rig::new();
+    let (local_tx, local_rx) = watch::channel(every_table());
+    rig.reducer.as_mut().expect("the reducer is back").demand_rx = Some(local_rx);
+    let mut msgs = data();
+    msgs.push(on(ClientSessionId::LOCAL, table_query(3, "")));
+    let shown = rig.run(msgs);
+    assert_eq!(pids(&shown), [10, 11, 20]);
+
+    // Hidden: this sweep only feeds device history and builds no table. PID 11 exits and 21
+    // and 22 start, so the old table's record indexes no longer match.
+    local_tx.send(Demand::default()).expect("the reducer holds the receiver");
+    let hidden = rig.run(vec![sweep(2_000_000_000, &[10, 20, 21, 22])]);
+    assert!(!Arc::ptr_eq(&hidden.processes, &shown.processes));
+    assert!(
+        Arc::ptr_eq(&hidden.table, &shown.table),
+        "the history-only sweep built no table"
+    );
+
+    // Shown again with no sweep in between.
+    local_tx.send(every_table()).expect("the reducer holds the receiver");
+    let back = rig.run(vec![services(&["alpha.service"])]);
+    let mut carried: Vec<u32> = back.processes.records.iter().map(|r| r.key.pid).collect();
+    carried.sort_unstable();
+    assert!(carried.contains(&22), "the processes are the current ones");
+    let mut rows = pids(&back);
+    rows.sort_unstable();
+    assert_eq!(rows, carried, "one row for each process the snapshot carries");
+}
+
 /// A gated part of a session's snapshot: its name and whether two snapshots hold the same
 /// `Arc` for it.
 type GatedPart = (&'static str, fn(&Snapshot, &Snapshot) -> bool);
