@@ -23,7 +23,7 @@ use tl_model::command::{Command, CommandError};
 use tl_model::demand::Demand;
 use tl_model::details::{ScanId, StringScanOpts};
 use tl_model::ids::ProcessKey;
-use tl_model::journal::{JournalAccess, JournalEvent, JournalQuery};
+use tl_model::journal::{JournalAccess, JournalError, JournalEvent, JournalQuery};
 use tl_model::remote_proto::{
     APP_VERSION, BootPrefix, ClientMsg, FrameHeader, HelloTail, HostIdentity, HostSettings,
     HostSettingsChanges, PROTO, RefuseReason, Refused, ServerMsg, SetHostSettingsReply, StreamId,
@@ -34,7 +34,8 @@ use tl_model::snapshot::Snapshot;
 use tl_model::table::{Manager, TableQuery, UnitRef};
 use tl_model::time::BootId;
 use tl_remote::client::{
-    ACTION_EVENTS, ClientConfig, Connection, FailureLog, LinkStatus, Observed, RemoteClient,
+    ACTION_EVENTS, ClientConfig, Connection, FailureLog, JOURNAL_EVENTS, LinkStatus, Observed,
+    RemoteClient,
 };
 use tl_remote::delta::DeltaEncoder;
 use tl_remote::envelope::{FrameReader, FrameWriter};
@@ -1050,4 +1051,104 @@ fn action_events_pass_only_for_open_actions() {
         (end.kind, end.id, end.end),
         (IdKind::Action, 7, RequestEnd::Done)
     );
+}
+
+/// A server with one journal stream open; the handle's events are not read yet.
+fn open_journal() -> (RemoteClient, Server, tl_model::journal::JournalHandle) {
+    let (client, conns) = client();
+    let mut server = Server::connect(&conns, "home", 1);
+    server.publish(&snapshot(1, 100));
+    server.ack();
+    let handle = client.journal(JournalQuery {
+        unit: UnitRef {
+            manager: Manager::User,
+            name: Arc::from("a.service"),
+        },
+        follow: true,
+    });
+    assert!(matches!(
+        server.recv(),
+        ClientMsg::JournalOpen {
+            stream: StreamId(1),
+            ..
+        }
+    ));
+    (client, server, handle)
+}
+
+fn batch() -> JournalEvent {
+    JournalEvent::Batch {
+        entries: Arc::from([]),
+        older: false,
+        exhausted: false,
+    }
+}
+
+fn journal(event: JournalEvent) -> ServerMsg {
+    ServerMsg::Journal {
+        stream: StreamId(1),
+        event,
+    }
+}
+
+#[test]
+fn journal_error_reaches_a_full_queue() {
+    let (_client, mut server, handle) = open_journal();
+    // The UI reads nothing while the server fills its queue and then ends the stream.
+    for _ in 0..JOURNAL_EVENTS {
+        server.send(&journal(batch()));
+    }
+    server.send(&journal(JournalEvent::Error(JournalError::Overflow)));
+    // Messages are read in order: once this snapshot is acknowledged, all events were read.
+    server.publish(&snapshot(2, 101));
+    let (_, before) = server.ack();
+    assert!(before.is_empty(), "the client closes nothing: {before:?}");
+
+    let events = handle.events();
+    for _ in 0..JOURNAL_EVENTS {
+        assert!(matches!(events.try_recv(), Ok(JournalEvent::Batch { .. })));
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Ok(JournalEvent::Error(JournalError::Overflow))
+    ));
+}
+
+#[test]
+fn journal_overflow_ends_the_stream_with_an_error() {
+    let (_client, mut server, handle) = open_journal();
+    // One batch more than the UI's queue holds, then more that must not arrive.
+    for _ in 0..JOURNAL_EVENTS + 5 {
+        server.send(&journal(batch()));
+    }
+    server.send(&journal(JournalEvent::Error(JournalError::Timeout)));
+    server.publish(&snapshot(2, 101));
+    let (_, before) = server.ack();
+    // The client ends the stream on the server once.
+    assert!(
+        matches!(
+            before.as_slice(),
+            [ClientMsg::JournalClose {
+                stream: StreamId(1)
+            }]
+        ),
+        "{before:?}"
+    );
+
+    let events = handle.events();
+    for _ in 0..JOURNAL_EVENTS {
+        assert!(matches!(events.try_recv(), Ok(JournalEvent::Batch { .. })));
+    }
+    // The UI learns that batches were lost, and the stream is over.
+    assert!(matches!(
+        events.try_recv(),
+        Ok(JournalEvent::Error(JournalError::Overflow))
+    ));
+    assert!(events.is_closed() && events.is_empty());
+    // Dropping the handle sends no second close.
+    drop(handle);
+    server.send(&journal(batch()));
+    server.publish(&snapshot(3, 102));
+    let (_, before) = server.ack();
+    assert!(before.is_empty(), "{before:?}");
 }
