@@ -960,3 +960,41 @@ fn failed_session_keeps_backoff() {
         vec!["home closed the connection".to_owned()]
     );
 }
+
+#[test]
+fn silent_engine_fails_the_attempt_at_the_welcome_deadline() {
+    // The engine reads the `Hello` and then answers nothing, without closing the stream.
+    let (keep_tx, keep_rx) = mpsc::channel::<UnixStream>();
+    let keep = Mutex::new(keep_tx);
+    let connector = move || {
+        let (mut ours, theirs) = UnixStream::pair()?;
+        ours.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let held = ours.try_clone()?;
+        std::thread::spawn(move || {
+            let _ = FrameReader::new().unwrap().read_frame(&mut ours);
+        });
+        keep.lock().unwrap().send(held).unwrap();
+        Connection::unix(theirs)
+    };
+    let config = ClientConfig {
+        hello: HelloTail {
+            pid: 4242,
+            app_id: Arc::from("io.github.oysteinkrog.Tasklens"),
+            bridge: false,
+            want: Want { snapshots: true },
+        },
+        backoff: vec![Duration::from_secs(60)],
+        host: Arc::from("home"),
+        on_failed: FailureLog::default(),
+    };
+    let started = Instant::now();
+    let client =
+        RemoteClient::start_with_welcome_deadline(connector, config, Duration::from_millis(200))
+            .unwrap();
+    let why = wait_failed(&client);
+    assert_eq!(why, "home did not answer within 0.2 s");
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    // The engine's end is still open: only the deadline ended the attempt.
+    let held = keep_rx.recv().unwrap();
+    drop(held);
+}

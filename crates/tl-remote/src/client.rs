@@ -29,7 +29,9 @@
 //! A session that fails before its first snapshot is a failed attempt, not a drop: its status is
 //! `Failed` with the reason, and the backoff keeps growing. When the engine runs another tasklens
 //! version, the reason names both versions (`mismatch_text`). Each new reason goes once to
-//! `ClientConfig::on_failed`, so the app logs it.
+//! `ClientConfig::on_failed`, so the app logs it. An engine that takes `Hello` and sends no
+//! `Welcome` within `WELCOME_DEADLINE` fails the attempt too: the client ends the connection
+//! through its `shutdown`, so it does not stay `Connecting`.
 //!
 //! After a drop the client connects again after 1, 2, 4, 8, 16, then every 30 s. Each new
 //! session starts from a complete frame. Its component versions are the new session's, so each
@@ -80,6 +82,9 @@ pub const JOURNAL_EVENTS: usize = 64;
 /// Journal control messages waiting per stream. A full channel drops the message, as
 /// `JournalHandle` documents.
 const JOURNAL_CONTROLS: usize = 8;
+/// How long the client waits for the engine's `Welcome` after it sent `Hello`. Longer than the
+/// ssh connector's own `SSH_DEADLINE`, so its more exact reason comes first over ssh.
+pub const WELCOME_DEADLINE: Duration = Duration::from_secs(30);
 /// Waits before each reconnect, in order. The last one repeats.
 pub const BACKOFF: [Duration; 6] = [
     Duration::from_secs(1),
@@ -313,6 +318,15 @@ impl RemoteClient {
     /// Starts the connection thread, which connects at once. `latest` is an empty snapshot with
     /// sequence 0 until the first frame is installed.
     pub fn start(connector: impl Connector, config: ClientConfig) -> io::Result<Self> {
+        Self::start_with_welcome_deadline(connector, config, WELCOME_DEADLINE)
+    }
+
+    /// `start` with `welcome` in place of `WELCOME_DEADLINE`, for tests.
+    pub fn start_with_welcome_deadline(
+        connector: impl Connector,
+        config: ClientConfig,
+        welcome: Duration,
+    ) -> io::Result<Self> {
         assert!(!config.backoff.is_empty(), "backoff must not be empty");
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         // Unbounded so final states always fit; `send_event` caps progress at `ACTION_EVENTS`.
@@ -345,7 +359,9 @@ impl RemoteClient {
         let thread_shared = Arc::clone(&shared);
         thread::Builder::new()
             .name("tl-remote-conn".into())
-            .spawn(move || connection_loop(&thread_shared, &connector, &config, &stop_rx))?;
+            .spawn(move || {
+                connection_loop(&thread_shared, &connector, &config, welcome, &stop_rx);
+            })?;
         Ok(Self {
             shared,
             _stop: stop_tx,
@@ -587,6 +603,7 @@ fn connection_loop(
     shared: &Shared,
     connector: &dyn Connector,
     config: &ClientConfig,
+    welcome: Duration,
     stop: &mpsc::Receiver<()>,
 ) {
     let mut attempt = 0usize;
@@ -598,7 +615,7 @@ fn connection_loop(
         }
         set_status(shared, LinkStatus::Connecting);
         let failed = match connector.connect() {
-            Ok(conn) => match run_session(shared, conn, config) {
+            Ok(conn) => match run_session(shared, conn, config, welcome) {
                 SessionEnd::Up => {
                     attempt = 0;
                     logged = None;
@@ -632,8 +649,14 @@ fn set_status(shared: &Shared, status: LinkStatus) {
 
 /// Runs one connection: the handshake, then the session until the stream ends. `Up` when the
 /// session's first snapshot was installed. `Failed` with the reason when the handshake failed or
-/// the session ended before its first snapshot.
-fn run_session(shared: &Shared, conn: Connection, config: &ClientConfig) -> SessionEnd {
+/// the session ended before its first snapshot. A `Welcome` that does not come within `welcome`
+/// ends the connection and fails the attempt.
+fn run_session(
+    shared: &Shared,
+    conn: Connection,
+    config: &ClientConfig,
+    welcome: Duration,
+) -> SessionEnd {
     let Connection {
         mut reader,
         mut writer,
@@ -652,13 +675,32 @@ fn run_session(shared: &Shared, conn: Connection, config: &ClientConfig) -> Sess
         Ok(frames) => frames,
         Err(e) => return SessionEnd::Failed(Arc::from(e.to_string())),
     };
-    let (identity, their_version) = match handshake(
+    let watchdog = match Watchdog::start(welcome, Arc::clone(&shutdown)) {
+        Ok(watchdog) => watchdog,
+        Err(e) => {
+            shutdown();
+            lock(&shared.state).shutdown = None;
+            return SessionEnd::Failed(Arc::from(e.to_string()));
+        }
+    };
+    let answer = handshake(
         &mut reader,
         &mut writer,
         &frames,
         &config.hello,
         &config.host,
-    ) {
+    );
+    // A watchdog that fired first has ended the connection: its reason wins over the read error.
+    let answer = if watchdog.finish() {
+        Err(Arc::from(format!(
+            "{} did not answer within {} s",
+            config.host,
+            welcome.as_secs_f32()
+        )))
+    } else {
+        answer
+    };
+    let (identity, their_version) = match answer {
         Ok(welcome) => welcome,
         Err(reason) => {
             shutdown();
@@ -778,6 +820,54 @@ enum SessionError {
     Closed,
     /// A read, decode or apply error.
     Bad(String),
+}
+
+/// Ends a connection whose handshake takes longer than its deadline, through the connection's
+/// `shutdown`, which works for every transport.
+struct Watchdog {
+    state: Arc<Mutex<WatchdogState>>,
+    /// Dropped by `finish`, which wakes the watchdog thread at once.
+    done: mpsc::Sender<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatchdogState {
+    Waiting,
+    Finished,
+    Fired,
+}
+
+impl Watchdog {
+    fn start(deadline: Duration, shutdown: Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(WatchdogState::Waiting));
+        let (done, done_rx) = mpsc::channel::<()>();
+        let thread_state = Arc::clone(&state);
+        thread::Builder::new()
+            .name("tl-remote-hello".into())
+            .spawn(move || {
+                if done_rx.recv_timeout(deadline) == Err(RecvTimeoutError::Timeout) {
+                    let mut st = lock(&thread_state);
+                    // Under the lock, so `finish` either sees it fired or stops it.
+                    if *st == WatchdogState::Waiting {
+                        *st = WatchdogState::Fired;
+                        shutdown();
+                    }
+                }
+            })?;
+        Ok(Self { state, done })
+    }
+
+    /// Stops the watchdog. True when it fired first and ended the connection.
+    fn finish(self) -> bool {
+        let fired = {
+            let mut st = lock(&self.state);
+            let fired = *st == WatchdogState::Fired;
+            *st = WatchdogState::Finished;
+            fired
+        };
+        drop(self.done);
+        fired
+    }
 }
 
 /// Sends `Hello` and reads the server's answer: the engine's identity and its app version.
