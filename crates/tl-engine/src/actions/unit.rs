@@ -111,15 +111,44 @@ pub struct JobRemovedSignal {
     pub result: Arc<str>,
 }
 
+/// How many `JobRemoved` signals a `JobStream` keeps while the method call that names the job
+/// is still running. systemd job paths are never reused, so only the newest ones matter.
+const EARLY_SIGNALS: usize = 256;
+
 /// The `JobRemoved` signals of one manager. Dropping it removes the match.
 pub struct JobStream {
     inner: Pin<Box<dyn Stream<Item = JobRemovedSignal> + Send>>,
+    /// Signals read by `drain` before the job path was known, oldest first.
+    early: std::collections::VecDeque<JobRemovedSignal>,
+    /// The stream returned `None` during `drain`; it is not polled again.
+    ended: bool,
 }
 
 impl JobStream {
     pub fn new(signals: impl Stream<Item = JobRemovedSignal> + Send + 'static) -> Self {
         Self {
             inner: Box::pin(signals),
+            early: std::collections::VecDeque::new(),
+            ended: false,
+        }
+    }
+
+    /// Reads every signal that is ready now into the early buffer, keeping the newest
+    /// `EARLY_SIGNALS`. `job_call` runs it while the method call waits: an unread zbus match
+    /// stream fills its queue (64 in zbus 5) and then stops all receipt on the connection, the
+    /// method reply included (tasklens-gxgcr).
+    fn drain(&mut self, task: &mut std::task::Context<'_>) {
+        while !self.ended {
+            match self.inner.as_mut().poll_next(task) {
+                std::task::Poll::Ready(Some(signal)) => {
+                    if self.early.len() == EARLY_SIGNALS {
+                        self.early.pop_front();
+                    }
+                    self.early.push_back(signal);
+                }
+                std::task::Poll::Ready(None) => self.ended = true,
+                std::task::Poll::Pending => return,
+            }
         }
     }
 
@@ -131,6 +160,15 @@ impl JobStream {
         cx: &Cx,
         job: &str,
     ) -> Result<Option<Arc<str>>, UnitBusError> {
+        if let Some(i) = self.early.iter().position(|s| &*s.job == job) {
+            let result = self.early.remove(i).map(|s| s.result);
+            self.early.clear();
+            return Ok(result);
+        }
+        self.early.clear();
+        if self.ended {
+            return Err(UnitBusError::Closed);
+        }
         let start = cx.now();
         loop {
             let waited = Duration::from_nanos(cx.now().duration_since(start));
@@ -590,7 +628,18 @@ async fn job_call(
         Value::from(unit.name.to_string()),
         Value::from(JOB_MODE.to_owned()),
     ];
-    let reply = match bus.call(cx, method, &args, call_timeout(manager)).await {
+    // The signal stream is read while the call waits (a polkit prompt can take minutes), so
+    // its queue never fills and stalls the connection (tasklens-gxgcr).
+    let mut call = std::pin::pin!(bus.call(cx, method, &args, call_timeout(manager)));
+    let reply = std::future::poll_fn(|task| {
+        let done = call.as_mut().poll(task);
+        if done.is_pending() {
+            jobs.drain(task);
+        }
+        done
+    })
+    .await;
+    let reply = match reply {
         Ok(reply) => reply,
         Err(e) => return map_bus_error(&e, method),
     };
@@ -972,6 +1021,86 @@ mod tests {
                 error_name: None
             })
         );
+    }
+
+    /// A bus whose `JobRemoved` stream holds at most 64 signals, like a zbus match stream. Its
+    /// method call emits 100 signals of other jobs, then the `done` of its own job, then replies:
+    /// the way unrelated jobs finish while a polkit prompt is open. Each emit waits for room.
+    struct FloodBus {
+        tx: async_channel::Sender<JobRemovedSignal>,
+        rx: async_channel::Receiver<JobRemovedSignal>,
+    }
+
+    impl UnitBus for FloodBus {
+        fn call<'a>(
+            &'a self,
+            _cx: &'a Cx,
+            _method: &'a str,
+            _args: &'a [Value<'static>],
+            _timeout: Duration,
+        ) -> BusFuture<'a, OwnedValue> {
+            Box::pin(async move {
+                let signal = |id: u32, job: &str, result: &str| JobRemovedSignal {
+                    id,
+                    job: job.into(),
+                    unit: "app.service".into(),
+                    result: result.into(),
+                };
+                for id in 0..100 {
+                    // The connection stalls here while the queue is full and nobody reads it.
+                    let _ = self.tx.send(signal(id, OTHER_JOB, "done")).await;
+                }
+                let _ = self.tx.send(signal(100, JOB, "done")).await;
+                job_reply()
+            })
+        }
+
+        fn job_removed<'a>(&'a self, _cx: &'a Cx) -> BusFuture<'a, JobStream> {
+            let rx = self.rx.clone();
+            Box::pin(async move { Ok(JobStream::new(rx)) })
+        }
+
+        fn get_property<'a>(
+            &'a self,
+            _cx: &'a Cx,
+            _unit_path: &'a str,
+            _iface: &'a str,
+            _name: &'a str,
+        ) -> BusFuture<'a, OwnedValue> {
+            Box::pin(async { Err(UnitBusError::NoConnection) })
+        }
+    }
+
+    /// tasklens-gxgcr: the `JobRemoved` stream is read while the method call waits, so 100
+    /// signals during the call do not stall it, and the job's own `done`, sent before the reply,
+    /// is still found.
+    #[test]
+    fn unit_job_signals_during_call_are_drained() {
+        let (tx, rx) = async_channel::bounded(64);
+        let bus: Arc<dyn UnitBus> = Arc::new(FloodBus { tx, rx });
+        let (events, _events_rx) = async_channel::bounded(16);
+        let (msgs, _msgs_rx) = asupersync::channel::mpsc::channel(16);
+        let pick: UnitBusOverride = Arc::new(move |_| Some(Arc::clone(&bus)));
+        let actx = Arc::new(ActionCtx {
+            events,
+            msgs,
+            ops: Arc::new(NoOps),
+            boot_id: BootId(1),
+            uid: 1000,
+            config: Arc::new(EngineConfig::new(
+                EngineMode::Full,
+                PathBuf::from("/nonexistent"),
+            )),
+            systemd_system: ManagerConnSlot::new(),
+            systemd_user: ManagerConnSlot::new(),
+            openers: None,
+            helper: None,
+            destroy_support_sent: AtomicBool::new(false),
+            unit_bus_override: Some(pick),
+            startup_paths: crate::actions::startup::StartupPaths::from_env(),
+        });
+        let (_lab, out, _handle) = start(actx, ActionKind::UnitStart, unit(Manager::System));
+        assert_eq!(*out.lock().unwrap(), Some(ActionState::Succeeded));
     }
 
     /// The fake queues the signal when the match is added, before the call replies.
