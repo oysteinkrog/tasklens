@@ -162,6 +162,23 @@ impl Server {
         numbers
     }
 
+    /// Waits until the client has read everything sent before and has written every control
+    /// message it queued: sends `snap`, takes its Ack, then reads up to a command the client
+    /// sends after that. The writer sends the newest Ack ahead of the control path, so a control
+    /// message queued before the Ack can follow it, but it always comes before that command.
+    /// Returns the messages read on the way, without the Ack and the command.
+    fn settle(&mut self, client: &RemoteClient, snap: &Snapshot) -> Vec<ClientMsg> {
+        self.publish(snap);
+        let (_, mut got) = self.ack();
+        client.send(Command::SetupStatus).unwrap();
+        loop {
+            match self.recv() {
+                ClientMsg::Command(Command::SetupStatus) => return got,
+                other => got.push(other),
+            }
+        }
+    }
+
     /// Reads until an `Ack`, passes it to the encoder and returns it with the messages before it.
     fn ack(&mut self) -> (u64, Vec<ClientMsg>) {
         let mut before = Vec::new();
@@ -1093,16 +1110,15 @@ fn journal(event: JournalEvent) -> ServerMsg {
 
 #[test]
 fn journal_error_reaches_a_full_queue() {
-    let (_client, mut server, handle) = open_journal();
+    let (client, mut server, handle) = open_journal();
     // The UI reads nothing while the server fills its queue and then ends the stream.
     for _ in 0..JOURNAL_EVENTS {
         server.send(&journal(batch()));
     }
     server.send(&journal(JournalEvent::Error(JournalError::Overflow)));
     // Messages are read in order: once this snapshot is acknowledged, all events were read.
-    server.publish(&snapshot(2, 101));
-    let (_, before) = server.ack();
-    assert!(before.is_empty(), "the client closes nothing: {before:?}");
+    let sent = server.settle(&client, &snapshot(2, 101));
+    assert!(sent.is_empty(), "the client closes nothing: {sent:?}");
 
     let events = handle.events();
     for _ in 0..JOURNAL_EVENTS {
@@ -1116,23 +1132,22 @@ fn journal_error_reaches_a_full_queue() {
 
 #[test]
 fn journal_overflow_ends_the_stream_with_an_error() {
-    let (_client, mut server, handle) = open_journal();
+    let (client, mut server, handle) = open_journal();
     // One batch more than the UI's queue holds, then more that must not arrive.
     for _ in 0..JOURNAL_EVENTS + 5 {
         server.send(&journal(batch()));
     }
     server.send(&journal(JournalEvent::Error(JournalError::Timeout)));
-    server.publish(&snapshot(2, 101));
-    let (_, before) = server.ack();
+    let sent = server.settle(&client, &snapshot(2, 101));
     // The client ends the stream on the server once.
     assert!(
         matches!(
-            before.as_slice(),
+            sent.as_slice(),
             [ClientMsg::JournalClose {
                 stream: StreamId(1)
             }]
         ),
-        "{before:?}"
+        "{sent:?}"
     );
 
     let events = handle.events();
@@ -1148,9 +1163,8 @@ fn journal_overflow_ends_the_stream_with_an_error() {
     // Dropping the handle sends no second close.
     drop(handle);
     server.send(&journal(batch()));
-    server.publish(&snapshot(3, 102));
-    let (_, before) = server.ack();
-    assert!(before.is_empty(), "{before:?}");
+    let sent = server.settle(&client, &snapshot(3, 102));
+    assert!(sent.is_empty(), "{sent:?}");
 }
 
 #[test]
