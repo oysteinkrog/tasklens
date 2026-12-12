@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use tl_model::ids::{NodeId, ProcessKey, ProcessSeriesId};
+use tl_model::ids::{GraphTarget, NodeId, ProcessKey, ProcessSeriesId, SeriesId};
 use tl_model::process::{AppCgroupSample, GroupRow, ProcessExtras, ProcessExtrasP2, ProcessRecord};
 use tl_model::remote_proto::{
     DeviceHistoryDelta, HEADER_LEN, KeyedDelta, MAX_FRAME_LEN, Part, ProcessChange,
@@ -788,23 +788,38 @@ fn table_bytes(t: &ProcessTableView) -> usize {
     t.rows.len() * std::mem::size_of::<TableRow>() + groups(&t.groups) + groups(&t.subtree)
 }
 
-/// The bytes the samples and points of `snap`'s series take in memory.
+/// The bytes `snap`'s series take in memory: each entry with its view and key, even an empty
+/// one, and the samples and points.
 fn series_bytes(snap: &Snapshot) -> usize {
-    let views = |v: &[Arc<SeriesView>]| v.iter().map(|v| v.samples.len()).sum::<usize>();
-    let keyed = |v: &[(ProcessSeriesId, Arc<SeriesView>)]| {
-        v.iter().map(|(_, v)| v.samples.len()).sum::<usize>()
+    use std::mem::size_of;
+    let view = |v: &SeriesView| size_of::<SeriesView>() + v.samples.len() * size_of::<Sample>();
+    let views = |v: &[Arc<SeriesView>]| {
+        v.iter()
+            .map(|v| size_of::<Arc<SeriesView>>() + view(v))
+            .sum::<usize>()
     };
-    let samples = views(&snap.series.series)
-        + views(&snap.series.slow)
-        + keyed(&snap.process_series.series)
-        + keyed(&snap.process_series.slow);
+    let keyed = |v: &[(ProcessSeriesId, Arc<SeriesView>)]| {
+        v.iter()
+            .map(|(k, v)| {
+                let name = match &k.target {
+                    GraphTarget::Process(_) => 0,
+                    GraphTarget::Name(t) | GraphTarget::App(t) => text(t),
+                };
+                size_of::<(ProcessSeriesId, Arc<SeriesView>)>() + name + view(v)
+            })
+            .sum::<usize>()
+    };
     let points: usize = snap
         .device_history
         .series
         .iter()
-        .map(|(_, p)| p.len())
+        .map(|(_, p)| size_of::<(SeriesId, Arc<[HistPoint]>)>() + p.len() * size_of::<HistPoint>())
         .sum();
-    samples * std::mem::size_of::<Sample>() + points * std::mem::size_of::<HistPoint>()
+    views(&snap.series.series)
+        + views(&snap.series.slow)
+        + keyed(&snap.process_series.series)
+        + keyed(&snap.process_series.slow)
+        + points
 }
 
 fn pick<T>(base: &Arc<T>, sent: &Option<Arc<T>>) -> Arc<T> {
@@ -2213,5 +2228,66 @@ mod tests {
             "{e}"
         );
         assert_eq!(installed.processes.records.len(), 103);
+    }
+
+    #[test]
+    fn empty_series_count_toward_the_cap() {
+        // Each frame adds 1,000 process series with no samples: they cost entries, not samples.
+        let grown = |base: &Snapshot, from: u32, n: u32| {
+            let mut s = base.clone();
+            let mut ps = (*base.process_series).clone();
+            let mut series = ps.series.to_vec();
+            series.extend((from..from + n).map(|pid| {
+                (
+                    ProcessSeriesId {
+                        target: GraphTarget::Process(key(pid)),
+                        column: ColumnId::Cpu,
+                    },
+                    view(sid(1), 0, 0),
+                )
+            }));
+            series.sort_by(|a, b| a.0.cmp(&b.0));
+            ps.series = series.into();
+            ps.header.version += 1;
+            s.process_series = Arc::new(ps);
+            s
+        };
+        let base = fixture(3);
+        // Room for 2,000 more series: rounds 0 and 1 fit, round 2 is over the cap.
+        let limit = grown_bytes(&grown(&base, 1000, 2000));
+        let mut installed = base;
+        let mut installed_frame = 4;
+        let mut ended = None;
+        for round in 0..10u32 {
+            let new = grown(&installed, 1000 + round * 1000, 1000);
+            let frame = wire(&encode(
+                Some((installed_frame, &installed)),
+                &new,
+                installed_frame + 1,
+            ));
+            assert!(
+                matches!(&frame.process_series, Some(Part::Delta(_))),
+                "round {round} sends a delta"
+            );
+            match apply_limited(&installed, installed_frame, &frame, u64::from(round), limit) {
+                Ok(snap) => {
+                    installed = snap;
+                    installed_frame += 1;
+                }
+                Err(e) => {
+                    ended = Some((round, e));
+                    break;
+                }
+            }
+        }
+        let Some((round, e)) = ended else {
+            panic!("the series list grew past the cap")
+        };
+        assert_eq!(round, 2);
+        assert!(
+            matches!(e, DeltaError::SnapshotTooLarge { max, .. } if max == limit),
+            "{e}"
+        );
+        assert_eq!(installed.process_series.series.len(), 2001);
     }
 }
