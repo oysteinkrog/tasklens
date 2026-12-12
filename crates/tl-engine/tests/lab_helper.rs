@@ -502,6 +502,7 @@ fn calls_are_serial() {
 fn abandoned_call_never_runs() {
     let (fake, env) = Fake::new(true);
     lock(&fake.state).answers = [Answer::Replies(1), Answer::Replies(1)].into();
+    let spawns = Arc::clone(&fake.spawns);
     run(lab(9), env, |cx, handle, _helper| async move {
         // The caller's `call` future was dropped: both of its receivers are gone.
         let (replies, rx) = async_channel::unbounded();
@@ -515,6 +516,11 @@ fn abandoned_call_never_runs() {
             done,
         };
         handle.send(&cx, msg).await.expect("queued");
+        // A barrier: the task takes this read only after the abandoned call. It finds no
+        // session, so the abandoned call started none (no polkit prompt).
+        let read = handle.read(&cx, signal_req(), Duration::from_secs(2)).await;
+        assert_eq!(read, Err(HelperReadError::NotRunning));
+        assert_eq!(spawns.load(Ordering::SeqCst), 0, "no start for the abandoned call");
         let live = handle
             .call(&cx, signal_req(), None, Duration::from_secs(2))
             .await
@@ -676,13 +682,12 @@ fn scan_req() -> HelperRequest {
     }
 }
 
-/// qfx.18: dropping a `read_stream` stops the scan with `CancelScan` for its frame `seq` (1,
-/// after the `Hello`). The lab runs the helper call inline, so the stream is dropped before the
-/// task takes it and the first reply finds no receiver.
+/// qfx.18, tasklens-umn0i: a `read_stream` dropped before the task takes it sends nothing: no
+/// scan starts, so no `CancelScan` is needed, and the session stays. A stream dropped while the
+/// helper scans gets `CancelScan` (`detail_helper` tests and `session.rs` unit tests).
 #[test]
-fn read_stream_drop_sends_cancel_scan() {
+fn read_stream_dropped_before_start_sends_nothing() {
     let (fake, env) = Fake::new(true);
-    // The scan's two replies, then the `Ok` of the cancel frame.
     lock(&fake.state).answers = [Answer::Replies(2), Answer::Replies(1)].into();
     run(lab(25), env, |cx, handle, _helper| async move {
         handle.send(&cx, HelperMsg::Start).await.expect("queued");
@@ -695,10 +700,7 @@ fn read_stream_drop_sends_cancel_scan() {
         time::sleep(cx.now(), Duration::from_millis(10)).await;
         assert_eq!(handle.state(), HelperState::Unlocked, "the session stays");
     });
-    assert_eq!(
-        requests(&fake),
-        [scan_req(), HelperRequest::CancelScan { seq: 1 }]
-    );
+    assert!(requests(&fake).is_empty(), "nothing reached the helper");
 }
 
 /// qfx.18: a `read_stream` while `Locked` starts nothing and ends with `NotRunning`.
