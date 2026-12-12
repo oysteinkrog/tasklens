@@ -17,9 +17,12 @@
 //! engine does: the UI gets `JournalError::Overflow`, the events close and `JournalClose` goes
 //! to the server.
 //!
-//! A writer thread per connection sends what the client queues, in this order: the control path
-//! (`Ack`, `JournalClose`), which has no limit, so it works when the command queue is full; the
-//! newest demand; then the command queue of `COMMAND_QUEUE` messages. `send` never blocks: a full
+//! A writer thread per connection sends what the client queues, in this order: the newest `Ack`;
+//! the control path (`JournalClose`), which has no limit, so it works when the command queue is
+//! full; the newest demand; then the command queue of `COMMAND_QUEUE` messages. The `Ack` waits in
+//! a slot of one: a newer frame's `Ack` replaces one not yet written, so an engine that sends
+//! frames and reads nothing cannot grow the client's queue. A conforming engine has one frame in
+//! flight, so it never sees the difference. `send` never blocks: a full
 //! queue is `Err(Busy)`, no connection is `Err(EngineStopped)`. A `JournalClose` that overtakes
 //! its stream's `JournalOpen` is held back by the writer, which then sends neither.
 //!
@@ -121,9 +124,9 @@ pub enum Observed {
     /// returned that value since the session opened; `latest_with_generation` returns it once
     /// the snapshot is stored.
     Generation(u64),
-    /// `Ack { frame }` is about to be pushed on the control path. The reader holds the client's
-    /// state lock from this report until the Ack is pushed and the writer is rung, so any client
-    /// call that takes the lock and returns after this report finds the Ack queued.
+    /// `Ack { frame }` is about to be put in the writer's Ack slot. The reader holds the client's
+    /// state lock from this report until the Ack is in the slot and the writer is rung, so any
+    /// client call that takes the lock and returns after this report finds the Ack queued.
     AckQueued(u64),
     /// `Ack { frame }` is about to be written to the stream.
     AckWritten(u64),
@@ -300,6 +303,8 @@ struct State {
 
 /// The writer's inputs for one session.
 struct Link {
+    /// The newest frame to acknowledge, not yet written.
+    ack: Arc<Mutex<Option<u64>>>,
     control: async_channel::Sender<ClientMsg>,
     commands: async_channel::Sender<ClientMsg>,
     demand: Arc<Mutex<Option<Demand>>>,
@@ -805,10 +810,10 @@ fn run_session(
                     st.status = Some(LinkStatus::Connected);
                 }
                 if let Some(link) = &st.link {
-                    // Reported before the push: a writer already in its loop can take the Ack
+                    // Reported before the store: a writer already in its loop can take the Ack
                     // without waiting for `ring`, so `AckWritten` must not be able to come first.
                     observe!(shared.observer, Observed::AckQueued(frame.frame));
-                    link.queue_control(ClientMsg::Ack { frame: frame.frame });
+                    *lock(&link.ack) = Some(frame.frame);
                     link.ring();
                 }
             }
@@ -972,6 +977,7 @@ fn handshake(
 
 /// The writer's ends of one session's queues.
 struct WriterInputs {
+    ack: Arc<Mutex<Option<u64>>>,
     control: async_channel::Receiver<ClientMsg>,
     commands: async_channel::Receiver<ClientMsg>,
     demand: Arc<Mutex<Option<Demand>>>,
@@ -989,7 +995,9 @@ fn open_link(shared: &Shared, identity: HostIdentity) -> (u64, WriterInputs) {
     let (doorbell_tx, doorbell) = async_channel::bounded(1);
     let mut st = lock(&shared.state);
     let demand = Arc::new(Mutex::new(st.demand.clone()));
+    let ack = Arc::new(Mutex::new(None));
     let link = Link {
+        ack: Arc::clone(&ack),
         control: control_tx,
         commands: commands_tx,
         demand: Arc::clone(&demand),
@@ -1015,6 +1023,7 @@ fn open_link(shared: &Shared, identity: HostIdentity) -> (u64, WriterInputs) {
     (
         session,
         WriterInputs {
+            ack,
             control,
             commands,
             demand,
@@ -1132,14 +1141,17 @@ fn spawn_writer(
     }
 }
 
-/// Writes queued messages, control path first, until the session's link is dropped.
+/// Writes queued messages, the Ack and the control path first, until the session's link is
+/// dropped.
 fn write_loop(mut writer: Box<dyn Write + Send>, inputs: &WriterInputs) -> io::Result<()> {
     let mut frames = FrameWriter::new().map_err(io::Error::other)?;
     let mut out = Vec::new();
     let mut streams = StreamOrder::default();
     while inputs.doorbell.recv_blocking().is_ok() {
         loop {
-            let msg = if let Ok(msg) = inputs.control.try_recv() {
+            let msg = if let Some(frame) = lock(&inputs.ack).take() {
+                ClientMsg::Ack { frame }
+            } else if let Ok(msg) = inputs.control.try_recv() {
                 msg
             } else if let Some(demand) = lock(&inputs.demand).take() {
                 ClientMsg::SetDemand(demand)

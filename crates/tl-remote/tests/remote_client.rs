@@ -1152,3 +1152,37 @@ fn journal_overflow_ends_the_stream_with_an_error() {
     let (_, before) = server.ack();
     assert!(before.is_empty(), "{before:?}");
 }
+
+#[test]
+fn unwritten_acks_keep_only_the_newest() {
+    let (client, conns) = client();
+    let steps = client.observe();
+    let (mut server, gate) = gated_server(&conns);
+    // The writer takes a command and waits at the gate with it, as if the engine read nothing.
+    gate.set(true);
+    client.send(Command::SetupStatus).unwrap();
+    wait_for("the writer at the gate", || {
+        (gate.waiting.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    // The engine sends frame after frame without waiting for their Acks.
+    for frame in 10..=40 {
+        let built = tl_remote::delta::encode(None, &snapshot(frame, 100), frame);
+        server.send(&ServerMsg::Snapshot(Box::new(built)));
+    }
+    wait_step("the last Ack queued", &steps, |s| {
+        (*s == Observed::AckQueued(40)).then_some(())
+    });
+    assert_eq!(client.status(), LinkStatus::Connected);
+    client.send(Command::ResetBaselines).unwrap();
+    gate.set(false);
+    assert!(is_command(&server.recv(), |c| matches!(
+        c,
+        Command::SetupStatus
+    )));
+    // One Ack, for the newest frame, and then the next command: the older Acks were replaced.
+    assert!(matches!(server.recv(), ClientMsg::Ack { frame: 40 }));
+    assert!(is_command(&server.recv(), |c| matches!(
+        c,
+        Command::ResetBaselines
+    )));
+}
