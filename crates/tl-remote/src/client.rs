@@ -11,11 +11,13 @@
 //!   action event goes on only while its action is open, and each open action passes at most
 //!   one final state per target plus its summary, so the engine cannot fill the queue.
 //!
-//! A journal stream holds `JOURNAL_EVENTS` events for the UI, plus one place kept for its
-//! terminal `JournalEvent::Error`, so that error always reaches the UI. When an event comes for a
-//! stream the UI is that far behind on, the client ends the stream itself, as the in-process
-//! engine does: the UI gets `JournalError::Overflow`, the events close and `JournalClose` goes
-//! to the server.
+//! A journal stream holds `JOURNAL_EVENTS` events for the UI, plus one place kept for its last
+//! event, `JournalError::Overflow`, so that error always reaches the UI. A stream ends with it in
+//! two cases: the server sends it (the server's queue for the stream was full and the server
+//! stopped the stream), or an event comes for a stream the UI is `JOURNAL_EVENTS` behind on, as
+//! the in-process engine does. Then the UI gets the error, the events close and `JournalClose`
+//! goes to the server, which keeps a stopped stream until that close. Other errors, such as a
+//! page that timed out, do not end the stream and wait in the queue like a batch.
 //!
 //! A writer thread per connection sends what the client queues, in this order: the newest `Ack`;
 //! the control path (`JournalClose`), which has no limit, so it works when the command queue is
@@ -90,7 +92,7 @@ pub const COMMAND_QUEUE: usize = 64;
 /// must reach the UI. Final states are limited per action instead (`State::finals`).
 pub const ACTION_EVENTS: usize = 256;
 /// Journal events waiting for the UI per stream, the server's per-stream batch queue. The
-/// channel holds one more, kept for the stream's terminal error.
+/// channel holds one more, kept for the `JournalError::Overflow` that ends the stream.
 pub const JOURNAL_EVENTS: usize = 64;
 /// Journal control messages waiting per stream. A full channel drops the message, as
 /// `JournalHandle` documents.
@@ -560,7 +562,7 @@ impl EngineClient for RemoteClient {
     /// the handle's events are closed at once. Dropping the handle sends `JournalClose` on the
     /// control path.
     fn journal(&self, query: JournalQuery) -> JournalHandle {
-        // One more than `JOURNAL_EVENTS`: the place kept for the terminal error.
+        // One more than `JOURNAL_EVENTS`: the place kept for the Overflow that ends the stream.
         let (events_tx, events_rx) = async_channel::bounded(JOURNAL_EVENTS + 1);
         let (control_tx, control_rx) = async_channel::bounded(JOURNAL_CONTROLS);
         let handle = JournalHandle::new(events_rx, control_tx);
@@ -657,14 +659,16 @@ fn close_stream(st: &mut State, session: u64, stream: StreamId) {
     }
 }
 
-/// Passes a journal event to its stream's handle. A terminal error always fits, in the place
-/// kept for it. Any other event that finds `JOURNAL_EVENTS` waiting ends the stream: the UI gets
-/// `JournalError::Overflow` as its last event and the server gets `JournalClose`.
+/// Passes a journal event to its stream's handle. `JournalError::Overflow` from the server, or
+/// any event that finds `JOURNAL_EVENTS` waiting, ends the stream: the UI gets
+/// `JournalError::Overflow` as its last event, in the place kept for it, and the server gets
+/// `JournalClose`.
 fn pass_journal(st: &mut State, stream: StreamId, event: JournalEvent) {
     let Some(journal) = st.journals.get(&stream) else {
         return;
     };
-    if matches!(event, JournalEvent::Error(_)) || journal.events.len() < JOURNAL_EVENTS {
+    let stopped = matches!(event, JournalEvent::Error(JournalError::Overflow));
+    if !stopped && journal.events.len() < JOURNAL_EVENTS {
         let _ = journal.events.try_send(event);
         return;
     }

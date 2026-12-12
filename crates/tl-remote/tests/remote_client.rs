@@ -1118,7 +1118,16 @@ fn journal_error_reaches_a_full_queue() {
     server.send(&journal(JournalEvent::Error(JournalError::Overflow)));
     // Messages are read in order: once this snapshot is acknowledged, all events were read.
     let sent = server.settle(&client, &snapshot(2, 101));
-    assert!(sent.is_empty(), "the client closes nothing: {sent:?}");
+    // The server stopped the stream: the client closes it there, once.
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ClientMsg::JournalClose {
+                stream: StreamId(1)
+            }]
+        ),
+        "{sent:?}"
+    );
 
     let events = handle.events();
     for _ in 0..JOURNAL_EVENTS {
@@ -1128,6 +1137,50 @@ fn journal_error_reaches_a_full_queue() {
         events.try_recv(),
         Ok(JournalEvent::Error(JournalError::Overflow))
     ));
+    // The error is the stream's last event, although the UI keeps the handle.
+    assert!(events.is_closed() && events.is_empty());
+}
+
+#[test]
+fn journal_error_other_than_overflow_keeps_the_stream() {
+    let (client, mut server, handle) = open_journal();
+    // A page that timed out: the engine reports it and the stream goes on.
+    server.send(&journal(JournalEvent::Error(JournalError::Timeout)));
+    server.send(&journal(batch()));
+    let sent = server.settle(&client, &snapshot(2, 101));
+    assert!(sent.is_empty(), "the client closes nothing: {sent:?}");
+    let events = handle.events();
+    assert!(matches!(
+        events.try_recv(),
+        Ok(JournalEvent::Error(JournalError::Timeout))
+    ));
+    assert!(matches!(events.try_recv(), Ok(JournalEvent::Batch { .. })));
+    assert!(!events.is_closed());
+
+    // Such an error does not take the place kept for the Overflow: with the queue full it ends
+    // the stream like a batch would, and the UI still gets the Overflow.
+    for _ in 0..JOURNAL_EVENTS {
+        server.send(&journal(batch()));
+    }
+    server.send(&journal(JournalEvent::Error(JournalError::Timeout)));
+    let sent = server.settle(&client, &snapshot(3, 102));
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ClientMsg::JournalClose {
+                stream: StreamId(1)
+            }]
+        ),
+        "{sent:?}"
+    );
+    for _ in 0..JOURNAL_EVENTS {
+        assert!(matches!(events.try_recv(), Ok(JournalEvent::Batch { .. })));
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Ok(JournalEvent::Error(JournalError::Overflow))
+    ));
+    assert!(events.is_closed() && events.is_empty());
 }
 
 #[test]
