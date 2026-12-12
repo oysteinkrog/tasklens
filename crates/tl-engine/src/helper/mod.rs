@@ -511,6 +511,11 @@ impl Task {
         if self.state == HelperState::Missing {
             return Err(HelperCallError::Missing);
         }
+        // A caller that gave up while the request sat in the queue (its action already
+        // reported `OutcomeUnknown`) gets no polkit prompt and no late privileged run.
+        if replies.is_closed() {
+            return Err(HelperCallError::Timeout);
+        }
         if self.live.0.is_none() {
             // An implicit start publishes no outcome: the action's own toast reports it
             // (R-246).
@@ -555,6 +560,11 @@ impl Task {
         deadline: Duration,
         replies: async_channel::Sender<HelperReply>,
     ) -> Result<(), HelperCallError> {
+        // The caller may have given up during a polkit prompt or while queued: never send a
+        // request nobody waits for.
+        if replies.is_closed() {
+            return Err(HelperCallError::Timeout);
+        }
         let Some(mut session) = self.live.0.take() else {
             return Err(HelperCallError::Exited);
         };

@@ -496,6 +496,35 @@ fn calls_are_serial() {
     );
 }
 
+/// tasklens-umn0i: a caller that gave up while its request sat in the queue (its action already
+/// reported `OutcomeUnknown`) must not get a polkit prompt or a late privileged run.
+#[test]
+fn abandoned_call_never_runs() {
+    let (fake, env) = Fake::new(true);
+    lock(&fake.state).answers = [Answer::Replies(1), Answer::Replies(1)].into();
+    run(lab(9), env, |cx, handle, _helper| async move {
+        // The caller's `call` future was dropped: both of its receivers are gone.
+        let (replies, rx) = async_channel::unbounded();
+        let (done, done_rx) = asupersync::channel::oneshot::channel();
+        drop((rx, done_rx));
+        let msg = HelperMsg::Call {
+            req: signal_req(),
+            fd: None,
+            deadline: Duration::from_secs(2),
+            replies,
+            done,
+        };
+        handle.send(&cx, msg).await.expect("queued");
+        let live = handle
+            .call(&cx, signal_req(), None, Duration::from_secs(2))
+            .await
+            .expect("live call");
+        assert_eq!(live.len(), 1);
+    });
+    assert_eq!(fake.spawns.load(Ordering::SeqCst), 1, "one start, for the live call");
+    assert_eq!(requests(&fake).len(), 1, "only the live request reached the helper");
+}
+
 // Background reads (qfx.36) ---------------------------------------------------------------------
 
 /// Security regression (qfx.36): the helper exits after the reader saw `Unlocked` and before
