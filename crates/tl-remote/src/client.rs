@@ -9,7 +9,8 @@
 //! - action events go to `action_events`, request ends to `request_events`, journal batches to
 //!   their stream's handle. Only progress (`Started`) is dropped when the UI falls behind. An
 //!   action event goes on only while its action is open, and each open action passes at most
-//!   one final state per target plus its summary, so the engine cannot fill the queue.
+//!   one final state per target and one summary, so the engine cannot fill the queue, and
+//!   repeats for one target cannot use up another target's place.
 //!
 //! A journal stream holds `JOURNAL_EVENTS` events for the UI, plus one place kept for its last
 //! event, `JournalError::Overflow`, so that error always reaches the UI. A stream ends with it in
@@ -287,10 +288,10 @@ struct State {
     generation: u64,
     /// Requests sent and not yet ended, by kind and id, with how many are open.
     pending: HashMap<(IdKind, u64), u32>,
-    /// Final action states each open action may still pass to the UI: one per target and one
-    /// for the summary, per send. Others are dropped, so the event queue has a limit although
-    /// final states are never dropped for queue length.
-    finals: HashMap<u64, usize>,
+    /// The final action states each open action has passed to the UI, by action id. Others are
+    /// dropped, so the event queue has a limit although final states are never dropped for
+    /// queue length.
+    finals: HashMap<u64, Finals>,
     /// One sender per host settings change sent and not yet answered, oldest first.
     host_replies: VecDeque<async_channel::Sender<SetHostSettingsReply>>,
     demand: Option<Demand>,
@@ -319,6 +320,36 @@ impl Journal {
     /// Closes the handle's events after what they hold, and ends the forwarder.
     fn end(self) {
         self.control.close();
+    }
+}
+
+/// The final states of one open action: each target index and the summary may pass once per
+/// send of the action's id.
+#[derive(Default)]
+struct Finals {
+    /// Sends of the id that are open.
+    sends: u32,
+    /// The most targets one of those sends had. A final state for a higher index is dropped.
+    targets: usize,
+    /// Final states passed per target index.
+    done: HashMap<u16, u32>,
+    /// Summaries passed.
+    summaries: u32,
+}
+
+impl Finals {
+    /// Whether a final state for `target` (`None`: the summary) passes, and counts it if so.
+    fn take(&mut self, target: Option<u16>) -> bool {
+        let passed = match target {
+            None => &mut self.summaries,
+            Some(i) if usize::from(i) < self.targets => self.done.entry(i).or_insert(0),
+            Some(_) => return false,
+        };
+        if *passed >= self.sends {
+            return false;
+        }
+        *passed += 1;
+        true
     }
 }
 
@@ -499,7 +530,7 @@ impl EngineClient for RemoteClient {
         }
         let request = request_id(&cmd);
         let action_targets = match &cmd {
-            Command::Action(req) => Some((req.id.0, req.targets.len() + 1)),
+            Command::Action(req) => Some((req.id.0, req.targets.len())),
             _ => None,
         };
         let Some(link) = &st.link else {
@@ -513,8 +544,10 @@ impl EngineClient for RemoteClient {
                 if let Some(key) = request {
                     *st.pending.entry(key).or_insert(0) += 1;
                 }
-                if let Some(targets) = action_targets {
-                    *st.finals.entry(targets.0).or_insert(0) += targets.1;
+                if let Some((id, targets)) = action_targets {
+                    let finals = st.finals.entry(id).or_default();
+                    finals.sends += 1;
+                    finals.targets = finals.targets.max(targets);
                 }
                 Ok(())
             }
@@ -1131,10 +1164,10 @@ fn send_event(shared: &Shared, ev: ActionEvent) {
 }
 
 /// Whether an action event from the engine goes to the UI: only for an action this client sent
-/// and that has not ended, and a final state only while the action has one left.
+/// and that has not ended, and a final state only once per target and once for the summary.
 fn open_action_event(
     pending: &HashMap<(IdKind, u64), u32>,
-    finals: &mut HashMap<u64, usize>,
+    finals: &mut HashMap<u64, Finals>,
     ev: &ActionEvent,
 ) -> bool {
     if !pending.contains_key(&(IdKind::Action, ev.id.0)) {
@@ -1143,13 +1176,9 @@ fn open_action_event(
     if !ev.state.is_final() {
         return true;
     }
-    match finals.get_mut(&ev.id.0) {
-        Some(left) if *left > 0 => {
-            *left -= 1;
-            true
-        }
-        _ => false,
-    }
+    finals
+        .get_mut(&ev.id.0)
+        .is_some_and(|finals| finals.take(ev.target))
 }
 
 /// Counts one end of `key`. False when no such request is open.

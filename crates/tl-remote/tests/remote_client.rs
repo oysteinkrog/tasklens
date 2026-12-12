@@ -17,7 +17,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tl_model::actions::{ActionEvent, ActionId, ActionKind, ActionRequest, ActionState, Signal};
+use tl_model::actions::{
+    ActionEvent, ActionId, ActionKind, ActionRequest, ActionState, ActionTarget, Signal,
+};
 use tl_model::client::EngineClient;
 use tl_model::command::{Command, CommandError};
 use tl_model::demand::Demand;
@@ -1267,4 +1269,54 @@ fn journal_forwarder_ends_with_its_session() {
     wait_for("the stream to close", || events.is_closed().then_some(()));
     // The handle outlived its forwarder: a control from it is dropped.
     handle.set_follow(false);
+}
+
+#[test]
+fn repeated_finals_for_one_target_leave_the_others_room() {
+    let (client, conns) = client();
+    let events = client.action_events();
+    let mut server = Server::connect(&conns, "home", 1);
+    server.publish(&snapshot(1, 100));
+    server.ack();
+    let target = |pid: u32| {
+        ActionTarget::Process(ProcessKey {
+            start_ticks: 1,
+            boot_id: BootId(7),
+            pid,
+        })
+    };
+    client
+        .send(Command::Action(ActionRequest {
+            id: ActionId(8),
+            kind: ActionKind::Signal(Signal::Term),
+            targets: [target(10), target(11)].into_iter().collect(),
+            privileged: false,
+        }))
+        .unwrap();
+    assert!(matches!(server.recv(), ClientMsg::Command(_)));
+    let event = |target: Option<u16>| {
+        ServerMsg::Action(ActionEvent {
+            id: ActionId(8),
+            target,
+            state: ActionState::Succeeded,
+        })
+    };
+    // Target 0 ends three times, an index past the targets once, then target 1 and the
+    // summary, which also comes twice.
+    for _ in 0..3 {
+        server.send(&event(Some(0)));
+    }
+    server.send(&event(Some(2)));
+    server.send(&event(Some(1)));
+    server.send(&event(None));
+    server.send(&event(None));
+    // Messages are read in order: once this snapshot is acknowledged, all events were read.
+    server.publish(&snapshot(2, 101));
+    server.ack();
+
+    let mut all = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        all.push(ev.target);
+    }
+    assert_eq!(all, vec![Some(0), Some(1), None]);
 }
