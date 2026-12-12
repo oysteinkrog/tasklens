@@ -113,8 +113,8 @@ pub const BACKOFF: [Duration; 6] = [
 ///
 /// Each step is reported before the store, queue push, channel send or write that lets another
 /// thread act on it. So a step another thread takes because of it is always reported later.
-/// `SessionEnded` is the one step reported after its effects, because a test waits for it and
-/// then checks them.
+/// `SessionEnded` and `JournalForwarderEnded` are reported after their effects, because a test
+/// waits for them and then checks them.
 #[cfg(feature = "test-hooks")]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Observed {
@@ -135,6 +135,9 @@ pub enum Observed {
     /// The session with this generation lost its link, the client's generation went up, and
     /// the ends of its open requests were passed on.
     SessionEnded(u64),
+    /// The forwarder thread of this journal stream has closed the stream and is about to exit.
+    /// Reported after its effects, like `SessionEnded`.
+    JournalForwarderEnded(StreamId),
 }
 
 /// The queue behind `RemoteClient::observe` (`test-hooks`).
@@ -292,13 +295,29 @@ struct State {
     table_query: Option<TableQuery>,
     /// The newest query per system table.
     sys_queries: Vec<SysTableQuery>,
-    /// Event senders of the session's open journal streams.
-    journals: HashMap<StreamId, async_channel::Sender<JournalEvent>>,
+    /// The session's open journal streams.
+    journals: HashMap<StreamId, Journal>,
     next_stream: u32,
     status: Option<LinkStatus>,
     host: Option<HostIdentity>,
     /// The current connection's `Connection::shutdown`.
     shutdown: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The client's ends of one open journal stream.
+struct Journal {
+    /// Passes events to the handle. Dropping it closes the handle's events.
+    events: async_channel::Sender<JournalEvent>,
+    /// The forwarder's control receiver. Closing it ends the forwarder thread, also while the
+    /// handle lives on.
+    control: async_channel::Receiver<JournalControl>,
+}
+
+impl Journal {
+    /// Closes the handle's events after what they hold, and ends the forwarder.
+    fn end(self) {
+        self.control.close();
+    }
 }
 
 /// The writer's inputs for one session.
@@ -559,7 +578,13 @@ impl EngineClient for RemoteClient {
         }
         link.ring();
         st.next_stream += 1;
-        st.journals.insert(stream, events_tx);
+        st.journals.insert(
+            stream,
+            Journal {
+                events: events_tx,
+                control: control_rx.clone(),
+            },
+        );
         let session = st.generation;
         drop(st);
         let shared = Arc::clone(&self.shared);
@@ -587,7 +612,8 @@ fn request_id(cmd: &Command) -> Option<(IdKind, u64)> {
     }
 }
 
-/// Sends the handle's control messages until the handle drops, then closes the stream.
+/// Sends the handle's control messages until the handle drops or the stream ends here (session
+/// end, overflow), then closes the stream if it is still open.
 fn forward_journal(
     shared: &Shared,
     session: u64,
@@ -597,7 +623,7 @@ fn forward_journal(
     while let Ok(control) = control_rx.recv_blocking() {
         let st = lock(&shared.state);
         if st.generation != session {
-            continue;
+            break;
         }
         if let Some(link) = &st.link {
             // A full queue drops it, as for the in-process engine's control channel.
@@ -612,6 +638,9 @@ fn forward_journal(
     }
     let mut st = lock(&shared.state);
     close_stream(&mut st, session, stream);
+    drop(st);
+    // After its effects: a test waits for this step.
+    observe!(shared.observer, Observed::JournalForwarderEnded(stream));
 }
 
 /// Forgets `stream` and sends `JournalClose`, if `session` is still open and the stream was not
@@ -621,8 +650,9 @@ fn close_stream(st: &mut State, session: u64, stream: StreamId) {
         return;
     }
     if let Some(link) = &st.link
-        && st.journals.remove(&stream).is_some()
+        && let Some(journal) = st.journals.remove(&stream)
     {
+        journal.end();
         link.control(ClientMsg::JournalClose { stream });
     }
 }
@@ -631,16 +661,18 @@ fn close_stream(st: &mut State, session: u64, stream: StreamId) {
 /// kept for it. Any other event that finds `JOURNAL_EVENTS` waiting ends the stream: the UI gets
 /// `JournalError::Overflow` as its last event and the server gets `JournalClose`.
 fn pass_journal(st: &mut State, stream: StreamId, event: JournalEvent) {
-    let Some(tx) = st.journals.get(&stream) else {
+    let Some(journal) = st.journals.get(&stream) else {
         return;
     };
-    if matches!(event, JournalEvent::Error(_)) || tx.len() < JOURNAL_EVENTS {
-        let _ = tx.try_send(event);
+    if matches!(event, JournalEvent::Error(_)) || journal.events.len() < JOURNAL_EVENTS {
+        let _ = journal.events.try_send(event);
         return;
     }
-    if let Some(tx) = st.journals.remove(&stream) {
-        // Dropping `tx` then closes the handle's events after the error.
-        let _ = tx.try_send(JournalEvent::Error(JournalError::Overflow));
+    if let Some(journal) = st.journals.remove(&stream) {
+        let _ = journal
+            .events
+            .try_send(JournalEvent::Error(JournalError::Overflow));
+        journal.end();
     }
     if let Some(link) = &st.link {
         link.control(ClientMsg::JournalClose { stream });
@@ -1045,8 +1077,11 @@ fn end_session(shared: &Shared, host_name: &str) {
         st.generation += 1;
         st.link = None;
         st.shutdown = None;
-        // Dropping the senders closes each handle's events, and each host settings reply.
-        st.journals.clear();
+        // Closes each handle's events and ends its forwarder, and closes each host settings
+        // reply.
+        for (_, journal) in st.journals.drain() {
+            journal.end();
+        }
         st.host_replies.clear();
         st.finals.clear();
         std::mem::take(&mut st.pending)

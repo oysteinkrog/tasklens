@@ -1186,3 +1186,18 @@ fn unwritten_acks_keep_only_the_newest() {
         Command::ResetBaselines
     )));
 }
+
+#[test]
+fn journal_forwarder_ends_with_its_session() {
+    let (client, server, handle) = open_journal();
+    let steps = client.observe();
+    // The connection drops while the UI keeps the handle.
+    drop(server);
+    wait_step("the stream's forwarder to end", &steps, |s| {
+        (*s == Observed::JournalForwarderEnded(StreamId(1))).then_some(())
+    });
+    let events = handle.events();
+    wait_for("the stream to close", || events.is_closed().then_some(()));
+    // The handle outlived its forwarder: a control from it is dropped.
+    handle.set_follow(false);
+}
