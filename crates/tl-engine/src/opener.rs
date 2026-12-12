@@ -322,16 +322,15 @@ async fn portal_open_uri(cx: &Cx, conn: &zbus::Connection, uri: &str) -> Result<
     timed(cx, call).await.map(drop)
 }
 
-/// Opens the file `O_RDONLY | O_CLOEXEC` on the blocking pool and passes the fd to `OpenFile`.
+/// Opens the file with `open_for_portal` on the blocking pool and passes the fd to `OpenFile`.
 async fn portal_open_file(cx: &Cx, conn: &zbus::Connection, target: &str) -> Result<(), Arc<str>> {
     let path = if target.starts_with('/') {
         PathBuf::from(target)
     } else {
         file_uri_path(target).ok_or("not a local file URI")?
     };
-    // std opens with O_CLOEXEC.
     let mut job = cx
-        .spawn_blocking(move |_| std::fs::File::open(path))
+        .spawn_blocking(move |_| open_for_portal(&path))
         .map_err(|_| "open job not admitted")?;
     let file = match job.join(cx).await {
         Ok(Ok(file)) => file,
@@ -348,6 +347,28 @@ async fn portal_open_file(cx: &Cx, conn: &zbus::Connection, target: &str) -> Res
         &body,
     );
     timed(cx, call).await.map(drop)
+}
+
+/// Opens `path` `O_RDONLY | O_NONBLOCK | O_CLOEXEC` for `OpenFile`, only when it is a regular
+/// file or a directory (tasklens-1u5a7). A plain open of a FIFO with no writer blocks forever
+/// and pins a blocking-pool thread, and opening a device node can have side effects, so the
+/// type is checked before the open and again on the opened fd (the path can change between).
+/// `O_NONBLOCK` has no effect on a regular file or a directory.
+fn open_for_portal(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let openable = |kind: std::fs::FileType| kind.is_file() || kind.is_dir();
+    if !openable(std::fs::metadata(path)?.file_type()) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // std opens with O_CLOEXEC.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !openable(file.metadata()?.file_type()) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// `time_util::timeout` with `CALL_TIMEOUT`, then a checkpoint. The error is a reason without the
@@ -680,6 +701,34 @@ mod tests {
             file_uri_path("file:///caf%C3%A9/a%20b").expect("decodes"),
             PathBuf::from("/caf\u{e9}/a b")
         );
+    }
+
+    /// tasklens-1u5a7: a FIFO with no writer is refused at once instead of blocking the open.
+    #[test]
+    fn open_for_portal_refuses_fifo() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fifo = dir.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .expect("mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_for_portal(&path).map_err(|e| e.kind()).map(drop));
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open_for_portal returned without blocking on the FIFO");
+        assert_eq!(got, Err(std::io::ErrorKind::InvalidInput));
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"x").expect("write");
+        assert!(open_for_portal(&file).is_ok());
+        assert!(open_for_portal(dir.path()).is_ok());
     }
 
     #[test]
