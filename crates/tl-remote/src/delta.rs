@@ -44,6 +44,13 @@ pub const COMPLETE_EVERY_NS: TimeNs = 60_000_000_000;
 /// The default size limit of one encoded frame: the envelope's 64 MiB less room for the
 /// `ServerMsg` tag around the frame.
 pub const FRAME_LIMIT: usize = MAX_FRAME_LEN - 16;
+/// The most memory, in bytes, that the series of one applied snapshot may hold: `series`,
+/// `process_series` and `device_history` together. Each frame is capped at 64 MiB, but deltas
+/// add to what the client already holds, so without this a remote engine could grow them
+/// without end. A complete frame must carry all of them within 64 MiB encoded, and an encoded
+/// sample is never under a third of its size in memory, so a real snapshot stays far below
+/// four frames' worth.
+pub const SERIES_BYTES_MAX: usize = 4 * MAX_FRAME_LEN;
 
 #[derive(Debug)]
 pub enum DeltaError {
@@ -64,6 +71,11 @@ pub enum DeltaError {
         len: usize,
         max: usize,
     },
+    /// The applied snapshot's series would hold more than `SERIES_BYTES_MAX` bytes.
+    SeriesTooLarge {
+        bytes: usize,
+        max: usize,
+    },
     Proto(ProtoError),
 }
 
@@ -82,6 +94,12 @@ impl fmt::Display for DeltaError {
                 write!(
                     f,
                     "snapshot frame of {len} bytes exceeds the limit of {max}"
+                )
+            }
+            DeltaError::SeriesTooLarge { bytes, max } => {
+                write!(
+                    f,
+                    "snapshot series hold {bytes} bytes, over the limit of {max}"
                 )
             }
             DeltaError::Proto(e) => e.fmt(f),
@@ -600,12 +618,30 @@ fn device_history_delta(
 /// Builds the snapshot of `frame`. A complete frame (`base` 0) starts from
 /// `Snapshot::empty`; a delta needs `installed_frame` to be its base and starts from `installed`,
 /// reusing the installed `Arc` of every part the frame does not carry. `sequence` is the client's
-/// own (ADR-005 hub check across engine restarts).
+/// own (ADR-005 hub check across engine restarts). A snapshot whose series would hold more than
+/// `SERIES_BYTES_MAX` bytes is an error.
 pub fn apply(
     installed: &Snapshot,
     installed_frame: u64,
     frame: &SnapshotFrame,
     sequence: u64,
+) -> Result<Snapshot, DeltaError> {
+    apply_limited(
+        installed,
+        installed_frame,
+        frame,
+        sequence,
+        SERIES_BYTES_MAX,
+    )
+}
+
+/// `apply` with `series_max` in place of `SERIES_BYTES_MAX`.
+fn apply_limited(
+    installed: &Snapshot,
+    installed_frame: u64,
+    frame: &SnapshotFrame,
+    sequence: u64,
+    series_max: usize,
 ) -> Result<Snapshot, DeltaError> {
     let empty;
     let base = if frame.base == 0 {
@@ -619,7 +655,7 @@ pub fn apply(
             installed: installed_frame,
         });
     };
-    Ok(Snapshot {
+    let snap = Snapshot {
         sequence,
         epoch: frame.epoch,
         boot_id: frame.boot_id,
@@ -649,7 +685,34 @@ pub fn apply(
             apply_device_history,
         )?,
         host_settings: pick(&base.host_settings, &frame.host_settings),
-    })
+    };
+    let bytes = series_bytes(&snap);
+    if bytes > series_max {
+        return Err(DeltaError::SeriesTooLarge {
+            bytes,
+            max: series_max,
+        });
+    }
+    Ok(snap)
+}
+
+/// The bytes the samples and points of `snap`'s series take in memory.
+fn series_bytes(snap: &Snapshot) -> usize {
+    let views = |v: &[Arc<SeriesView>]| v.iter().map(|v| v.samples.len()).sum::<usize>();
+    let keyed = |v: &[(ProcessSeriesId, Arc<SeriesView>)]| {
+        v.iter().map(|(_, v)| v.samples.len()).sum::<usize>()
+    };
+    let samples = views(&snap.series.series)
+        + views(&snap.series.slow)
+        + keyed(&snap.process_series.series)
+        + keyed(&snap.process_series.slow);
+    let points: usize = snap
+        .device_history
+        .series
+        .iter()
+        .map(|(_, p)| p.len())
+        .sum();
+    samples * std::mem::size_of::<Sample>() + points * std::mem::size_of::<HistPoint>()
 }
 
 fn pick<T>(base: &Arc<T>, sent: &Option<Arc<T>>) -> Arc<T> {
@@ -1959,5 +2022,53 @@ mod tests {
             Arc::ptr_eq(&got.system, &base.system),
             "unsent parts reuse the installed Arc"
         );
+    }
+
+    #[test]
+    fn growing_series_hit_the_total_cap() {
+        // Each frame appends 100 samples to one series: small frames, a growing series.
+        let mut installed = fixture(3);
+        let limit = series_bytes(&installed) + 250 * std::mem::size_of::<Sample>();
+        let mut installed_frame = 4;
+        let mut ended = None;
+        for round in 0..10u64 {
+            let mut new = installed.clone();
+            let mut s = (*installed.series).clone();
+            let mut series = s.series.to_vec();
+            let len = series[0].samples.len() as u64;
+            series[0] = view(sid(1), 0, len + 100);
+            s.series = series.into();
+            s.header.version += 1;
+            new.series = Arc::new(s);
+            let frame = wire(&encode(
+                Some((installed_frame, &installed)),
+                &new,
+                installed_frame + 1,
+            ));
+            assert!(
+                matches!(&frame.series, Some(Part::Delta(_))),
+                "round {round} sends a tail"
+            );
+            match apply_limited(&installed, installed_frame, &frame, round, limit) {
+                Ok(snap) => {
+                    installed = snap;
+                    installed_frame += 1;
+                }
+                Err(e) => {
+                    ended = Some((round, e));
+                    break;
+                }
+            }
+        }
+        // 250 samples of room: rounds 0 and 1 fit, round 2 is over the cap.
+        let Some((round, e)) = ended else {
+            panic!("the series grew past the cap")
+        };
+        assert_eq!(round, 2);
+        assert!(
+            matches!(e, DeltaError::SeriesTooLarge { max, .. } if max == limit),
+            "{e}"
+        );
+        assert!(series_bytes(&installed) <= limit);
     }
 }
