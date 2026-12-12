@@ -583,9 +583,7 @@ mod tests {
                 let run = run_privileged(&cx, &actx, &events, &req, &per_target, &task_helper);
                 let state = match drop_after {
                     // An elapsed wait drops `run` mid-call.
-                    Some(d) => crate::time_util::timeout(&cx, d, run)
-                        .await
-                        .unwrap_or(None),
+                    Some(d) => crate::time_util::timeout(&cx, d, run).await.unwrap_or(None),
                     None => run.await,
                 };
                 *sink.lock().unwrap() = Some(state);
@@ -614,7 +612,14 @@ mod tests {
         assert_eq!(state, Some(ActionState::Succeeded));
         assert_eq!(
             calls,
-            [(1, Stop), (2, Stop), (3, Stop), (1, Kill), (2, Kill), (3, Kill)]
+            [
+                (1, Stop),
+                (2, Stop),
+                (3, Stop),
+                (1, Kill),
+                (2, Kill),
+                (3, Kill)
+            ]
         );
     }
 

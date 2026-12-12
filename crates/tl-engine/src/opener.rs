@@ -743,7 +743,9 @@ mod tests {
     #[test]
     fn open_for_portal_refuses_devices_and_opens_the_checked_file() {
         assert_eq!(
-            open_for_portal(Path::new("/dev/null")).map(drop).map_err(|e| e.kind()),
+            open_for_portal(Path::new("/dev/null"))
+                .map(drop)
+                .map_err(|e| e.kind()),
             Err(std::io::ErrorKind::InvalidInput)
         );
         let dir = tempfile::tempdir().expect("temp dir");

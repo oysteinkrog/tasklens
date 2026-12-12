@@ -753,7 +753,10 @@ mod tests {
 
     /// This user's rules file, under the fake root.
     fn own_rule() -> String {
-        format!("{RULES_DIR}/49-tasklens-remote-admin-{}.rules", server::own_uid())
+        format!(
+            "{RULES_DIR}/49-tasklens-remote-admin-{}.rules",
+            server::own_uid()
+        )
     }
     const HOST: &str = "home";
 
@@ -1461,7 +1464,10 @@ polkit.addRule(function(action, subject) {{
     #[test]
     fn on_and_off_never_touch_another_users_grant() {
         let rig = Rig::new();
-        let other = rig.root().join(RULES_DIR).join("49-tasklens-remote-admin-4242.rules");
+        let other = rig
+            .root()
+            .join(RULES_DIR)
+            .join("49-tasklens-remote-admin-4242.rules");
         fs::write(&other, rule_text("bob")).expect("write other");
         let legacy = rig.root().join(LEGACY_RULE);
         fs::write(&legacy, rule_text("bob")).expect("write legacy");
@@ -1477,7 +1483,10 @@ polkit.addRule(function(action, subject) {{
         assert!(!rig.rule().exists());
         assert!(!engine.remote_admin());
         assert_eq!(fs::read_to_string(&other).expect("other"), rule_text("bob"));
-        assert_eq!(fs::read_to_string(&legacy).expect("legacy"), rule_text("bob"));
+        assert_eq!(
+            fs::read_to_string(&legacy).expect("legacy"),
+            rule_text("bob")
+        );
     }
 
     /// tasklens-pgcbi: the file from before 1.6.8 that names this user counts as their grant;
@@ -1517,7 +1526,11 @@ polkit.addRule(function(action, subject) {{
         }
         let setup = rig.setup();
         assert!(setup.state().is_err());
-        let out = setup.command(Step::Off).stderr(Stdio::null()).output().expect("run script");
+        let out = setup
+            .command(Step::Off)
+            .stderr(Stdio::null())
+            .output()
+            .expect("run script");
         assert_eq!(out.status.code(), Some(1));
         assert!(!String::from_utf8_lossy(&out.stdout).contains("Reverted"));
         assert!(legacy.exists());

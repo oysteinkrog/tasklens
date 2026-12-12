@@ -935,7 +935,10 @@ mod tests {
     fn kill_tree_failed_kill_resumes_target() {
         let eperm = OpsError::Os(Errno::PERM.raw_os_error());
         let (states, log, sent) = tree_sent(vec![(2, Some(Signal::Kill), eperm)]);
-        assert_eq!(states[1], ActionState::Failed(ActionError::PermissionDenied));
+        assert_eq!(
+            states[1],
+            ActionState::Failed(ActionError::PermissionDenied)
+        );
         // Only PID 2, whose kill failed, gets SIGCONT.
         let conts: Vec<u32> = sent
             .iter()

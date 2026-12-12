@@ -618,7 +618,9 @@ fn local_session_shown_again_gets_a_current_table() {
 
     // Hidden: this sweep only feeds device history and builds no table. PID 11 exits and 21
     // and 22 start, so the old table's record indexes no longer match.
-    local_tx.send(Demand::default()).expect("the reducer holds the receiver");
+    local_tx
+        .send(Demand::default())
+        .expect("the reducer holds the receiver");
     let hidden = rig.run(vec![sweep(2_000_000_000, &[10, 20, 21, 22])]);
     assert!(!Arc::ptr_eq(&hidden.processes, &shown.processes));
     assert!(
@@ -627,14 +629,19 @@ fn local_session_shown_again_gets_a_current_table() {
     );
 
     // Shown again with no sweep in between.
-    local_tx.send(every_table()).expect("the reducer holds the receiver");
+    local_tx
+        .send(every_table())
+        .expect("the reducer holds the receiver");
     let back = rig.run(vec![services(&["alpha.service"])]);
     let mut carried: Vec<u32> = back.processes.records.iter().map(|r| r.key.pid).collect();
     carried.sort_unstable();
     assert!(carried.contains(&22), "the processes are the current ones");
     let mut rows = pids(&back);
     rows.sort_unstable();
-    assert_eq!(rows, carried, "one row for each process the snapshot carries");
+    assert_eq!(
+        rows, carried,
+        "one row for each process the snapshot carries"
+    );
 }
 
 /// A gated part of a session's snapshot: its name and whether two snapshots hold the same

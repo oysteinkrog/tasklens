@@ -1164,16 +1164,18 @@ mod tests {
 
         fn job_removed<'a>(&'a self, _cx: &'a Cx) -> BusFuture<'a, JobStream> {
             let polls = Arc::clone(&self.polls);
-            let signals = futures_lite::stream::repeat(()).enumerate().map(move |(i, ())| {
-                let n = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                assert!(n < 10_000, "drain never yields to the call");
-                JobRemovedSignal {
-                    id: u32::try_from(i).unwrap(),
-                    job: if i == 0 { JOB } else { OTHER_JOB }.into(),
-                    unit: "app.service".into(),
-                    result: "done".into(),
-                }
-            });
+            let signals = futures_lite::stream::repeat(())
+                .enumerate()
+                .map(move |(i, ())| {
+                    let n = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    assert!(n < 10_000, "drain never yields to the call");
+                    JobRemovedSignal {
+                        id: u32::try_from(i).unwrap(),
+                        job: if i == 0 { JOB } else { OTHER_JOB }.into(),
+                        unit: "app.service".into(),
+                        result: "done".into(),
+                    }
+                });
             Box::pin(async move { Ok(JobStream::new(signals)) })
         }
 
@@ -1196,9 +1198,13 @@ mod tests {
         let bus: Arc<dyn UnitBus> = Arc::new(BusyBus {
             polls: Arc::clone(&polls),
         });
-        let (_lab, out, _handle) = start(actx_on(bus), ActionKind::UnitStart, unit(Manager::System));
+        let (_lab, out, _handle) =
+            start(actx_on(bus), ActionKind::UnitStart, unit(Manager::System));
         assert_eq!(*out.lock().unwrap(), Some(ActionState::Succeeded));
-        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), DRAIN_BATCH);
+        assert_eq!(
+            polls.load(std::sync::atomic::Ordering::Relaxed),
+            DRAIN_BATCH
+        );
     }
 
     /// The fake queues the signal when the match is added, before the call replies.

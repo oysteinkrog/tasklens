@@ -785,9 +785,7 @@ impl Gate {
         let lost: SmallVec<[ActionId; 4]> = self
             .in_flight
             .iter()
-            .filter(|(_, f)| {
-                f.handle.is_finished() && !f.ended.finish_sent.load(Ordering::Acquire)
-            })
+            .filter(|(_, f)| f.handle.is_finished() && !f.ended.finish_sent.load(Ordering::Acquire))
             .map(|(id, _)| *id)
             .collect();
         for id in lost {

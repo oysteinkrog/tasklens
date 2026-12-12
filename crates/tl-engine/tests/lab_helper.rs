@@ -520,15 +520,27 @@ fn abandoned_call_never_runs() {
         // session, so the abandoned call started none (no polkit prompt).
         let read = handle.read(&cx, signal_req(), Duration::from_secs(2)).await;
         assert_eq!(read, Err(HelperReadError::NotRunning));
-        assert_eq!(spawns.load(Ordering::SeqCst), 0, "no start for the abandoned call");
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            0,
+            "no start for the abandoned call"
+        );
         let live = handle
             .call(&cx, signal_req(), None, Duration::from_secs(2))
             .await
             .expect("live call");
         assert_eq!(live.len(), 1);
     });
-    assert_eq!(fake.spawns.load(Ordering::SeqCst), 1, "one start, for the live call");
-    assert_eq!(requests(&fake).len(), 1, "only the live request reached the helper");
+    assert_eq!(
+        fake.spawns.load(Ordering::SeqCst),
+        1,
+        "one start, for the live call"
+    );
+    assert_eq!(
+        requests(&fake).len(),
+        1,
+        "only the live request reached the helper"
+    );
 }
 
 // Background reads (qfx.36) ---------------------------------------------------------------------
