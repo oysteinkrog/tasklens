@@ -349,22 +349,29 @@ async fn portal_open_file(cx: &Cx, conn: &zbus::Connection, target: &str) -> Res
     timed(cx, call).await.map(drop)
 }
 
-/// Opens `path` `O_RDONLY | O_NONBLOCK | O_CLOEXEC` for `OpenFile`, only when it is a regular
-/// file or a directory (tasklens-1u5a7). A plain open of a FIFO with no writer blocks forever
-/// and pins a blocking-pool thread, and opening a device node can have side effects, so the
-/// type is checked before the open and again on the opened fd (the path can change between).
-/// `O_NONBLOCK` has no effect on a regular file or a directory.
+/// Opens `path` for `OpenFile`, only when it is a regular file or a directory
+/// (tasklens-1u5a7). A plain open of a FIFO with no writer blocks forever and pins a
+/// blocking-pool thread, and opening a device node runs its open handler, which can have side
+/// effects. So the object is first pinned with `O_PATH`, which runs no open handler, its type
+/// is checked on that fd, and only then is that same object opened `O_RDONLY | O_NONBLOCK |
+/// O_CLOEXEC` through `/proc/self/fd`. A path swapped after the check cannot change what is
+/// opened. `O_NONBLOCK` has no effect on a regular file or a directory.
 fn open_for_portal(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let openable = |kind: std::fs::FileType| kind.is_file() || kind.is_dir();
-    if !openable(std::fs::metadata(path)?.file_type()) {
+    // std opens with O_CLOEXEC; O_PATH ignores the access mode.
+    let pinned = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path)?;
+    if !openable(pinned.metadata()?.file_type()) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    // std opens with O_CLOEXEC.
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
     if !openable(file.metadata()?.file_type()) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
@@ -729,6 +736,31 @@ mod tests {
         std::fs::write(&file, b"x").expect("write");
         assert!(open_for_portal(&file).is_ok());
         assert!(open_for_portal(dir.path()).is_ok());
+    }
+
+    /// tasklens-1u5a7: a device node, also behind a symlink, is refused, and the opened fd is
+    /// the checked file itself, not whatever the path names later.
+    #[test]
+    fn open_for_portal_refuses_devices_and_opens_the_checked_file() {
+        assert_eq!(
+            open_for_portal(Path::new("/dev/null")).map(drop).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let link = dir.path().join("dev");
+        std::os::unix::fs::symlink("/dev/null", &link).expect("symlink");
+        assert_eq!(
+            open_for_portal(&link).map(drop).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::InvalidInput)
+        );
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"checked").expect("write");
+        let opened = open_for_portal(&file).expect("regular file opens");
+        std::fs::remove_file(&file).expect("unlink");
+        std::fs::write(&file, b"other").expect("rewrite");
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut &opened, &mut got).expect("read");
+        assert_eq!(got, "checked");
     }
 
     #[test]
