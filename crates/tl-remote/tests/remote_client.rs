@@ -998,3 +998,56 @@ fn silent_engine_fails_the_attempt_at_the_welcome_deadline() {
     let held = keep_rx.recv().unwrap();
     drop(held);
 }
+
+#[test]
+fn action_events_pass_only_for_open_actions() {
+    let (client, conns) = client();
+    let events = client.action_events();
+    let ends = client.request_events();
+    let mut server = Server::connect(&conns, "home", 1);
+    server.publish(&snapshot(1, 100));
+    server.ack();
+    let event = |id: u64, state: ActionState| {
+        ServerMsg::Action(ActionEvent {
+            id: ActionId(id),
+            target: None,
+            state,
+        })
+    };
+    // Final states for an action this client never sent: far more than the queue holds.
+    for _ in 0..ACTION_EVENTS * 4 {
+        server.send(&event(99, ActionState::Succeeded));
+    }
+    // A targetless action has one final state: its summary. Repeats of it are dropped.
+    client.send(action(7)).unwrap();
+    assert!(matches!(server.recv(), ClientMsg::Command(_)));
+    server.send(&event(7, ActionState::Started));
+    for _ in 0..10 {
+        server.send(&event(7, ActionState::Succeeded));
+    }
+    server.send(&ServerMsg::Request(RequestEvent {
+        kind: IdKind::Action,
+        id: 7,
+        end: RequestEnd::Done,
+    }));
+    // After its end the action is closed: nothing for it passes.
+    server.send(&event(7, ActionState::Started));
+    server.send(&event(7, ActionState::Succeeded));
+    // Messages are read in order: once this snapshot is acknowledged, all events were read.
+    server.publish(&snapshot(2, 101));
+    server.ack();
+
+    let mut all = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        all.push((ev.id.0, ev.state));
+    }
+    assert_eq!(
+        all,
+        vec![(7, ActionState::Started), (7, ActionState::Succeeded)]
+    );
+    let end = recv("the action's end", &ends);
+    assert_eq!(
+        (end.kind, end.id, end.end),
+        (IdKind::Action, 7, RequestEnd::Done)
+    );
+}

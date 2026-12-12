@@ -7,7 +7,9 @@
 //!   session number, and then the wake token is sent with `try_send`. `Ack { frame }` goes out
 //!   after that, so the server never builds on a frame the client has not installed;
 //! - action events go to `action_events`, request ends to `request_events`, journal batches to
-//!   their stream's handle. Only progress (`Started`) is dropped when the UI falls behind.
+//!   their stream's handle. Only progress (`Started`) is dropped when the UI falls behind. An
+//!   action event goes on only while its action is open, and each open action passes at most
+//!   one final state per target plus its summary, so the engine cannot fill the queue.
 //!
 //! A writer thread per connection sends what the client queues, in this order: the control path
 //! (`Ack`, `JournalClose`), which has no limit, so it works when the command queue is full; the
@@ -75,7 +77,8 @@ use crate::envelope::{EnvelopeError, FrameReader, FrameWriter};
 /// Commands queued for the writer at most. One more is `Err(Busy)`.
 pub const COMMAND_QUEUE: usize = 64;
 /// Action events waiting for the UI, as in the in-process engine. Beyond this a progress event
-/// (`Started`) is dropped. A final state is never dropped: an action's summary must reach the UI.
+/// (`Started`) is dropped. A final state of an open action is never dropped: an action's summary
+/// must reach the UI. Final states are limited per action instead (`State::finals`).
 pub const ACTION_EVENTS: usize = 256;
 /// Journal events waiting for the UI per stream, the server's per-stream batch queue.
 pub const JOURNAL_EVENTS: usize = 64;
@@ -269,6 +272,10 @@ struct State {
     generation: u64,
     /// Requests sent and not yet ended, by kind and id, with how many are open.
     pending: HashMap<(IdKind, u64), u32>,
+    /// Final action states each open action may still pass to the UI: one per target and one
+    /// for the summary, per send. Others are dropped, so the event queue has a limit although
+    /// final states are never dropped for queue length.
+    finals: HashMap<u64, usize>,
     /// One sender per host settings change sent and not yet answered, oldest first.
     host_replies: VecDeque<async_channel::Sender<SetHostSettingsReply>>,
     demand: Option<Demand>,
@@ -329,7 +336,8 @@ impl RemoteClient {
     ) -> io::Result<Self> {
         assert!(!config.backoff.is_empty(), "backoff must not be empty");
         let (wake_tx, wake_rx) = async_channel::bounded(1);
-        // Unbounded so final states always fit; `send_event` caps progress at `ACTION_EVENTS`.
+        // Unbounded so final states always fit; `send_event` caps progress at `ACTION_EVENTS`,
+        // and `State::finals` caps final states at what the client's own actions can have.
         let (events_tx, events_rx) = async_channel::unbounded();
         let (requests_tx, requests_rx) = async_channel::unbounded();
         let shared = Arc::new(Shared {
@@ -457,6 +465,10 @@ impl EngineClient for RemoteClient {
             _ => {}
         }
         let request = request_id(&cmd);
+        let action_targets = match &cmd {
+            Command::Action(req) => Some((req.id.0, req.targets.len() + 1)),
+            _ => None,
+        };
         let Some(link) = &st.link else {
             return Err(CommandError::EngineStopped);
         };
@@ -467,6 +479,9 @@ impl EngineClient for RemoteClient {
                 // counted, and a drop cannot miss it.
                 if let Some(key) = request {
                     *st.pending.entry(key).or_insert(0) += 1;
+                }
+                if let Some(targets) = action_targets {
+                    *st.finals.entry(targets.0).or_insert(0) += targets.1;
                 }
                 Ok(())
             }
@@ -768,10 +783,18 @@ fn run_session(
                     link.ring();
                 }
             }
-            ServerMsg::Action(ev) => send_event(shared, ev),
+            ServerMsg::Action(ev) => {
+                let st = &mut *lock(&shared.state);
+                if open_action_event(&st.pending, &mut st.finals, &ev) {
+                    send_event(shared, ev);
+                }
+            }
             ServerMsg::Request(ev) => {
                 let mut st = lock(&shared.state);
                 if take_pending(&mut st.pending, (ev.kind, ev.id)) {
+                    if ev.kind == IdKind::Action && !st.pending.contains_key(&(ev.kind, ev.id)) {
+                        st.finals.remove(&ev.id);
+                    }
                     // Reported before the send that lets the UI read the end.
                     observe!(shared.observer, Observed::RequestEnded(ev));
                     let _ = shared.requests_tx.try_send(ev);
@@ -990,6 +1013,7 @@ fn end_session(shared: &Shared, host_name: &str) {
         // Dropping the senders closes each handle's events, and each host settings reply.
         st.journals.clear();
         st.host_replies.clear();
+        st.finals.clear();
         std::mem::take(&mut st.pending)
     };
     let lost: Arc<str> = Arc::from(format!("connection to {host_name} lost"));
@@ -1022,6 +1046,28 @@ fn end_session(shared: &Shared, host_name: &str) {
 fn send_event(shared: &Shared, ev: ActionEvent) {
     if ev.state.is_final() || shared.events_tx.len() < ACTION_EVENTS {
         let _ = shared.events_tx.try_send(ev);
+    }
+}
+
+/// Whether an action event from the engine goes to the UI: only for an action this client sent
+/// and that has not ended, and a final state only while the action has one left.
+fn open_action_event(
+    pending: &HashMap<(IdKind, u64), u32>,
+    finals: &mut HashMap<u64, usize>,
+    ev: &ActionEvent,
+) -> bool {
+    if !pending.contains_key(&(IdKind::Action, ev.id.0)) {
+        return false;
+    }
+    if !ev.state.is_final() {
+        return true;
+    }
+    match finals.get_mut(&ev.id.0) {
+        Some(left) if *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
     }
 }
 
