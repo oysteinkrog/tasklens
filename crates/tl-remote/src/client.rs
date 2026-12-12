@@ -624,7 +624,9 @@ fn forward_journal(
 ) {
     while let Ok(control) = control_rx.recv_blocking() {
         let st = lock(&shared.state);
-        if st.generation != session {
+        // Closing the receiver keeps what it holds, so a control can come after the stream
+        // ended here: it is not sent, and it takes no place in the command queue.
+        if !stream_open(&st, session, stream) {
             break;
         }
         if let Some(link) = &st.link {
@@ -643,6 +645,11 @@ fn forward_journal(
     drop(st);
     // After its effects: a test waits for this step.
     observe!(shared.observer, Observed::JournalForwarderEnded(stream));
+}
+
+/// Whether `stream` of `session` is still open on this client.
+fn stream_open(st: &State, session: u64, stream: StreamId) -> bool {
+    st.generation == session && st.journals.contains_key(&stream)
 }
 
 /// Forgets `stream` and sends `JournalClose`, if `session` is still open and the stream was not
@@ -1252,5 +1259,32 @@ impl StreamOrder {
             }
             _ => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn journal() -> Journal {
+        Journal {
+            events: async_channel::bounded(1).0,
+            control: async_channel::bounded(1).1,
+        }
+    }
+
+    #[test]
+    fn a_control_goes_only_to_an_open_stream() {
+        let mut st = State {
+            generation: 3,
+            ..State::default()
+        };
+        st.journals.insert(StreamId(1), journal());
+        assert!(stream_open(&st, 3, StreamId(1)));
+        // Another session's stream with the same number.
+        assert!(!stream_open(&st, 2, StreamId(1)));
+        // The stream ended here, by overflow or close, in the same session.
+        st.journals.remove(&StreamId(1));
+        assert!(!stream_open(&st, 3, StreamId(1)));
     }
 }
