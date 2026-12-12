@@ -89,8 +89,9 @@ pub(super) async fn run_privileged(
     events: &Emitter<'_>,
     req: &ActionRequest,
     per_target: &[Option<RejectReason>],
-    helper: &dyn PrivilegedOps,
+    helper_arc: &Arc<dyn PrivilegedOps>,
 ) -> Option<ActionState> {
+    let helper: &dyn PrivilegedOps = helper_arc.as_ref();
     if helper.state() == HelperState::Missing {
         return Some(ActionState::Rejected(RejectReason::Unsupported));
     }
@@ -107,19 +108,29 @@ pub(super) async fn run_privileged(
 
     if matches!(req.kind, ActionKind::KillTree) {
         // ADR-006: SIGSTOP every target, then SIGKILL every target that stopped. A target that
-        // may be stopped and was not killed gets SIGCONT on every way out (tasklens-nv7ao).
-        let mut stopped = vec![false; req.targets.len()];
+        // may be stopped and was not killed gets SIGCONT on every way out (tasklens-nv7ao):
+        // explicitly when the task returns, and from the guard's drop when the future is
+        // dropped mid-call (a panic, or a runtime that drops the task).
+        let mut guard = ResumeGuard {
+            cx: cx.clone(),
+            helper: Arc::clone(helper_arc),
+            targets: req.targets.to_vec(),
+            stopped: vec![false; req.targets.len()],
+            armed: true,
+        };
         for (i, target) in req.targets.iter().enumerate() {
             if !admitted(i) {
                 continue;
             }
             if cx.is_cancel_requested() {
-                resume(cx, helper, &req.targets, &stopped).await;
+                guard.resume().await;
                 return None;
             }
+            // The stop may land even if this call never returns.
+            guard.stopped[i] = true;
             states[i] = run.signal(cx, target, Signal::Stop).await;
             // A timed-out stop may still have landed.
-            stopped[i] = matches!(
+            guard.stopped[i] = matches!(
                 states[i],
                 ActionState::Succeeded | ActionState::OutcomeUnknown(_)
             );
@@ -129,15 +140,15 @@ pub(super) async fn run_privileged(
                 continue;
             }
             if cx.is_cancel_requested() {
-                resume(cx, helper, &req.targets, &stopped).await;
+                guard.resume().await;
                 return None;
             }
             states[i] = run.signal(cx, target, Signal::Kill).await;
             if states[i] == ActionState::Succeeded {
-                stopped[i] = false;
+                guard.stopped[i] = false;
             }
         }
-        resume(cx, helper, &req.targets, &stopped).await;
+        guard.resume().await;
         for (i, target) in req.targets.iter().enumerate() {
             log(&req.kind, target, &states[i]);
             emit(events, cx, event(req.id, Some(i), states[i].clone())).await;
@@ -168,21 +179,60 @@ pub(super) async fn run_privileged(
     Some(summarize(&states))
 }
 
+/// The targets a privileged KillTree may have stopped and not killed (tasklens-nv7ao).
+/// `resume` sends their SIGCONT and disarms the guard. A guard dropped while armed (the action
+/// future was dropped mid-call) spawns that resume as its own task, since a drop cannot await.
+struct ResumeGuard {
+    cx: Cx,
+    helper: Arc<dyn PrivilegedOps>,
+    targets: Vec<ActionTarget>,
+    stopped: Vec<bool>,
+    armed: bool,
+}
+
+impl ResumeGuard {
+    async fn resume(&mut self) {
+        resume(&self.cx, self.helper.as_ref(), &self.targets, &self.stopped).await;
+        self.armed = false;
+    }
+}
+
+impl Drop for ResumeGuard {
+    fn drop(&mut self) {
+        if !self.armed || !self.stopped.contains(&true) {
+            return;
+        }
+        let helper = Arc::clone(&self.helper);
+        let targets = std::mem::take(&mut self.targets);
+        let stopped = std::mem::take(&mut self.stopped);
+        let spawned = self.cx.spawn(move |cx| async move {
+            resume(&cx, helper.as_ref(), &targets, &stopped).await;
+        });
+        if spawned.is_err() {
+            tracing::warn!(target: "tasklens::action", kind = "KillTree", "could not start the resume of stopped processes");
+        }
+    }
+}
+
+/// The most time one resume pass may take, whatever the target count.
+const RESUME_CAP: Duration = Duration::from_secs(30);
+
 /// SIGCONT through the helper for each target with `stopped` set, so a KillTree that ends early
 /// or fails a kill leaves no process stopped (tasklens-nv7ao). It runs with cancellation masked,
-/// so a cancelled action still resumes what it stopped, and the whole pass is bounded by
-/// `QUICK_DEADLINE`. It skips the prompt: a helper that is no longer unlocked is not started
-/// again for this, and the targets stay stopped (logged). Results are logged only.
+/// so a cancelled action still resumes what it stopped. Each call gets its own `QUICK_DEADLINE`,
+/// so one slow target does not use up the time of the others, and the pass stops at
+/// `RESUME_CAP`. It never prompts: while the helper is not unlocked, the targets left stay
+/// stopped (logged). Results are logged only.
 async fn resume(cx: &Cx, helper: &dyn PrivilegedOps, targets: &[ActionTarget], stopped: &[bool]) {
     if !stopped.contains(&true) {
         return;
     }
-    if helper.state() != HelperState::Unlocked {
-        tracing::warn!(target: "tasklens::action", kind = "KillTree", "administrator helper gone, stopped processes not resumed");
-        return;
-    }
     let pass = async {
         for (target, _) in targets.iter().zip(stopped).filter(|(_, s)| **s) {
+            if helper.state() != HelperState::Unlocked {
+                tracing::warn!(target: "tasklens::action", kind = "KillTree", "administrator helper gone, stopped processes not resumed");
+                return;
+            }
             let Some(t) = helper_target(target) else {
                 continue;
             };
@@ -190,16 +240,17 @@ async fn resume(cx: &Cx, helper: &dyn PrivilegedOps, targets: &[ActionTarget], s
                 target: t,
                 signal: Signal::Cont,
             };
+            let call = helper.call(cx, req, None, QUICK_DEADLINE);
             let ok = matches!(
-                helper.call(cx, req, None, QUICK_DEADLINE).await,
-                Ok(ref r) if matches!(r.last().map(|r| &r.body), Some(HelperReplyBody::Ok))
+                with_deadline(cx, Some(QUICK_DEADLINE), call).await,
+                Ok(Ok(ref r)) if matches!(r.last().map(|r| &r.body), Some(HelperReplyBody::Ok))
             );
             if !ok {
                 tracing::warn!(target: "tasklens::action", kind = "KillTree", pid = target_pid(target), "resume after an unfinished kill failed");
             }
         }
     };
-    let mut pass = std::pin::pin!(with_deadline(cx, Some(QUICK_DEADLINE), pass));
+    let mut pass = std::pin::pin!(with_deadline(cx, Some(RESUME_CAP), pass));
     let done = std::future::poll_fn(|task| cx.masked(|| pass.as_mut().poll(task))).await;
     if done.is_err() {
         tracing::warn!(target: "tasklens::action", kind = "KillTree", "resume after an unfinished kill timed out");
@@ -416,9 +467,12 @@ mod tests {
     impl ActionOps for NoOps {}
 
     /// A helper that answers every signal `Ok`, except `fail` (pid, signal) pairs, which get
-    /// `PermissionDenied`. `cancel_after` requests cancellation after that many calls.
+    /// `PermissionDenied`, and `hang` pairs, which never answer. `cancel_after` requests
+    /// cancellation after that many calls.
+    #[derive(Default)]
     struct FakeHelper {
         fail: Vec<(u32, Signal)>,
+        hang: Vec<(u32, Signal)>,
         cancel_after: Option<usize>,
         calls: Mutex<Vec<(u32, Signal)>>,
     }
@@ -443,6 +497,9 @@ mod tests {
             calls.push((key.pid, signal));
             if self.cancel_after == Some(calls.len()) {
                 cx.set_cancel_requested(true);
+            }
+            if self.hang.contains(&(key.pid, signal)) {
+                return Box::pin(std::future::pending());
             }
             let body = if self.fail.contains(&(key.pid, signal)) {
                 HelperReplyBody::Err(HelperError::PermissionDenied)
@@ -472,6 +529,15 @@ mod tests {
 
     /// Runs a privileged KillTree on PIDs 1, 2, 3 and returns its result and the helper's calls.
     fn kill_tree(helper: FakeHelper) -> (Option<ActionState>, Vec<(u32, Signal)>) {
+        kill_tree_within(helper, None)
+    }
+
+    /// `kill_tree`, with the action future dropped after `drop_after` when set. Virtual time
+    /// runs on for 10 s in 1 s steps.
+    fn kill_tree_within(
+        helper: FakeHelper,
+        drop_after: Option<Duration>,
+    ) -> (Option<ActionState>, Vec<(u32, Signal)>) {
         let helper = Arc::new(helper);
         let (events_tx, _events) = async_channel::bounded(256);
         let (msgs, _msgs_rx) = mpsc::channel(16);
@@ -501,7 +567,7 @@ mod tests {
         };
         let out = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&out);
-        let task_helper = Arc::clone(&helper);
+        let task_helper: Arc<dyn PrivilegedOps> = Arc::clone(&helper) as Arc<dyn PrivilegedOps>;
         let mut lab = LabRuntime::new(LabConfig::new(7).max_steps(100_000));
         let root = lab.state.create_root_region(Budget::INFINITE);
         let (task, _handle) = lab
@@ -514,20 +580,24 @@ mod tests {
                     ended: &ended,
                 };
                 let per_target = [None, None, None];
-                let state = run_privileged(
-                    &cx,
-                    &actx,
-                    &events,
-                    &req,
-                    &per_target,
-                    task_helper.as_ref(),
-                )
-                .await;
+                let run = run_privileged(&cx, &actx, &events, &req, &per_target, &task_helper);
+                let state = match drop_after {
+                    // An elapsed wait drops `run` mid-call.
+                    Some(d) => crate::time_util::timeout(&cx, d, run)
+                        .await
+                        .unwrap_or(None),
+                    None => run.await,
+                };
                 *sink.lock().unwrap() = Some(state);
             })
             .expect("task is created");
         lab.scheduler.lock().schedule(task, 0);
         lab.run_until_idle();
+        for _ in 0..10 {
+            lab.advance_time(Duration::from_secs(1).as_nanos() as u64);
+            lab.step_for_test();
+            lab.run_until_idle();
+        }
         let state = out.lock().unwrap().take().expect("task finished");
         let calls = helper.calls.lock().unwrap().clone();
         (state, calls)
@@ -539,8 +609,7 @@ mod tests {
     fn kill_tree_all_killed_sends_no_cont() {
         let (state, calls) = kill_tree(FakeHelper {
             fail: vec![],
-            cancel_after: None,
-            calls: Mutex::default(),
+            ..FakeHelper::default()
         });
         assert_eq!(state, Some(ActionState::Succeeded));
         assert_eq!(
@@ -554,8 +623,7 @@ mod tests {
     fn kill_tree_failed_kill_resumes_target() {
         let (state, calls) = kill_tree(FakeHelper {
             fail: vec![(2, Kill)],
-            cancel_after: None,
-            calls: Mutex::default(),
+            ..FakeHelper::default()
         });
         assert!(matches!(state, Some(ActionState::Failed(_))), "{state:?}");
         assert_eq!(
@@ -578,7 +646,7 @@ mod tests {
         let (state, calls) = kill_tree(FakeHelper {
             fail: vec![],
             cancel_after: Some(2),
-            calls: Mutex::default(),
+            ..FakeHelper::default()
         });
         assert_eq!(state, None);
         assert_eq!(calls, [(1, Stop), (2, Stop), (1, Cont), (2, Cont)]);
@@ -590,7 +658,7 @@ mod tests {
         let (state, calls) = kill_tree(FakeHelper {
             fail: vec![],
             cancel_after: Some(4),
-            calls: Mutex::default(),
+            ..FakeHelper::default()
         });
         assert_eq!(state, None);
         assert_eq!(
@@ -604,5 +672,33 @@ mod tests {
                 (3, Cont)
             ]
         );
+    }
+
+    /// tasklens-nv7ao (review item 1): an action future dropped while its second SIGSTOP waits
+    /// still resumes both targets, from the guard's drop. Target 2's stop may have landed.
+    #[test]
+    fn kill_tree_dropped_mid_call_resumes_stopped() {
+        let (state, calls) = kill_tree_within(
+            FakeHelper {
+                hang: vec![(2, Stop)],
+                ..FakeHelper::default()
+            },
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(state, None);
+        assert_eq!(calls, [(1, Stop), (2, Stop), (1, Cont), (2, Cont)]);
+    }
+
+    /// tasklens-nv7ao (review item 2): a resume that never answers uses only its own deadline,
+    /// so the next target is still resumed.
+    #[test]
+    fn kill_tree_slow_resume_does_not_skip_the_rest() {
+        let (state, calls) = kill_tree(FakeHelper {
+            fail: vec![(1, Kill), (2, Kill)],
+            hang: vec![(1, Cont)],
+            ..FakeHelper::default()
+        });
+        assert!(matches!(state, Some(ActionState::Failed(_))), "{state:?}");
+        assert_eq!(calls[6..], [(1, Cont), (2, Cont)]);
     }
 }

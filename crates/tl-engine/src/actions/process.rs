@@ -333,6 +333,8 @@ mod tests {
         log: Mutex<Vec<Call>>,
         /// The PID behind each open fake pidfd.
         fds: Mutex<FxHashMap<RawFd, u32>>,
+        /// Each signal sent, with the PID behind its pidfd.
+        sent: Mutex<Vec<(u32, Signal)>>,
     }
 
     impl FakeOps {
@@ -346,6 +348,7 @@ mod tests {
                 clock: Arc::clone(clock),
                 log: Mutex::new(Vec::new()),
                 fds: Mutex::new(FxHashMap::default()),
+                sent: Mutex::new(Vec::new()),
             }
         }
 
@@ -383,6 +386,7 @@ mod tests {
         fn send_signal(&self, pidfd: &OwnedFd, sig: Signal) -> Result<(), OpsError> {
             self.log.lock().unwrap().push(Call::Send(sig));
             let pid = self.fds.lock().unwrap()[&pidfd.as_raw_fd()];
+            self.sent.lock().unwrap().push((pid, sig));
             if let Some(e) = self.failure(pid, Some(sig)) {
                 return Err(e);
             }
@@ -526,6 +530,14 @@ mod tests {
 
     /// Runs `kill_tree` on PIDs 1, 2, 3 with the per-PID `fail` list.
     fn tree(fail: Vec<(u32, Option<Signal>, OpsError)>) -> (Vec<ActionState>, Vec<Call>) {
+        let (states, log, _) = tree_sent(fail);
+        (states, log)
+    }
+
+    /// `tree`, plus each signal sent with its PID.
+    fn tree_sent(
+        fail: Vec<(u32, Option<Signal>, OpsError)>,
+    ) -> (Vec<ActionState>, Vec<Call>, Vec<(u32, Signal)>) {
         let clock = Arc::new(VirtualClock::starting_at(Time::ZERO));
         let mut fake = FakeOps::new(Step::Ok, Step::Ok, &clock);
         fake.fail = fail;
@@ -535,7 +547,8 @@ mod tests {
             kill_tree(&cx, &actx, &targets).await
         });
         let log = ops.log.lock().unwrap().clone();
-        (states, log)
+        let sent = ops.sent.lock().unwrap().clone();
+        (states, log, sent)
     }
 
     fn os(e: Errno) -> Step {
@@ -921,8 +934,15 @@ mod tests {
     #[test]
     fn kill_tree_failed_kill_resumes_target() {
         let eperm = OpsError::Os(Errno::PERM.raw_os_error());
-        let (states, log) = tree(vec![(2, Some(Signal::Kill), eperm)]);
+        let (states, log, sent) = tree_sent(vec![(2, Some(Signal::Kill), eperm)]);
         assert_eq!(states[1], ActionState::Failed(ActionError::PermissionDenied));
+        // Only PID 2, whose kill failed, gets SIGCONT.
+        let conts: Vec<u32> = sent
+            .iter()
+            .filter(|(_, sig)| *sig == Signal::Cont)
+            .map(|(pid, _)| *pid)
+            .collect();
+        assert_eq!(conts, [2]);
         let stop = Call::Send(Signal::Stop);
         let kill = Call::Send(Signal::Kill);
         assert_eq!(

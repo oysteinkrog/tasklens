@@ -1167,7 +1167,7 @@ async fn run_body(
     } else if req.privileged {
         // E29-014: through the helper. Without one the request is refused: it never falls back
         // to an unprivileged call.
-        match actx.helper.as_deref() {
+        match actx.helper.as_ref() {
             Some(h) => helper::run_privileged(cx, actx, events, req, per_target, h).await?,
             None => ActionState::Rejected(RejectReason::Unsupported),
         }
