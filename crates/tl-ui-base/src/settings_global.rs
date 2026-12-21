@@ -277,11 +277,10 @@ impl TlSettings {
         let state_changed = current.state != next.state;
         let language_changed = current.settings.general.language != next.settings.general.language;
         let unpersisted = cx.global::<TlSettings>().unpersisted;
-        // `[[hosts]]` and `[local]` are in no section: they have no version, but a change must
-        // still be saved and announced (the main window adds, removes and renames host tabs
-        // from them).
+        // Host tabs and fleet demand follow settings without section versions.
         let hosts_changed = current.settings.hosts != next.settings.hosts
-            || current.settings.local != next.settings.local;
+            || current.settings.local != next.settings.local
+            || current.settings.fleet != next.settings.fleet;
         if changed.is_empty() && !state_changed && !hosts_changed && !(persist && unpersisted) {
             return;
         }

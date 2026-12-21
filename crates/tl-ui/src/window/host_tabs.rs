@@ -72,8 +72,19 @@ pub struct HostTabs {
     drawn: Vec<DrawnHostTab>,
 }
 
-/// The CPU percent of the newest valid `CPU_TOTAL` sample of the CPU package.
-pub fn cpu_percent(snap: &tl_model::snapshot::Snapshot) -> Option<u8> {
+/// Use the negotiated CPU source even when the shown page also gets series.
+pub fn cpu_percent(snap: &tl_model::snapshot::Snapshot, fleet_summary: bool) -> Option<u8> {
+    let value = if fleet_summary {
+        snap.fleet.as_ref()?.cpu_pct?
+    } else {
+        legacy_cpu(snap)?
+    };
+    value
+        .is_finite()
+        .then(|| value.clamp(0., 100.).round() as u8)
+}
+
+fn legacy_cpu(snap: &tl_model::snapshot::Snapshot) -> Option<f32> {
     use tl_model::devices::DeviceIdentity;
     use tl_model::ids::{MetricId, SeriesId};
     let device = snap.devices.find(&DeviceIdentity::CpuPackage)?.idx;
@@ -88,7 +99,7 @@ pub fn cpu_percent(snap: &tl_model::snapshot::Snapshot) -> Option<u8> {
         .rev()
         .find(|s| s.is_valid())?
         .value;
-    Some(value.clamp(0., 100.).round() as u8)
+    Some(value)
 }
 
 impl HostTabs {

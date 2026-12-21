@@ -1303,6 +1303,8 @@ struct ParkedHost {
 
 /// One host tab of the main window.
 struct HostSlot {
+    /// The CPU source negotiated for the installed session.
+    fleet_summary: bool,
     name: Arc<str>,
     host: HostContext,
     /// `None` for the shown host, whose state is in the `MainWindow` fields, and for a host
@@ -1594,14 +1596,21 @@ impl MainWindow {
                 }
             }));
         }
+        let mut low_activity = TlSettings::settings(cx).fleet.low_activity;
         // `[[hosts]]` changes add and remove host tabs (UI-SHL-008).
-        subs.push(
-            cx.observe_global_in::<TlSettings>(window, |this: &mut Self, window, cx| {
+        subs.push(cx.observe_global_in::<TlSettings>(
+            window,
+            move |this: &mut Self, window, cx| {
+                let next = TlSettings::settings(cx).fleet.low_activity;
+                let changed = low_activity != next;
+                low_activity = next;
                 if HostRegistry::sync(cx) {
                     this.rebuild_hosts(window, cx);
+                } else if changed {
+                    this.sync_tab_demand(cx);
                 }
-            }),
-        );
+            },
+        ));
         // The compositor's close request follows the same decision; tasklens then removes the
         // window or quits itself, so the platform never closes it.
         let view = cx.weak_entity();
@@ -1820,6 +1829,7 @@ impl MainWindow {
             })
             .unwrap_or_default();
         HostSlot {
+            fleet_summary: tab.host.capabilities().fleet_summary_v1(),
             name: tab.name,
             host: tab.host,
             parked: None,
@@ -1839,7 +1849,21 @@ impl MainWindow {
             hub,
             window,
             |this: &mut Self, hub, ev: &SnapshotChanged, window, cx| {
-                if ev.mask.contains(ComponentMask::SERIES) && this.hosts.len() > 1 {
+                if ev.mask == ComponentMask::ALL {
+                    // A reconnect can change the codec without a stale link tick.
+                    if let Some(slot) = this
+                        .hosts
+                        .iter_mut()
+                        .find(|slot| slot.host.hub() == Some(hub))
+                    {
+                        slot.fleet_summary = slot.host.capabilities().fleet_summary_v1();
+                    }
+                    this.sync_tab_demand(cx);
+                }
+                if ev.mask.intersects(
+                    ComponentMask::SERIES | ComponentMask::DEVICES | ComponentMask::FLEET,
+                ) && this.hosts.len() > 1
+                {
                     this.sync_host_tabs(cx);
                 }
                 if this.host.hub() != Some(hub) {
@@ -1880,6 +1904,7 @@ impl MainWindow {
         cx.subscribe(hub, |this: &mut Self, hub, ev: &HiddenChanged, cx| {
             if this.host.hub() == Some(&hub) {
                 this._anim.update(cx, |d, _| d.set_hidden(ev.hidden));
+                this.set_tab_demand(ev.hidden, cx);
             }
         })
     }
@@ -1957,28 +1982,56 @@ impl MainWindow {
     /// and runs the status tick while they show.
     fn sync_hosts(&mut self, cx: &mut Context<Self>) {
         let multi = self.hosts.len() > 1;
-        // A hidden host asks only for the title bar value (UI-SHL-008, ADR-018 Sessions). The
-        // part has no window, so it counts while the host's pages are hidden.
+        self.sync_tab_demand(cx);
+        self._host_tick = multi.then(|| Self::host_tick(cx));
+        self.sync_host_tabs(cx);
+    }
+
+    /// Pages contribute separately when active. Only the shown hub tracks frames for
+    /// this window, so a parked hub's hidden flag must not suppress its tab.
+    fn sync_tab_demand(&self, cx: &mut Context<Self>) {
+        let hidden = self.host.hub().is_some_and(|hub| hub.read(cx).is_hidden());
+        self.set_tab_demand(hidden, cx);
+    }
+
+    fn set_tab_demand(&self, hidden: bool, cx: &mut Context<Self>) {
+        use tl_model::demand::{CpuDemand, Demand};
+        use tl_model::fleet::FleetDemand;
+
+        let visible = self.hosts.len() > 1 && !hidden;
+        let low = TlSettings::settings(cx).fleet.low_activity;
         let source = self.host_tabs.entity_id();
         for slot in &self.hosts {
             let Some(demand) = slot.host.demand() else {
                 continue;
             };
             demand.update(cx, |d, cx| {
-                if multi {
-                    let part = tl_model::demand::Demand {
-                        any_surface_visible: true,
-                        cpu: tl_model::demand::CpuDemand::Total,
-                        ..Default::default()
-                    };
-                    d.set(source, None, part, cx);
-                } else {
+                if !visible {
                     d.remove(source, cx);
+                    return;
                 }
+                let part = if slot.fleet_summary {
+                    Demand {
+                        fleet: Some(FleetDemand {
+                            for_minutes: if low.is_valid() {
+                                low.for_minutes
+                            } else {
+                                FleetDemand::default().for_minutes
+                            },
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                } else {
+                    Demand {
+                        any_surface_visible: true,
+                        cpu: CpuDemand::Total,
+                        ..Default::default()
+                    }
+                };
+                d.set(source, None, part, cx);
             });
         }
-        self._host_tick = multi.then(|| Self::host_tick(cx));
-        self.sync_host_tabs(cx);
     }
 
     /// The host tab status tick. Each wait is read again, so an inactive window waits one
@@ -2047,7 +2100,7 @@ impl MainWindow {
                     cpu: slot
                         .host
                         .hub()
-                        .and_then(|hub| cpu_percent(hub.read(cx).current())),
+                        .and_then(|hub| cpu_percent(hub.read(cx).current(), slot.fleet_summary)),
                 })
                 .collect()
         } else {
@@ -2123,6 +2176,7 @@ impl MainWindow {
         self.host = host;
         cx.default_global::<ShellState>().shown_host = Some(self.host.clone());
         self.sync_hidden(cx);
+        self.sync_tab_demand(cx);
         self.sync_tick_periods(cx);
         // Graph summary mode belongs to the host's own Performance page (UI-PRF-016).
         let summary = self
