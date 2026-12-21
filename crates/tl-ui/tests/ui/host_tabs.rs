@@ -1145,3 +1145,74 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
     assert!(last(&local).process_table && last(&local).fleet.is_none());
     assert!(rig.drawn_tabs().is_empty());
 }
+
+#[gpui_kit::test]
+fn tab_demand_leaves_tray_and_recording_alone(cx: &mut TestAppContext) {
+    use tl_model::demand::{Demand, TrayDemand};
+    use tl_ui_base::hub::HiddenChanged;
+
+    let mut rig = boot(cx, &["home"]);
+    let local = rig.local.clone();
+    reconnect_fleet(&local);
+    rig.draw();
+    let independent = Demand {
+        recording: true,
+        tray: TrayDemand {
+            icons_shown: true,
+            memory: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let source = rig.main.entity_id();
+    rig.vcx.update(|_, cx| {
+        HostContext::local(cx)
+            .demand()
+            .unwrap()
+            .update(cx, |d, cx| {
+                d.set(source, None, independent.clone(), cx);
+            });
+    });
+    let last = || local.demands().pop().unwrap();
+    rig.select_host(1);
+    rig.settle();
+    let tray_only = Demand {
+        any_surface_visible: true,
+        device_history: true,
+        ..independent
+    };
+    let with_tab = Demand {
+        fleet: Some(Default::default()),
+        ..tray_only.clone()
+    };
+    assert_eq!(last(), with_tab);
+    for hidden in [true, false] {
+        rig.vcx.update(|_, cx| {
+            let hub = HostContext::shown(cx).hub().unwrap().clone();
+            hub.update(cx, |_, cx| cx.emit(HiddenChanged { hidden }));
+        });
+        rig.settle();
+        assert_eq!(&last(), if hidden { &tray_only } else { &with_tab });
+    }
+    for enabled in [false, true] {
+        rig.vcx
+            .update(|_, cx| TlSettings::update(cx, |d| d.settings.hosts[0].enabled = enabled));
+        rig.draw();
+        rig.settle();
+        let d = last();
+        assert_eq!(d.fleet.is_some(), enabled);
+        assert!(d.recording && d.tray.memory && d.process_table);
+    }
+    local.set_capabilities(Default::default());
+    local.restart(tl_ui_testkit::fake_engine::empty_snapshot());
+    rig.draw();
+    rig.select_host(1);
+    rig.settle();
+    assert_eq!(
+        last(),
+        Demand {
+            cpu: tl_model::demand::CpuDemand::Total,
+            ..tray_only
+        }
+    );
+}
