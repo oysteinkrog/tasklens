@@ -400,6 +400,10 @@ impl Reducer {
                 sink.set_sessions(self.clients.iter().map(ClientSession::id));
             }
             let local = self.clients.local();
+            if local.unchanged_fleet(&next, &publisher.latest) {
+                publisher.stop_publishing = publisher.wake_tx.is_closed();
+                continue;
+            }
             if local.demand.fleet.is_some() {
                 next = local.snapshot(next);
             } else {

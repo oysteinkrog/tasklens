@@ -1197,6 +1197,22 @@ impl ClientSession {
         }
     }
 
+    /// A fast chart can publish between fleet ticks. Skip those wakes only if
+    /// the previous projection was also fleet only. A page may share the same sample.
+    pub(crate) fn unchanged_fleet(&self, base: &Snapshot, latest: &ArcSwap<Snapshot>) -> bool {
+        let Some(fleet) = &base.fleet else {
+            return false;
+        };
+        if !fleet_only(&self.demand) {
+            return false;
+        }
+        let last = latest.load();
+        last.fleet
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, fleet))
+            && Arc::ptr_eq(&last.host_settings, &self.empty.host_settings)
+    }
+
     /// `base` with this session's six parts and its views of details and device details, each
     /// part only while the session's demand asks for it (ADR-018 Sessions, leader decisions on
     /// tasklens-q4x76.15). In place of a part it does not ask for the session gets its empty
@@ -1869,13 +1885,8 @@ impl ClientSessions {
                 false
             }
             Some(link) => {
-                // A fast chart in another session can publish ten times per second.
-                if fleet_only(&s.demand) && let Some(fleet) = &base.fleet {
-                    let last = link.latest.load();
-                    if last.fleet.as_ref().is_some_and(|old| Arc::ptr_eq(old, fleet))
-                        && Arc::ptr_eq(&last.system, &s.empty.system) {
-                        return !link.wake_tx.is_closed();
-                    }
+                if s.unchanged_fleet(base, &link.latest) {
+                    return !link.wake_tx.is_closed();
                 }
                 let kept = link.publish(s.snapshot(base.clone()));
                 if !kept {

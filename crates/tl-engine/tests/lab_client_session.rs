@@ -47,7 +47,7 @@ struct Rig {
     root: asupersync::types::RegionId,
     reducer: Option<Reducer>,
     publisher: Option<Publisher>,
-    _wake_rx: async_channel::Receiver<()>,
+    wake_rx: async_channel::Receiver<()>,
 }
 
 type RunOutput = Arc<Mutex<Option<(Reducer, Publisher)>>>;
@@ -69,7 +69,7 @@ impl Rig {
             root,
             reducer: Some(Reducer::new(1, BOOT, control_tx, events_tx)),
             publisher: Some(publisher),
-            _wake_rx: wake_rx,
+            wake_rx,
         }
     }
 
@@ -1408,5 +1408,44 @@ fn fleet_gates_and_one_sample_per_tick() {
             "{name}"
         );
         assert_eq!(Arc::ptr_eq(&got.series, &local.series), graphs, "{name}");
+    }
+}
+
+#[test]
+fn local_and_linked_fleet_wake_only_on_new_samples() {
+    let mut rig = Rig::new();
+    let (remote, wake) = link();
+    let (chart, _chart_wake) = link();
+    let id = ClientSessionId(8);
+    let mut local = rig.run(vec![
+        demand(ClientSessionId::LOCAL, fleet()),
+        open(REMOTE, &remote),
+        demand(REMOTE, fleet()),
+        open(id, &chart),
+        demand(
+            id,
+            Demand {
+                any_surface_visible: true,
+                cpu: CpuDemand::Total,
+                cpu_fast: true,
+                ..Default::default()
+            },
+        ),
+    ]);
+    for _ in 0..3 {
+        assert!(local.fleet.is_some());
+        assert_eq!(rig.wake_rx.try_recv(), Ok(()));
+        assert_eq!(wake.try_recv(), Ok(()));
+        let linked = remote.latest.load_full();
+        for _ in 0..10 {
+            let before = chart.latest.load_full();
+            let next = rig.run(vec![EngineMsg::Client(ClientMsg::Wake)]);
+            assert!(chart.latest.load().sequence > before.sequence);
+            assert!(Arc::ptr_eq(&local, &next));
+            assert!(Arc::ptr_eq(&linked, &remote.latest.load_full()));
+            assert!(rig.wake_rx.is_empty() && wake.is_empty());
+        }
+        local = rig.run(vec![EngineMsg::Tick]);
+        assert!(local.sequence > linked.sequence);
     }
 }
