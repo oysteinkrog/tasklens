@@ -710,6 +710,7 @@ fn gate_cases() -> Vec<(&'static str, Demand, &'static [&'static str])> {
         device_history: _,
         device_history_range: _,
         device_timeline: _,
+        fleet: _,
     } = Demand::default();
     let key = proc_record(10).key;
     let only = |set: &dyn Fn(&mut Demand)| {

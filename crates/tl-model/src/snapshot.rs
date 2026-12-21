@@ -65,8 +65,8 @@ impl ComponentMask {
     pub const DEVICE_HISTORY: Self = Self(1 << 15);
     /// `Snapshot.host_settings` (ADR-018 Settings).
     pub const HOST_SETTINGS: Self = Self(1 << 16);
-    /// All seventeen bits.
-    pub const ALL: Self = Self(0x1_FFFF);
+    pub const FLEET: Self = Self(1 << 17);
+    pub const ALL: Self = Self(0x3_FFFF);
     pub const NONE: Self = Self(0);
 
     /// True when every bit of `other` is set in `self`.
@@ -1671,6 +1671,7 @@ impl DeviceHistory {
 /// snapshots, and the UI hub compares versions to build the `ComponentMask` (ADR-005).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    pub fleet: Option<Arc<crate::fleet::FleetSnapshot>>,
     /// Strictly increasing per engine process.
     pub sequence: u64,
     /// Engine session number (ADR-004).
@@ -1741,6 +1742,7 @@ impl Snapshot {
             device_details: Arc::default(),
             device_history: Arc::default(),
             host_settings: Arc::default(),
+            fleet: None,
         }
     }
 
@@ -1847,6 +1849,11 @@ impl Snapshot {
                 mask |= bit;
             }
         }
+        if self.fleet.as_ref().map(|f| f.header.version)
+            != prev.fleet.as_ref().map(|f| f.header.version)
+        {
+            mask |= ComponentMask::FLEET;
+        }
         let (now, before) = (&*self.host_settings, &*prev.host_settings);
         if (now.rev, now.read_only) != (before.rev, before.read_only) {
             mask |= ComponentMask::HOST_SETTINGS;
@@ -1901,7 +1908,7 @@ mod tests {
     use crate::process::{ProcFlags, ProcState, ProcessMeta};
     use crate::validity::FieldValidity;
 
-    const BITS: [ComponentMask; 17] = [
+    const BITS: [ComponentMask; 18] = [
         ComponentMask::SYSTEM,
         ComponentMask::SERIES,
         ComponentMask::PROCESSES,
@@ -1919,6 +1926,7 @@ mod tests {
         ComponentMask::DEVICE_DETAILS,
         ComponentMask::DEVICE_HISTORY,
         ComponentMask::HOST_SETTINGS,
+        ComponentMask::FLEET,
     ];
 
     fn view(id: SeriesId) -> Arc<SeriesView> {
@@ -2015,7 +2023,7 @@ mod tests {
             all |= *a;
         }
         assert_eq!(all, ComponentMask::ALL);
-        assert_eq!(ComponentMask::ALL.0, 0x1_FFFF);
+        assert_eq!(ComponentMask::ALL.0, 0x3_FFFF);
     }
 
     #[test]

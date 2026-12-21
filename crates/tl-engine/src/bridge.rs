@@ -886,6 +886,9 @@ fn closed_journal(err: JournalError) -> JournalHandle {
 }
 
 impl EngineClient for EngineHandle {
+    fn capabilities(&self) -> tl_model::remote_proto::Capabilities {
+        tl_model::remote_proto::Capabilities::ALL
+    }
     fn latest(&self) -> Arc<Snapshot> {
         self.inner.latest.load_full()
     }
@@ -913,6 +916,9 @@ impl EngineClient for EngineHandle {
     }
 
     fn set_demand(&self, demand: Demand) {
+        if demand.fleet.as_ref().is_some_and(|f| !f.is_valid()) {
+            return;
+        }
         let mut last = self
             .inner
             .last_demand

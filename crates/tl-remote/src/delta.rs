@@ -130,6 +130,7 @@ pub struct BuiltFrame {
 /// Builds the snapshot frames of one session.
 #[derive(Debug)]
 pub struct DeltaEncoder {
+    pub(crate) capabilities: tl_model::remote_proto::Capabilities,
     limit: usize,
     next: u64,
     /// The newest acknowledged frame and the snapshot the client built from it.
@@ -147,9 +148,26 @@ impl Default for DeltaEncoder {
 }
 
 impl DeltaEncoder {
+    fn encoded_len(&self, frame: &SnapshotFrame) -> Result<usize, DeltaError> {
+        if self.capabilities.fleet_summary_v1() {
+            let mut bytes = Vec::new();
+            match self.capabilities.encode_server(
+                &tl_model::remote_proto::ServerMsg::Snapshot(Box::new(frame.clone())),
+                &mut bytes,
+            ) {
+                Ok(()) => Ok(bytes.len() - HEADER_LEN),
+                Err(ProtoError::TooLarge { len, .. }) => Ok(len),
+                Err(e) => Err(DeltaError::Proto(e)),
+            }
+        } else {
+            encoded_len(frame)
+        }
+    }
+
     /// `limit` is the largest encoded frame in bytes, without the envelope header.
     pub fn new(limit: usize) -> Self {
         DeltaEncoder {
+            capabilities: Default::default(),
             limit,
             next: 1,
             acked: None,
@@ -194,10 +212,10 @@ impl DeltaEncoder {
         let mut frame = encode(base, newest, number);
         let mut pending = newest.clone();
         let mut trimmed = false;
-        if encoded_len(&frame)? > self.limit {
+        if self.encoded_len(&frame)? > self.limit {
             frame.process_series = None;
             frame.device_history = None;
-            let len = encoded_len(&frame)?;
+            let len = self.encoded_len(&frame)?;
             if len > self.limit {
                 return Err(DeltaError::TooLarge {
                     len,
@@ -260,6 +278,11 @@ pub fn encode(base: Option<(u64, &Snapshot)>, new: &Snapshot, frame: u64) -> Sna
         None => (0, None),
     };
     let mut f = SnapshotFrame::unchanged(frame, base_no, new.epoch, new.boot_id, new.published_ns);
+    if b.is_none_or(|old| {
+        old.fleet.as_ref().map(|f| f.header.version) != new.fleet.as_ref().map(|f| f.header.version)
+    }) {
+        f.fleet = Some(new.fleet.clone());
+    }
     f.system = whole(b.map(|b| &b.system), &new.system);
     f.series = part(b.map(|b| &b.series), &new.series, series_delta);
     f.processes = part(b.map(|b| &b.processes), &new.processes, processes_delta);
@@ -656,6 +679,7 @@ fn apply_limited(
         });
     };
     let snap = Snapshot {
+        fleet: frame.fleet.clone().unwrap_or_else(|| base.fleet.clone()),
         sequence,
         epoch: frame.epoch,
         boot_id: frame.boot_id,

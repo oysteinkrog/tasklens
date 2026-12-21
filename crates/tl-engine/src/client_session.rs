@@ -437,6 +437,9 @@ impl PortState {
     }
 
     pub fn set_demand(&self, demand: Demand) {
+        if demand.fleet.as_ref().is_some_and(|f| !f.is_valid()) {
+            return;
+        }
         *self.demand.lock().unwrap_or_else(PoisonError::into_inner) = Some(demand);
     }
 

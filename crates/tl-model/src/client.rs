@@ -15,6 +15,10 @@ use crate::settings::EngineSettings;
 use crate::snapshot::Snapshot;
 
 pub trait EngineClient: Send + Sync + 'static {
+    /// The current connection or the in-process engine supplies this set.
+    fn capabilities(&self) -> crate::remote_proto::Capabilities {
+        Default::default()
+    }
     /// Latest published snapshot. Cheap: one ArcSwap load_full.
     fn latest(&self) -> Arc<Snapshot>;
     /// One-token wake channel. Exactly one UI task calls recv on it.

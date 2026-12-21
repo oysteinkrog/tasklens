@@ -126,6 +126,9 @@ pub struct DeviceHistoryRequest {
 /// Everything the visible surfaces need. Lists are shared `Arc` slices, so a clone is cheap.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Demand {
+    /// The negotiated codec adds this after the legacy demand.
+    #[serde(skip)]
+    pub fleet: Option<crate::fleet::FleetDemand>,
     pub any_surface_visible: bool,
     pub cpu: CpuDemand,
     /// A visible CPU chart is animating: sample at 10 Hz.

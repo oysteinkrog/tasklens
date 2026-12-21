@@ -95,6 +95,8 @@ pub enum ProtoError {
     /// The envelope's proto and the bootstrap prefix's proto differ, or the frame kind is wrong.
     #[error("malformed bootstrap frame")]
     BadBootstrap,
+    #[error("invalid fleet data")]
+    InvalidFleet,
     #[error("text is not UTF-8")]
     BadUtf8,
     #[error("text of {len} bytes exceeds the limit of {max}")]
@@ -246,10 +248,18 @@ pub fn decode_message<T: DeserializeOwned>(frame: &RawFrame) -> Result<T, ProtoE
 /// Decodes one postcard value that must fill `payload` exactly. tl-remote calls this on the
 /// decompressed payload.
 pub fn decode_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtoError> {
-    let (msg, rest) = postcard::take_from_bytes(payload).map_err(|e| match e {
+    let (msg, rest) = take_payload(payload)?;
+    finish_payload(msg, rest)
+}
+
+fn take_payload<T: DeserializeOwned>(payload: &[u8]) -> Result<(T, &[u8]), ProtoError> {
+    postcard::take_from_bytes(payload).map_err(|e| match e {
         postcard::Error::DeserializeUnexpectedEnd => ProtoError::Truncated,
         e => ProtoError::Decode(e),
-    })?;
+    })
+}
+
+fn finish_payload<T>(msg: T, rest: &[u8]) -> Result<T, ProtoError> {
     if !rest.is_empty() {
         return Err(ProtoError::TrailingBytes { extra: rest.len() });
     }
@@ -614,6 +624,9 @@ pub struct StreamId(pub u32);
 /// starts from their defaults. tl-remote's `delta` module builds and applies frames.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct SnapshotFrame {
+    /// None keeps the base, Some(None) withdraws it. Only the v1 codec writes this.
+    #[serde(skip)]
+    pub fleet: Option<Option<Arc<crate::fleet::FleetSnapshot>>>,
     /// Numbered from 1 per session.
     pub frame: u64,
     /// The frame this is a delta against; 0 means complete.
@@ -671,6 +684,7 @@ impl SnapshotFrame {
             process_series: None,
             device_details: None,
             device_history: None,
+            fleet: None,
             host_settings: None,
         }
     }
@@ -997,6 +1011,129 @@ pub enum ServerMsg {
     /// The reply to `GetHostSettings`.
     HostSettings(HostSettings),
     SetHostSettings(SetHostSettingsReply),
+}
+
+/// Bootstrap flags. Only summary sessions can carry health or units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities(u32);
+
+impl Capabilities {
+    pub const FLEET_SUMMARY_V1: u32 = 1 << 1;
+    pub const FLEET_HEALTH_V1: u32 = 1 << 2;
+    pub const FLEET_UNITS_V1: u32 = 1 << 3;
+    pub const ALL: Self =
+        Self(Self::FLEET_SUMMARY_V1 | Self::FLEET_HEALTH_V1 | Self::FLEET_UNITS_V1);
+
+    pub fn negotiate(self, flags: u32) -> Self {
+        let common = self.0 & flags;
+        if common & Self::FLEET_SUMMARY_V1 == 0 {
+            Self::default()
+        } else {
+            Self(common)
+        }
+    }
+
+    pub fn flags(self) -> u32 {
+        self.0
+    }
+    pub fn fleet_summary_v1(self) -> bool {
+        self.0 & Self::FLEET_SUMMARY_V1 != 0
+    }
+    pub fn fleet_health_v1(self) -> bool {
+        self.0 & Self::FLEET_HEALTH_V1 != 0
+    }
+    pub fn fleet_units_v1(self) -> bool {
+        self.0 & Self::FLEET_UNITS_V1 != 0
+    }
+
+    /// Postcard tuples concatenate fields. Only these two messages gain a v1 tail.
+    pub fn encode_client(self, msg: &ClientMsg, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        if self.fleet_summary_v1()
+            && let ClientMsg::SetDemand(d) = msg
+        {
+            let mut fleet = d.fleet.clone();
+            if let Some(f) = &mut fleet {
+                if !f.is_valid() {
+                    return Err(ProtoError::InvalidFleet);
+                }
+                if !self.fleet_units_v1() {
+                    f.workload_units = Arc::default();
+                }
+            }
+            return encode_message(&(msg, fleet), out);
+        }
+        encode_message(msg, out)
+    }
+
+    pub fn decode_client(self, payload: &[u8]) -> Result<ClientMsg, ProtoError> {
+        let (mut msg, rest) = take_payload(payload)?;
+        if self.fleet_summary_v1()
+            && let ClientMsg::SetDemand(d) = &mut msg
+        {
+            d.fleet = decode_payload(rest)?;
+            if d.fleet.as_ref().is_some_and(|f| {
+                !f.is_valid() || (!self.fleet_units_v1() && !f.workload_units.is_empty())
+            }) {
+                return Err(ProtoError::InvalidFleet);
+            }
+            return Ok(msg);
+        }
+        finish_payload(msg, rest)
+    }
+
+    pub fn encode_server(self, msg: &ServerMsg, out: &mut Vec<u8>) -> Result<(), ProtoError> {
+        if self.fleet_summary_v1()
+            && let ServerMsg::Snapshot(frame) = msg
+        {
+            let mut fleet = frame.fleet.clone();
+            if let Some(Some(f)) = &mut fleet {
+                if !self.fleet_health_v1() {
+                    Arc::make_mut(f).health = None;
+                }
+                if !self.fleet_units_v1() {
+                    Arc::make_mut(f).units = None;
+                }
+                self.validate_summary(f)?;
+            }
+            return encode_message(&(msg, fleet), out);
+        }
+        encode_message(msg, out)
+    }
+
+    pub fn decode_server(self, payload: &[u8]) -> Result<ServerMsg, ProtoError> {
+        let (mut msg, rest) = take_payload(payload)?;
+        if self.fleet_summary_v1()
+            && let ServerMsg::Snapshot(frame) = &mut msg
+        {
+            frame.fleet = decode_payload(rest)?;
+            if let Some(Some(f)) = &frame.fleet {
+                self.validate_summary(f)?;
+            }
+            return Ok(msg);
+        }
+        finish_payload(msg, rest)
+    }
+
+    fn validate_summary(self, f: &crate::fleet::FleetSnapshot) -> Result<(), ProtoError> {
+        use crate::fleet::{MAX_GPUS, MAX_NAME_BYTES, MAX_UNITS};
+        if f.devices.len() > MAX_GPUS
+            || f.devices.windows(2).any(|pair| pair[0].key >= pair[1].key)
+            || (f.inventory_complete && f.installed_count != Some(f.devices.len() as u32))
+            || f.health
+                .as_ref()
+                .is_some_and(|h| !self.fleet_health_v1() || h.gpu_max_pct.len() > MAX_GPUS)
+            || f.units.as_ref().is_some_and(|u| {
+                !self.fleet_units_v1()
+                    || u.active.len() > MAX_UNITS
+                    || u.active
+                        .iter()
+                        .any(|a| a.name.len() > MAX_NAME_BYTES || a.slice.len() > MAX_NAME_BYTES)
+            })
+        {
+            return Err(ProtoError::InvalidFleet);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
