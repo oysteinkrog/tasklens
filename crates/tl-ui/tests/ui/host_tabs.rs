@@ -1143,7 +1143,9 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
     rig.settle();
     assert_eq!(rig.shown(), 0);
     assert!(last(&local).process_table && last(&local).fleet.is_none());
-    assert!(rig.drawn_tabs().is_empty());
+    assert!(rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.host_tabs_view().read(cx).tabs().is_empty()
+    }));
 }
 
 #[gpui_kit::test]
