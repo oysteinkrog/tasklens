@@ -131,14 +131,16 @@ impl<T> Drop for Subscription<T> {
     }
 }
 
+const BACKOFF_AFTER: u8 = 3;
+
 fn delay(refresh: Duration, failures: &mut u8, success: bool) -> Duration {
     *failures = if success {
         0
     } else {
         failures.saturating_add(1)
     };
-    if *failures >= 3 {
-        Duration::from_secs(30)
+    if *failures >= BACKOFF_AFTER {
+        refresh.max(Duration::from_secs(30))
     } else {
         refresh
     }
@@ -179,9 +181,14 @@ impl<T> Shared<T> {
             }
             let interval = delay(source.refresh, &mut failures, result.is_ok());
             state.latest = Some(Arc::new(Update { received, result }));
+            // Keep the original retry deadline across visibility and subscription
+            // changes. The next loop still requires an active subscriber.
+            let backing_off = failures >= BACKOFF_AFTER;
             (state, _) = self
                 .changed
-                .wait_timeout_while(state, interval, |s| s.generation == generation)
+                .wait_timeout_while(state, interval, |s| {
+                    !s.stopped && (backing_off || s.generation == generation)
+                })
                 .expect("queue state");
         }
     }

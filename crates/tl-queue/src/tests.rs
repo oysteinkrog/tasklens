@@ -82,16 +82,23 @@ fn cancel_kills_grandchild_after_leader_exits() {
     let cmd = source(&[
         "/bin/sh",
         "-c",
-        r#"sleep 30 & echo $! > "$1""#,
+        r#"sleep 30 & echo $$ $! > "$1""#,
         "test",
         path.to_str().unwrap(),
     ]);
-    let pid = || fs::read_to_string(&path).ok()?.trim().parse::<u32>().ok();
-    assert_eq!(
-        command::run(&cmd, || pid().is_some()),
-        Err(Failure::Cancelled)
-    );
-    let stat = format!("/proc/{}/stat", pid().unwrap());
+    let pids = || {
+        let text = fs::read_to_string(&path).ok()?;
+        let (leader, grandchild) = text.trim().split_once(' ')?;
+        Some((leader.parse::<u32>().ok()?, grandchild.parse::<u32>().ok()?))
+    };
+    // The runner keeps the exited leader waitable until it kills the group.
+    let leader_exited = || {
+        pids().is_some_and(|(leader, _)| {
+            fs::read_to_string(format!("/proc/{leader}/stat")).is_ok_and(|s| s.contains(") Z "))
+        })
+    };
+    assert_eq!(command::run(&cmd, leader_exited), Err(Failure::Cancelled));
+    let stat = format!("/proc/{}/stat", pids().unwrap().1);
     until(|| fs::read_to_string(&stat).map_or(true, |s| s.contains(") Z ")));
 }
 
@@ -167,5 +174,49 @@ fn backoff_until_success() {
             delay(Duration::from_secs(5), &mut failures, success).as_secs(),
             seconds
         );
+    }
+}
+
+#[test]
+fn backoff_never_shortens_a_long_refresh() {
+    let refresh = Duration::from_secs(60);
+    let mut failures = 0;
+    for _ in 0..4 {
+        assert_eq!(delay(refresh, &mut failures, false), refresh);
+    }
+}
+
+#[test]
+fn reactivation_does_not_skip_backoff() {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    for hide in [true, false] {
+        let (tx, rx) = channel();
+        let cmd = source(&["/usr/bin/true"]);
+        let runner = cmd
+            .start(move |_| {
+                tx.send(()).unwrap();
+                Err::<(), _>(Failure::InvalidOutput)
+            })
+            .unwrap();
+        runner.set_visible(true);
+        let mut subscription = runner.subscribe();
+        for _ in 0..3 {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Publication means the worker counted this failure.
+            until(|| subscription.latest().is_some());
+            if hide {
+                runner.set_visible(false);
+                runner.set_visible(true);
+            } else {
+                drop(subscription);
+                subscription = runner.subscribe();
+            }
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(subscription.latest().is_none());
     }
 }
