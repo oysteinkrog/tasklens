@@ -354,6 +354,7 @@ impl Held {
 #[derive(Debug, Default)]
 pub struct StatusRules {
     since: SmallVec<[(Rule, TimeNs); 16]>,
+    paused: SmallVec<[Source; 8]>,
     shown: Held,
     last_ns: Option<TimeNs>,
 }
@@ -380,6 +381,12 @@ impl StatusRules {
     }
 
     pub fn step(&mut self, r: &Reading) -> Evaluation {
+        self.step_with_pauses(r, |_| false)
+    }
+
+    /// The caller omits paused inputs from the reading. Freeze each affected clock
+    /// through the first sample back, then evaluate that sample normally.
+    pub fn step_with_pauses(&mut self, r: &Reading, paused: impl Fn(Source) -> bool) -> Evaluation {
         let now = r.t_ns;
         if self.last_ns.is_some_and(|last| now < last) {
             // A new engine session: start over.
@@ -389,16 +396,34 @@ impl StatusRules {
         if first {
             self.shown.since_ns = now;
         }
-        if self.last_ns.is_some_and(|last| now - last > GAP_NS) {
-            // Nothing was seen in the gap, so it does not count toward a window: each rule
-            // that is still true starts its window again now.
-            self.since.clear();
+        let elapsed = now - self.last_ns.replace(now).unwrap_or(now);
+        let frozen = |source| paused(source) || self.paused.contains(&source);
+        if let Some(reason) = self.shown.reason()
+            && frozen(reason.rule.source)
+        {
+            self.shown.since_ns += elapsed;
         }
-        self.last_ns = Some(now);
         let mut truths = SmallVec::new();
         r.true_rules(&mut truths);
-        self.since
-            .retain(|(rule, _)| truths.iter().any(|(t, _)| t == rule));
+        self.since.retain_mut(|(rule, since)| {
+            if frozen(rule.source) {
+                *since += elapsed;
+            } else if elapsed > GAP_NS {
+                return false;
+            }
+            paused(rule.source) || truths.iter().any(|(t, _)| t == rule)
+        });
+        self.paused.clear();
+        for (rule, _) in &self.since {
+            if paused(rule.source) {
+                self.paused.push(rule.source);
+            }
+        }
+        if let Some(reason) = self.shown.reason()
+            && paused(reason.rule.source)
+        {
+            self.paused.push(reason.rule.source);
+        }
         for (rule, _) in &truths {
             if !self.since.iter().any(|(r, _)| r == rule) {
                 self.since.push((*rule, now));
@@ -422,6 +447,65 @@ impl StatusRules {
             active,
             refreshed,
             first,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_pause_freezes_only_the_affected_windows_and_hold() {
+        let mut rules = StatusRules::default();
+        let mut step = |second, cpu, paused| {
+            let r = Reading {
+                t_ns: second * NS,
+                cpu_pct: cpu,
+                psi_some_pct: Some(6.),
+                ..Default::default()
+            };
+            rules
+                .step_with_pauses(&r, |s| paused && s == Source::Cpu)
+                .active
+        };
+        for t in 0..=20 {
+            step(t, Some(90.), false);
+        }
+        step(21, None, true);
+        for t in 3620..3630 {
+            assert_eq!(step(t, Some(90.), false).len(), 1);
+        }
+        assert_eq!(step(3630, Some(90.), false)[1].for_ns, 30 * NS);
+
+        let mut rules = StatusRules::default();
+        for t in 0..=6 {
+            rules.step(&Reading {
+                t_ns: t * NS,
+                cpu_throttling: true,
+                ..Default::default()
+            });
+        }
+        rules.step_with_pauses(
+            &Reading {
+                t_ns: 7 * NS,
+                ..Default::default()
+            },
+            |_| true,
+        );
+        for t in 3606..=3610 {
+            rules.step(&Reading {
+                t_ns: t * NS,
+                ..Default::default()
+            });
+            assert_eq!(
+                rules.shown().state(),
+                if t < 3610 {
+                    MachineState::Hot
+                } else {
+                    MachineState::Calm
+                }
+            );
         }
     }
 }
