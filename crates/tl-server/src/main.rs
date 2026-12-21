@@ -407,7 +407,7 @@ fn serve(
         }
     });
     drop(slot);
-    let (hello, port) = match welcomed {
+    let (hello, port, capabilities) = match welcomed {
         Ok(welcomed) => welcomed,
         Err(e) => {
             debug!(target: "tasklens::engine", "handshake: {e}");
@@ -425,6 +425,7 @@ fn serve(
         "client connected",
     );
     let config = SessionConfig {
+        capabilities,
         snapshots: hello.want.snapshots,
         ..SessionConfig::default()
     };

@@ -895,13 +895,14 @@ fn wait_connects(attempts: &Attempts, n: usize) -> Vec<Instant> {
 fn wait_failed(client: &RemoteClient) -> String {
     wait_for("a failed attempt", || match client.status() {
         LinkStatus::Failed(why) => Some(why.to_string()),
-        LinkStatus::Connected => panic!("connected to an engine of another version"),
+        LinkStatus::Connected | LinkStatus::Incompatible { .. } => {
+            panic!("expected a transport or session failure")
+        }
         LinkStatus::Connecting => None,
     })
 }
 
-/// An engine on proto 1 (1.1.0) refuses this window's `Hello`. The tab shows both versions and
-/// which side to update; the reason is logged once over three attempts.
+/// A protocol mismatch uses the last backoff step from the first refusal.
 #[test]
 fn older_engine_refused_names_both_versions() {
     let (client, attempts) = client_of(|| {
@@ -921,14 +922,18 @@ fn older_engine_refused_names_both_versions() {
         .unwrap();
         out
     });
-    let want = mismatch_text("home", OLD);
-    assert_eq!(
-        want,
-        format!("home runs tasklens {OLD}; this window is {APP_VERSION}. Update home.")
+    let times = wait_connects(&attempts, 4);
+    assert!(
+        times
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] >= Duration::from_millis(200))
     );
-    wait_connects(&attempts, 4);
-    assert_eq!(wait_failed(&client), want);
-    assert_eq!(*attempts.logged.lock().unwrap(), vec![want]);
+    let (engine, needs) = wait_for("protocol mismatch", || match client.status() {
+        LinkStatus::Incompatible { engine, needs } => Some((engine, needs)),
+        _ => None,
+    });
+    assert_eq!((&*engine.app_version, engine.proto, needs), (OLD, 1, PROTO));
+    assert_eq!(attempts.logged.lock().unwrap().len(), 1);
     assert!(client.host().is_none());
 }
 

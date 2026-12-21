@@ -196,6 +196,10 @@ fn spawn(name: &str, body: impl FnOnce() + Send + 'static) {
 }
 
 impl EngineClient for SwitchClient {
+    fn capabilities(&self) -> tl_model::remote_proto::Capabilities {
+        self.current().0.capabilities()
+    }
+
     fn latest(&self) -> Arc<Snapshot> {
         self.current().0.latest()
     }

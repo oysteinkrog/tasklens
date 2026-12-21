@@ -166,13 +166,25 @@ impl HostTabs {
 
     /// "home · 23%", or the name alone before the first CPU value.
     fn label(info: &HostTabInfo) -> (SharedString, Option<SharedString>) {
-        let cpu = info.cpu.map(|pct| SharedString::from(format!("· {pct}%")));
+        let cpu = info
+            .cpu
+            .filter(|_| !matches!(info.status, HostLinkStatus::Incompatible { .. }))
+            .map(|pct| SharedString::from(format!("· {pct}%")));
         (SharedString::from(info.name.to_string()), cpu)
     }
 
     /// The tooltip of a failed tab: "Can't connect: <reason>".
     fn tooltip(info: &HostTabInfo, cx: &App) -> Option<SharedString> {
         match &info.status {
+            HostLinkStatus::Incompatible { engine, needs } => Some(tr_args(
+                cx,
+                "shell-host-tab-incompatible",
+                &[
+                    ("version", engine.app_version.to_string().into()),
+                    ("engine", engine.proto.to_string().into()),
+                    ("needs", needs.to_string().into()),
+                ],
+            )),
             HostLinkStatus::Failed(why) => Some(tr_args(
                 cx,
                 "shell-host-tab-failed",
@@ -220,7 +232,9 @@ impl Render for HostTabs {
                     theme.status.warning,
                     if self.pulse_on { 1. } else { PULSE_LOW },
                 ),
-                HostLinkStatus::Failed(_) => (theme.status.danger, 1.),
+                HostLinkStatus::Failed(_) | HostLinkStatus::Incompatible { .. } => {
+                    (theme.status.danger, 1.)
+                }
             };
             let hover = theme.tab_hover;
             let mut cpu_el = div().text_color(theme.text_secondary);

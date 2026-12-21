@@ -165,6 +165,10 @@ impl OwningClient {
 }
 
 impl EngineClient for OwningClient {
+    fn capabilities(&self) -> tl_model::remote_proto::Capabilities {
+        self.engine.capabilities()
+    }
+
     fn latest(&self) -> Arc<Snapshot> {
         self.engine.latest()
     }

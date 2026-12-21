@@ -51,6 +51,14 @@ pub struct HostContext {
 }
 
 impl HostContext {
+    /// The local socket negotiates like SSH. The fallback reads its engine directly.
+    pub fn capabilities(&self) -> tl_model::remote_proto::Capabilities {
+        self.client
+            .as_ref()
+            .map(|c| c.capabilities())
+            .unwrap_or_default()
+    }
+
     /// The local host: the PC this window runs on.
     pub fn local(cx: &App) -> Self {
         Self {

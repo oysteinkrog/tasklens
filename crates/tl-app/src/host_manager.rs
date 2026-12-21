@@ -60,6 +60,9 @@ pub fn ssh_connector_factory() -> MakeConnector {
 
 fn convert(status: LinkStatus) -> HostLinkStatus {
     match status {
+        LinkStatus::Incompatible { engine, needs } => {
+            HostLinkStatus::Incompatible { engine, needs }
+        }
         LinkStatus::Connecting => HostLinkStatus::Connecting,
         LinkStatus::Connected => HostLinkStatus::Connected,
         LinkStatus::Failed(why) => HostLinkStatus::Failed(why),

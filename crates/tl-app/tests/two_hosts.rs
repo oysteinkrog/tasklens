@@ -559,16 +559,14 @@ fn proto_mismatch_shows_version() {
         })
     };
     let client = start_client(connector);
-    let text = wait_status(&client, "host B: the version refusal", |s| match s {
-        LinkStatus::Failed(text) if text.contains("protocol") => Some(Arc::clone(text)),
+    let (engine, needs) = wait_status(&client, "host B: the version refusal", |s| match s {
+        LinkStatus::Incompatible { engine, needs } => Some((engine.clone(), *needs)),
         _ => None,
     });
-    assert!(text.contains(&format!("(protocol {PROTO})")), "{text}");
-    assert!(
-        text.contains(&format!("(protocol {})", PROTO + 1)),
-        "{text}"
-    );
-    assert!(client.host().is_none(), "no session opened: {text}");
+    // The test patches the outgoing Hello. The actual engine and client still run this build.
+    assert_eq!((engine.proto, needs), (PROTO, PROTO));
+    assert!(!engine.app_version.is_empty());
+    assert!(client.host().is_none());
 }
 
 #[test]

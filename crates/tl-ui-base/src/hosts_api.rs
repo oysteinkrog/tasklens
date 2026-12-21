@@ -13,6 +13,10 @@ use tl_ui_settings::settings::HostEntry;
 /// Where one host's connection is.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum HostLinkStatus {
+    Incompatible {
+        engine: tl_model::remote_proto::BootPrefix,
+        needs: u16,
+    },
     /// Connecting, or connected and waiting for the first complete frame.
     Connecting,
     /// The first snapshot of the session is installed.

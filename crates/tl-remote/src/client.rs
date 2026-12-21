@@ -73,9 +73,9 @@ use tl_model::command::{Command, CommandError, DeviceCommand};
 use tl_model::demand::Demand;
 use tl_model::journal::{JournalControl, JournalError, JournalEvent, JournalHandle, JournalQuery};
 use tl_model::remote_proto::{
-    APP_VERSION, BootPrefix, ClientMsg, Hello, HelloTail, HostIdentity, HostSettingsChanges, PROTO,
-    ProtoError, RefuseReason, ServerBootstrap, ServerMsg, SetHostSettingsReply, StreamId, Welcome,
-    decode_server_bootstrap, encode_hello, mismatch_text,
+    APP_VERSION, BootPrefix, Capabilities, ClientMsg, Hello, HelloTail, HostIdentity,
+    HostSettingsChanges, PROTO, ProtoError, ServerBootstrap, ServerMsg, SetHostSettingsReply,
+    StreamId, Welcome, decode_server_bootstrap, encode_hello, mismatch_text,
 };
 use tl_model::request::{IdKind, RequestEnd, RequestEvent};
 use tl_model::settings::EngineSettings;
@@ -232,6 +232,7 @@ pub struct ClientConfig {
 
 /// How one connection ended.
 enum SessionEnd {
+    Incompatible(BootPrefix),
     /// The session's first snapshot was installed, then the stream ended.
     Up,
     /// The handshake or the session before its first snapshot failed for this reason.
@@ -241,6 +242,10 @@ enum SessionEnd {
 /// Where the client's connection is.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LinkStatus {
+    Incompatible {
+        engine: BootPrefix,
+        needs: u16,
+    },
     /// Connecting, or connected and waiting for the session's first snapshot. Pages keep their
     /// last data and actions are disabled (ADR-018 Reconnect).
     Connecting,
@@ -355,6 +360,7 @@ impl Finals {
 
 /// The writer's inputs for one session.
 struct Link {
+    capabilities: Capabilities,
     /// The newest frame to acknowledge, not yet written.
     ack: Arc<Mutex<Option<u64>>>,
     control: async_channel::Sender<ClientMsg>,
@@ -475,6 +481,14 @@ impl Drop for RemoteClient {
 }
 
 impl EngineClient for RemoteClient {
+    fn capabilities(&self) -> Capabilities {
+        lock(&self.shared.state)
+            .link
+            .as_ref()
+            .map(|l| l.capabilities)
+            .unwrap_or_default()
+    }
+
     fn latest(&self) -> Arc<Snapshot> {
         Arc::clone(&self.shared.latest.load().snap)
     }
@@ -739,6 +753,7 @@ fn connection_loop(
             return;
         }
         set_status(shared, LinkStatus::Connecting);
+        let mut incompatible = None;
         let failed = match connector.connect() {
             Ok(conn) => match run_session(shared, conn, config, welcome) {
                 SessionEnd::Up => {
@@ -747,12 +762,31 @@ fn connection_loop(
                     set_status(shared, LinkStatus::Connecting);
                     None
                 }
+                SessionEnd::Incompatible(engine) => {
+                    let reason = format!(
+                        "{} runs tasklens {} (protocol {}), this window needs protocol {PROTO}",
+                        config.host, engine.app_version, engine.proto
+                    );
+                    incompatible = Some(engine);
+                    Some(Arc::from(reason))
+                }
                 SessionEnd::Failed(reason) => Some(reason),
             },
             Err(e) => Some(Arc::from(e.to_string())),
         };
         if let Some(reason) = failed {
-            set_status(shared, LinkStatus::Failed(Arc::clone(&reason)));
+            if let Some(engine) = incompatible {
+                attempt = config.backoff.len() - 1;
+                set_status(
+                    shared,
+                    LinkStatus::Incompatible {
+                        engine,
+                        needs: PROTO,
+                    },
+                );
+            } else {
+                set_status(shared, LinkStatus::Failed(Arc::clone(&reason)));
+            }
             // A failure caused by the client's own drop is not news.
             if !shared.stopped.load(Ordering::Acquire) && logged.as_deref() != Some(&*reason) {
                 (config.on_failed.0)(&reason);
@@ -808,33 +842,29 @@ fn run_session(
             return SessionEnd::Failed(Arc::from(e.to_string()));
         }
     };
-    let answer = handshake(
-        &mut reader,
-        &mut writer,
-        &frames,
-        &config.hello,
-        &config.host,
-    );
+    let answer = handshake(&mut reader, &mut writer, &frames, &config.hello);
     // A watchdog that fired first has ended the connection: its reason wins over the read error.
     let answer = if watchdog.finish() {
-        Err(Arc::from(format!(
+        Err(SessionEnd::Failed(Arc::from(format!(
             "{} did not answer within {} s",
             config.host,
             welcome.as_secs_f32()
-        )))
+        ))))
     } else {
         answer
     };
-    let (identity, their_version) = match answer {
+    let (identity, prefix) = match answer {
         Ok(welcome) => welcome,
         Err(reason) => {
             shutdown();
             lock(&shared.state).shutdown = None;
-            return SessionEnd::Failed(reason);
+            return reason;
         }
     };
+    let their_version = prefix.app_version;
+    frames.capabilities = Capabilities::ALL.negotiate(prefix.flags);
     let host_name = Arc::clone(&identity.host_name);
-    let (session, link_inputs) = open_link(shared, identity);
+    let (session, link_inputs) = open_link(shared, identity, frames.capabilities);
     spawn_writer(writer, link_inputs, Arc::clone(&shutdown));
 
     // Ends with the first read, decode or apply error, EOF included. Before the first snapshot
@@ -1006,53 +1036,52 @@ fn handshake(
     writer: &mut Box<dyn Write + Send>,
     frames: &FrameReader,
     hello: &HelloTail,
-    host: &str,
-) -> Result<(HostIdentity, Arc<str>), Arc<str>> {
+) -> Result<(HostIdentity, BootPrefix), SessionEnd> {
     let mut out = Vec::new();
     encode_hello(
         &Hello {
-            prefix: BootPrefix::ours(),
+            prefix: BootPrefix {
+                flags: Capabilities::ALL.flags(),
+                ..BootPrefix::ours()
+            },
             tail: Some(hello.clone()),
         },
         &mut out,
     )
-    .map_err(|e| Arc::from(e.to_string()))?;
+    .map_err(|e| SessionEnd::Failed(Arc::from(e.to_string())))?;
     writer
         .write_all(&out)
         .and_then(|()| writer.flush())
-        .map_err(|e| Arc::from(e.to_string()))?;
+        .map_err(|e| SessionEnd::Failed(Arc::from(e.to_string())))?;
     // A transport names its own read failures (the ssh connector says "ssh needs a key for
     // home"), so an i/o error is shown as its own text.
-    let frame = frames.read_frame(reader).map_err(|e| match e {
-        EnvelopeError::Proto(ProtoError::Io(e)) => Arc::from(e.to_string()),
-        e => Arc::from(e.to_string()),
+    let frame = frames.read_frame(reader).map_err(|e| {
+        SessionEnd::Failed(match e {
+            EnvelopeError::Proto(ProtoError::Io(e)) => Arc::from(e.to_string()),
+            e => Arc::from(e.to_string()),
+        })
     })?;
-    // Another version names both versions. The same version on another proto (a test build)
-    // keeps the protocol numbers, which then are the only difference.
-    let other_version = |theirs: &str| (theirs != APP_VERSION).then(|| mismatch_text(host, theirs));
-    match decode_server_bootstrap(&frame).map_err(|e| Arc::from(e.to_string()))? {
+    match decode_server_bootstrap(&frame)
+        .map_err(|e| SessionEnd::Failed(Arc::from(e.to_string())))?
+    {
         ServerBootstrap::Welcome(Welcome {
             prefix,
             tail: Some(identity),
-        }) => Ok((identity, prefix.app_version)),
-        ServerBootstrap::Welcome(Welcome { prefix, .. }) => Err(Arc::from(
-            other_version(&prefix.app_version).unwrap_or_else(|| {
-                format!(
-                    "the engine runs tasklens {} (protocol {}), this window speaks protocol \
-                     {PROTO}",
-                    prefix.app_version, prefix.proto
-                )
-            }),
-        )),
-        ServerBootstrap::Refused(refused) if refused.reason == RefuseReason::Proto => {
-            Err(other_version(&refused.prefix.app_version).map_or(refused.text, Arc::from))
+        }) => Ok((identity, prefix)),
+        ServerBootstrap::Welcome(Welcome { prefix, .. }) => Err(SessionEnd::Incompatible(prefix)),
+        ServerBootstrap::Refused(r)
+            if !r.prefix.is_compatible()
+                || r.reason == tl_model::remote_proto::RefuseReason::Proto =>
+        {
+            Err(SessionEnd::Incompatible(r.prefix))
         }
-        ServerBootstrap::Refused(refused) => Err(refused.text),
+        ServerBootstrap::Refused(r) => Err(SessionEnd::Failed(r.text)),
     }
 }
 
 /// The writer's ends of one session's queues.
 struct WriterInputs {
+    capabilities: Capabilities,
     ack: Arc<Mutex<Option<u64>>>,
     control: async_channel::Receiver<ClientMsg>,
     commands: async_channel::Receiver<ClientMsg>,
@@ -1065,7 +1094,11 @@ struct WriterInputs {
 /// Opens session state for a new connection and queues the session state to send first: the
 /// demand and the table queries. Raises the client's generation and returns it: the session's
 /// snapshots carry it.
-fn open_link(shared: &Shared, identity: HostIdentity) -> (u64, WriterInputs) {
+fn open_link(
+    shared: &Shared,
+    identity: HostIdentity,
+    capabilities: Capabilities,
+) -> (u64, WriterInputs) {
     let (control_tx, control) = async_channel::unbounded();
     let (commands_tx, commands) = async_channel::bounded(COMMAND_QUEUE);
     let (doorbell_tx, doorbell) = async_channel::bounded(1);
@@ -1073,6 +1106,7 @@ fn open_link(shared: &Shared, identity: HostIdentity) -> (u64, WriterInputs) {
     let demand = Arc::new(Mutex::new(st.demand.clone()));
     let ack = Arc::new(Mutex::new(None));
     let link = Link {
+        capabilities,
         ack: Arc::clone(&ack),
         control: control_tx,
         commands: commands_tx,
@@ -1099,6 +1133,7 @@ fn open_link(shared: &Shared, identity: HostIdentity) -> (u64, WriterInputs) {
     (
         session,
         WriterInputs {
+            capabilities,
             ack,
             control,
             commands,
@@ -1220,6 +1255,7 @@ fn spawn_writer(
 /// dropped.
 fn write_loop(mut writer: Box<dyn Write + Send>, inputs: &WriterInputs) -> io::Result<()> {
     let mut frames = FrameWriter::new().map_err(io::Error::other)?;
+    frames.capabilities = inputs.capabilities;
     let mut out = Vec::new();
     let mut streams = StreamOrder::default();
     while inputs.doorbell.recv_blocking().is_ok() {

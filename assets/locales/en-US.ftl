@@ -1381,6 +1381,7 @@ shell-titlebar-maximize = Maximize
 shell-titlebar-restore = Restore
 shell-titlebar-close = Close
 shell-host-tab-failed = Can't connect: { $reason }
+shell-host-tab-incompatible = Engine { $version } uses protocol { $engine }. This window needs protocol { $needs }.
 shell-host-menu-reconnect = Reconnect
 shell-host-menu-disconnect = Disconnect
 shell-host-menu-edit = Edit

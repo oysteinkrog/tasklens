@@ -137,6 +137,7 @@ pub trait Port: Send + Sync + 'static {
 /// How one session runs. `Default` has the ADR-018 values.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
+    pub capabilities: tl_model::remote_proto::Capabilities,
     /// The client wants snapshots (`Want::snapshots`). False for a control-only client.
     pub snapshots: bool,
     pub write_timeout: Duration,
@@ -151,6 +152,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
+            capabilities: Default::default(),
             snapshots: true,
             write_timeout: WRITE_TIMEOUT,
             ack_timeout: ACK_TIMEOUT,
@@ -631,6 +633,7 @@ fn read_loop<P: Port>(sh: &Shared<P>) -> SessionEnd {
         (Ok(r), Ok(w)) => (r, w),
         _ => return SessionEnd::Failed(Arc::from("zstd context")),
     };
+    frames.capabilities = sh.config.capabilities;
     loop {
         let raw = match frames.read_frame(&mut &sh.stream) {
             Ok(raw) => raw,
@@ -1120,7 +1123,9 @@ fn write_loop<P: Port>(sh: &Shared<P>, bell: &mpsc::Receiver<()>) {
         sh.finish(SessionEnd::Failed(Arc::from("zstd context")));
         return;
     };
+    frames.capabilities = sh.config.capabilities;
     let mut encoder = DeltaEncoder::default();
+    encoder.capabilities = sh.config.capabilities;
     let start = Instant::now();
     let mut last_snapshot = start;
     // The publish the last frame was built from, and when that frame was written.

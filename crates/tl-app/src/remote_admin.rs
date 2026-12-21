@@ -900,7 +900,7 @@ mod tests {
             boot_id: BootId(1),
             engine_instance: 1,
         };
-        let Ok((hello, port)) =
+        let Ok((hello, port, capabilities)) =
             server::handshake(&mut reader, &mut writer, &frames, |_| Ok((identity, port)))
         else {
             return;
@@ -912,6 +912,7 @@ mod tests {
         );
         let _ = port.0.wake_tx.try_send(());
         let config = SessionConfig {
+            capabilities,
             snapshots: hello.want.snapshots,
             ..SessionConfig::default()
         };

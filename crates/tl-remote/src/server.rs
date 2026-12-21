@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tl_model::remote_proto::{
-    BootPrefix, HelloTail, HostIdentity, RefuseReason, Refused, Welcome, decode_hello,
-    encode_refused, encode_welcome,
+    BootPrefix, Capabilities, HelloTail, HostIdentity, RefuseReason, Refused, Welcome,
+    decode_hello, encode_refused, encode_welcome,
 };
 
 use crate::envelope::{EnvelopeError, FrameReader};
@@ -347,7 +347,7 @@ pub fn handshake<R: Read, W: Write, T>(
     w: &mut W,
     frames: &FrameReader,
     accept: impl FnOnce(&HelloTail) -> Result<(HostIdentity, T), Refused>,
-) -> Result<(HelloTail, T), HandshakeError> {
+) -> Result<(HelloTail, T, Capabilities), HandshakeError> {
     let frame = frames.read_frame(r).map_err(HandshakeError::Read)?;
     let hello = match decode_hello(&frame) {
         Ok(hello) => hello,
@@ -369,8 +369,15 @@ pub fn handshake<R: Read, W: Write, T>(
     match accept(&tail) {
         Ok((identity, value)) => {
             let mut out = Vec::new();
+            let supported = Capabilities::ALL;
+            #[cfg(feature = "test-hooks")]
+            let supported = supported.negotiate(!frames.hidden_flags);
+            let capabilities = supported.negotiate(hello.prefix.flags);
             let welcome = Welcome {
-                prefix: BootPrefix::ours(),
+                prefix: BootPrefix {
+                    flags: capabilities.flags(),
+                    ..BootPrefix::ours()
+                },
                 tail: Some(identity),
             };
             encode_welcome(&welcome, &mut out)
@@ -378,7 +385,7 @@ pub fn handshake<R: Read, W: Write, T>(
             w.write_all(&out)
                 .and_then(|()| w.flush())
                 .map_err(HandshakeError::Write)?;
-            Ok((tail, value))
+            Ok((tail, value, capabilities))
         }
         Err(answer) => {
             let reason = answer.reason;
@@ -594,13 +601,14 @@ mod tests {
     fn handshake_welcomes_a_hello_on_our_protocol() {
         let frames = FrameReader::new().unwrap();
         let mut out = Vec::new();
-        let (tail, value) = handshake(
+        let (tail, value, caps) = handshake(
             &mut Cursor::new(hello_bytes(PROTO)),
             &mut out,
             &frames,
             |tail| Ok((identity(), tail.pid)),
         )
         .unwrap();
+        assert_eq!(caps, Capabilities::default());
         assert_eq!((tail.pid, value), (42, 42));
         match answer(&out) {
             ServerBootstrap::Welcome(w) => assert_eq!(w.tail, Some(identity())),

@@ -16,8 +16,8 @@ use std::fmt;
 use std::io::{ErrorKind, Read};
 
 use tl_model::remote_proto::{
-    ClientMsg, FLAG_ZSTD, FrameHeader, HEADER_LEN, MAX_FRAME_LEN, PROTO, ProtoError, RawFrame,
-    ServerMsg, decode_payload, encode_message,
+    Capabilities, ClientMsg, FLAG_ZSTD, FrameHeader, HEADER_LEN, MAX_FRAME_LEN, PROTO, ProtoError,
+    RawFrame, ServerMsg,
 };
 use zstd::zstd_safe::{
     self, CCtx, CParameter, DCtx, DParameter, InBuffer, OutBuffer, ResetDirective,
@@ -107,6 +107,7 @@ fn zstd_error(code: usize) -> EnvelopeError {
 /// Encodes session messages into frames, compressing payloads above `COMPRESS_ABOVE` bytes.
 /// Keeps its buffers and zstd context between frames.
 pub struct FrameWriter {
+    pub capabilities: Capabilities,
     scratch: Vec<u8>,
     packed: Vec<u8>,
     cctx: CCtx<'static>,
@@ -118,6 +119,7 @@ impl FrameWriter {
         cctx.set_parameter(CParameter::CompressionLevel(ZSTD_LEVEL))
             .map_err(zstd_error)?;
         Ok(Self {
+            capabilities: Capabilities::default(),
             scratch: Vec::new(),
             packed: Vec::new(),
             cctx,
@@ -131,7 +133,7 @@ impl FrameWriter {
         out: &mut Vec<u8>,
     ) -> Result<(), EnvelopeError> {
         self.scratch.clear();
-        encode_message(msg, &mut self.scratch)?;
+        self.capabilities.encode_client(msg, &mut self.scratch)?;
         self.finish(out)
     }
 
@@ -143,7 +145,7 @@ impl FrameWriter {
         out: &mut Vec<u8>,
     ) -> Result<(), EnvelopeError> {
         self.scratch.clear();
-        encode_message(msg, &mut self.scratch)?;
+        self.capabilities.encode_server(msg, &mut self.scratch)?;
         self.finish(out)
     }
 
@@ -193,15 +195,29 @@ impl FrameWriter {
 /// Reads frames and decodes session messages, decompressing within the limits above. Keeps one
 /// zstd context, reset for each frame.
 pub struct FrameReader {
+    pub capabilities: Capabilities,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) hidden_flags: u32,
     dctx: DCtx<'static>,
 }
 
 impl FrameReader {
+    /// Hide engine capabilities during this reader's handshake only.
+    #[cfg(feature = "test-hooks")]
+    pub fn hide_capabilities(&mut self, flags: u32) {
+        self.hidden_flags = flags;
+    }
+
     pub fn new() -> Result<Self, EnvelopeError> {
         let mut dctx = DCtx::create();
         dctx.set_parameter(DParameter::WindowLogMax(WINDOW_LOG_MAX))
             .map_err(zstd_error)?;
-        Ok(Self { dctx })
+        Ok(Self {
+            dctx,
+            capabilities: Capabilities::default(),
+            #[cfg(feature = "test-hooks")]
+            hidden_flags: 0,
+        })
     }
 
     /// Reads one frame and leaves its payload as sent. Both lengths and the session input cap
@@ -242,12 +258,16 @@ impl FrameReader {
 
     pub fn decode_client(&mut self, frame: &RawFrame) -> Result<ClientMsg, EnvelopeError> {
         let mut buf = Vec::new();
-        Ok(decode_payload(self.payload(frame, &mut buf)?)?)
+        Ok(self
+            .capabilities
+            .decode_client(self.payload(frame, &mut buf)?)?)
     }
 
     pub fn decode_server(&mut self, frame: &RawFrame) -> Result<ServerMsg, EnvelopeError> {
         let mut buf = Vec::new();
-        Ok(decode_payload(self.payload(frame, &mut buf)?)?)
+        Ok(self
+            .capabilities
+            .decode_server(self.payload(frame, &mut buf)?)?)
     }
 
     /// The session payload of `frame`, decompressed into `buf` when the frame is compressed.
@@ -376,7 +396,7 @@ mod tests {
     /// Payload bytes of `msg` before compression.
     fn plain_len(msg: &ServerMsg) -> usize {
         let mut bytes = Vec::new();
-        encode_message(msg, &mut bytes).unwrap();
+        tl_model::remote_proto::encode_message(msg, &mut bytes).unwrap();
         bytes.len() - HEADER_LEN
     }
 
