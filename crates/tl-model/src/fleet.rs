@@ -6,7 +6,8 @@ use crate::{
     snapshot::ComponentHeader,
     time::{BootId, TimeNs},
 };
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
 pub const MIN_MINUTES: u8 = 1;
@@ -16,6 +17,82 @@ pub const MAX_NAME_BYTES: usize = 64;
 pub const MAX_GPUS: usize = 8;
 pub const MAX_UNITS: usize = 8;
 pub const MAX_PERCENT: u8 = 100;
+/// Health can include disks and interfaces in addition to the eight GPU rows.
+pub const MAX_HEALTH_ENTRIES: usize = 256;
+pub const MAX_DEVICE_BYTES: usize = 1024;
+pub const MAX_MACHINE_ID_BYTES: usize = 64;
+
+// Postcard lends us the input string. Check its byte length before copying it.
+fn text<'de, D: Deserializer<'de>, const MAX: usize>(d: D) -> Result<Arc<str>, D::Error> {
+    let value = <&str>::deserialize(d)?;
+    if value.len() > MAX {
+        return Err(D::Error::custom("fleet string too long"));
+    }
+    Ok(Arc::from(value))
+}
+
+#[derive(Deserialize)]
+struct Key(#[serde(deserialize_with = "text::<_, MAX_DEVICE_BYTES>")] Arc<str>);
+
+fn optional_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<str>>, D::Error> {
+    Ok(Option::<Key>::deserialize(d)?.map(|key| key.0))
+}
+
+// These tuple types keep the public model unchanged while bounding nested strings.
+#[derive(Deserialize)]
+struct Coverage(
+    RuleSource,
+    #[serde(deserialize_with = "optional_key")] Option<Arc<str>>,
+);
+
+impl From<Coverage> for (RuleSource, Option<Arc<str>>) {
+    fn from(entry: Coverage) -> Self {
+        (entry.0, entry.1)
+    }
+}
+
+#[derive(Deserialize)]
+struct Maximum(Key, Option<f32>);
+
+impl From<Maximum> for (Arc<str>, Option<f32>) {
+    fn from(Maximum(Key(key), value): Maximum) -> Self {
+        (key, value)
+    }
+}
+
+fn list<'de, D, Wire, T, const MAX: usize>(d: D) -> Result<Arc<[T]>, D::Error>
+where
+    D: Deserializer<'de>,
+    Wire: Deserialize<'de> + Into<T>,
+{
+    struct Entries<W, T, const N: usize>(std::marker::PhantomData<(W, T)>);
+
+    impl<'de, W: Deserialize<'de> + Into<T>, T, const N: usize> Visitor<'de> for Entries<W, T, N> {
+        type Value = Arc<[T]>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {N} fleet entries")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let count = seq.size_hint().unwrap_or(0);
+            if count > N {
+                return Err(A::Error::invalid_length(count, &self));
+            }
+            // Postcard can omit the hint for a truncated sequence.
+            let mut items = Vec::with_capacity(count);
+            while let Some(item) = seq.next_element::<W>()? {
+                if items.len() == N {
+                    return Err(A::Error::invalid_length(N + 1, &self));
+                }
+                items.push(item.into());
+            }
+            Ok(items.into())
+        }
+    }
+
+    d.deserialize_seq(Entries::<Wire, T, MAX>(std::marker::PhantomData))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetDemand {
@@ -63,6 +140,7 @@ fn valid_slice(slice: &str) -> bool {
 pub struct FleetSnapshot {
     pub header: ComponentHeader,
     pub engine_instance: u128,
+    #[serde(deserialize_with = "text::<_, MAX_MACHINE_ID_BYTES>")]
     pub machine_id: Arc<str>,
     pub boot_id: BootId,
     pub sample_ns: TimeNs,
@@ -73,6 +151,7 @@ pub struct FleetSnapshot {
     pub installed_count: Option<u32>,
     pub inventory_complete: bool,
     /// Up to eight devices in ascending persistent key order.
+    #[serde(deserialize_with = "list::<_, FleetGpu, _, MAX_GPUS>")]
     pub devices: Arc<[FleetGpu]>,
     pub health: Option<Arc<FleetHealth>>,
     pub units: Option<Arc<FleetUnits>>,
@@ -87,8 +166,10 @@ pub enum MemoryKind {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetGpu {
+    #[serde(deserialize_with = "text::<_, MAX_DEVICE_BYTES>")]
     pub key: Arc<str>,
     pub index: DeviceIdx,
+    #[serde(deserialize_with = "text::<_, MAX_DEVICE_BYTES>")]
     pub label: Arc<str>,
     pub utilization_pct: Option<f32>,
     pub memory_kind: MemoryKind,
@@ -130,6 +211,7 @@ pub enum RuleValue {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FleetRule {
     pub source: RuleSource,
+    #[serde(deserialize_with = "optional_key")]
     pub device_key: Option<Arc<str>>,
     pub tone: FleetTone,
     pub value: RuleValue,
@@ -140,10 +222,13 @@ pub struct FleetRule {
 pub struct FleetHealth {
     pub tone: FleetTone,
     pub since_ns: TimeNs,
+    #[serde(deserialize_with = "list::<_, FleetRule, _, MAX_HEALTH_ENTRIES>")]
     pub rules: Arc<[FleetRule]>,
+    #[serde(deserialize_with = "list::<_, Coverage, _, MAX_HEALTH_ENTRIES>")]
     pub coverage: Arc<[(RuleSource, Option<Arc<str>>)]>,
     pub window_complete: bool,
     pub cpu_max_pct: Option<f32>,
+    #[serde(deserialize_with = "list::<_, Maximum, _, MAX_GPUS>")]
     pub gpu_max_pct: Arc<[(Arc<str>, Option<f32>)]>,
 }
 
@@ -152,12 +237,15 @@ pub struct FleetUnits {
     pub sample_ns: TimeNs,
     /// None means the user manager could not list units.
     pub total_matches: Option<u32>,
+    #[serde(deserialize_with = "list::<_, FleetUnit, _, MAX_UNITS>")]
     pub active: Arc<[FleetUnit]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetUnit {
+    #[serde(deserialize_with = "text::<_, MAX_NAME_BYTES>")]
     pub name: Arc<str>,
+    #[serde(deserialize_with = "text::<_, MAX_NAME_BYTES>")]
     pub slice: Arc<str>,
     pub active_since_ns: TimeNs,
     pub cpu_time_ns: Option<u64>,

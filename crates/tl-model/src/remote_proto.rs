@@ -1139,13 +1139,31 @@ impl Capabilities {
     }
 
     fn validate_summary(self, f: &crate::fleet::FleetSnapshot) -> Result<(), ProtoError> {
-        use crate::fleet::{MAX_GPUS, MAX_NAME_BYTES, MAX_UNITS};
-        if f.devices.len() > MAX_GPUS
+        use crate::fleet::{
+            MAX_DEVICE_BYTES, MAX_GPUS, MAX_HEALTH_ENTRIES, MAX_MACHINE_ID_BYTES, MAX_NAME_BYTES,
+            MAX_UNITS,
+        };
+        let long_key = |key: &Arc<str>| key.len() > MAX_DEVICE_BYTES;
+        if f.machine_id.len() > MAX_MACHINE_ID_BYTES
+            || f.devices.len() > MAX_GPUS
+            || f.devices
+                .iter()
+                .any(|gpu| long_key(&gpu.key) || long_key(&gpu.label))
             || f.devices.windows(2).any(|pair| pair[0].key >= pair[1].key)
             || (f.inventory_complete && f.installed_count != Some(f.devices.len() as u32))
-            || f.health
-                .as_ref()
-                .is_some_and(|h| !self.fleet_health_v1() || h.gpu_max_pct.len() > MAX_GPUS)
+            || f.health.as_ref().is_some_and(|h| {
+                !self.fleet_health_v1()
+                    || h.rules.len() > MAX_HEALTH_ENTRIES
+                    || h.coverage.len() > MAX_HEALTH_ENTRIES
+                    || h.gpu_max_pct.len() > MAX_GPUS
+                    || h.rules
+                        .iter()
+                        .any(|r| r.device_key.as_ref().is_some_and(long_key))
+                    || h.coverage
+                        .iter()
+                        .any(|(_, k)| k.as_ref().is_some_and(long_key))
+                    || h.gpu_max_pct.iter().any(|(k, _)| long_key(k))
+            })
             || f.units.as_ref().is_some_and(|u| {
                 !self.fleet_units_v1()
                     || u.active.len() > MAX_UNITS

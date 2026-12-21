@@ -1511,3 +1511,71 @@ fn invalid_fleet_demand_keeps_the_live_session_and_replays_the_last_valid_reques
     let mut reconnected = fleet_server(&conns, 0);
     assert!(matches!(reconnected.recv(), ClientMsg::SetDemand(d) if d == valid));
 }
+
+#[test]
+fn fleet_limits_apply_during_deserialization_and_before_transmission() {
+    use tl_model::fleet::*;
+    use tl_model::remote_proto::{
+        Capabilities, HEADER_LEN, ProtoError, decode_payload, encode_message,
+    };
+
+    fn rejected(edit: impl FnOnce(&mut FleetSnapshot)) {
+        let mut sample = fleet_sample();
+        edit(&mut sample);
+        // Bypass sender checks. The part itself must reject the input before
+        // the connection's semantic checks run.
+        let mut raw = Vec::new();
+        encode_message(&sample, &mut raw).unwrap();
+        assert!(decode_payload::<FleetSnapshot>(&raw[HEADER_LEN..]).is_err());
+
+        let mut snap = snapshot(1, 100);
+        snap.fleet = Some(Arc::new(sample));
+        let frame = tl_remote::delta::encode(None, &snap, 1);
+        assert!(matches!(
+            Capabilities::ALL.snapshot_len(&frame),
+            Err(ProtoError::InvalidFleet)
+        ));
+    }
+
+    rejected(|f| f.devices = vec![f.devices[0].clone(); MAX_GPUS + 1].into());
+    rejected(|f| {
+        let h = Arc::make_mut(f.health.as_mut().unwrap());
+        h.rules = vec![h.rules[0].clone(); MAX_HEALTH_ENTRIES + 1].into();
+    });
+    rejected(|f| {
+        let h = Arc::make_mut(f.health.as_mut().unwrap());
+        h.coverage = vec![(RuleSource::Cpu, None); MAX_HEALTH_ENTRIES + 1].into();
+    });
+    rejected(|f| {
+        let h = Arc::make_mut(f.health.as_mut().unwrap());
+        h.gpu_max_pct = vec![h.gpu_max_pct[0].clone(); MAX_GPUS + 1].into();
+    });
+    rejected(|f| {
+        let units = Arc::make_mut(f.units.as_mut().unwrap());
+        units.active = vec![units.active[0].clone(); MAX_UNITS + 1].into();
+    });
+    let long: Arc<str> = "x".repeat(MAX_DEVICE_BYTES + 1).into();
+    rejected(|f| f.machine_id = "x".repeat(MAX_MACHINE_ID_BYTES + 1).into());
+    rejected(|f| Arc::make_mut(&mut f.devices)[0].label = long.clone());
+    rejected(|f| Arc::make_mut(&mut f.devices)[0].key = long.clone());
+    rejected(|f| {
+        let h = Arc::make_mut(f.health.as_mut().unwrap());
+        Arc::make_mut(&mut h.rules)[0].device_key = Some(long.clone());
+    });
+    rejected(|f| {
+        let h = Arc::make_mut(f.health.as_mut().unwrap());
+        Arc::make_mut(&mut h.coverage)[0].1 = Some(long.clone());
+    });
+    rejected(|f| {
+        let h = Arc::make_mut(f.health.as_mut().unwrap());
+        Arc::make_mut(&mut h.gpu_max_pct)[0].0 = long.clone();
+    });
+    rejected(|f| {
+        let units = Arc::make_mut(f.units.as_mut().unwrap());
+        Arc::make_mut(&mut units.active)[0].name = "ø".repeat(MAX_NAME_BYTES / 2 + 1).into();
+    });
+    rejected(|f| {
+        let units = Arc::make_mut(f.units.as_mut().unwrap());
+        Arc::make_mut(&mut units.active)[0].slice = "x".repeat(MAX_NAME_BYTES + 1).into();
+    });
+}
