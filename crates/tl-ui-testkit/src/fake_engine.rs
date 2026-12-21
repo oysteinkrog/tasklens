@@ -18,7 +18,7 @@ use tl_model::command::{Command, CommandError};
 use tl_model::demand::Demand;
 use tl_model::journal::{JournalControl, JournalEvent, JournalHandle, JournalQuery};
 use tl_model::remote_proto::{
-    HostSettings, HostSettingsChanges, HostSettingsValues, SetHostSettingsReply,
+    Capabilities, HostSettings, HostSettingsChanges, HostSettingsValues, SetHostSettingsReply,
 };
 use tl_model::request::RequestEvent;
 use tl_model::settings::EngineSettings;
@@ -39,6 +39,7 @@ pub struct FakeEngine {
 }
 
 struct FakeState {
+    capabilities: Capabilities,
     latest: Arc<Snapshot>,
     demands: Vec<Demand>,
     settings: Vec<EngineSettings>,
@@ -64,6 +65,7 @@ impl FakeEngine {
         let (req_tx, req_rx) = async_channel::unbounded();
         Arc::new(Self {
             inner: Arc::new(Mutex::new(FakeState {
+                capabilities: Capabilities::default(),
                 latest: Arc::new(empty_snapshot()),
                 demands: Vec::new(),
                 settings: Vec::new(),
@@ -86,6 +88,11 @@ impl FakeEngine {
 
     fn state(&self) -> MutexGuard<'_, FakeState> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Set before connecting or restarting the fake session.
+    pub fn set_capabilities(&self, capabilities: Capabilities) {
+        self.state().capabilities = capabilities;
     }
 
     /// Stores `snap`, then sends one wake token. A full wake channel is ignored, so this never
@@ -192,6 +199,10 @@ impl FakeEngine {
 }
 
 impl EngineClient for FakeEngine {
+    fn capabilities(&self) -> Capabilities {
+        self.state().capabilities
+    }
+
     fn latest(&self) -> Arc<Snapshot> {
         Arc::clone(&self.state().latest)
     }

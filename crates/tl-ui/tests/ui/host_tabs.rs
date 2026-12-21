@@ -973,3 +973,175 @@ fn host_tab_refused_send_ends_lost_actions(cx: &mut TestAppContext) {
         "the second lost action ended at once"
     );
 }
+
+fn fleet_cpu(s: &mut Snapshot, value: f32) {
+    s.fleet = Some(Arc::new(tl_model::fleet::FleetSnapshot {
+        header: ComponentHeader {
+            version: s.sequence,
+            validity: Validity::Valid,
+            ..Default::default()
+        },
+        engine_instance: 1,
+        machine_id: "home".into(),
+        boot_id: s.boot_id,
+        sample_ns: s.sequence,
+        cpu_pct: Some(value),
+        ram_total_bytes: None,
+        ram_used_bytes: None,
+        ram_available_bytes: None,
+        installed_count: None,
+        inventory_complete: false,
+        devices: Arc::default(),
+        health: None,
+        units: None,
+    }));
+}
+
+fn legacy_cpu(s: &mut Snapshot, value: f32) {
+    use tl_model::devices::{DeviceCatalog, DeviceEntry, DeviceIdentity};
+    use tl_model::ids::{DeviceIdx, MetricId, SeriesId};
+    use tl_model::series::{Sample, SeriesView};
+    s.devices = Arc::new(DeviceCatalog {
+        version: 1,
+        entries: Arc::from([DeviceEntry {
+            idx: DeviceIdx(0),
+            identity: DeviceIdentity::CpuPackage,
+            generation: 0,
+            display_name: "cpu".into(),
+            present: true,
+            parent: None,
+            persistent_key: "".into(),
+            net_kind: None,
+            hot_c: None,
+        }]),
+    });
+    let series = Arc::make_mut(&mut s.series);
+    series.header.version = s.sequence;
+    series.series = Arc::from([Arc::new(SeriesView {
+        id: SeriesId {
+            device: DeviceIdx(0),
+            metric: MetricId::CPU_TOTAL,
+        },
+        version: s.sequence,
+        period_ns: 1_000_000_000,
+        samples: Arc::from([Sample::valid(1, value), Sample::gap(2)]),
+    })]);
+}
+
+fn reconnect_fleet(engine: &FakeEngine) {
+    engine.set_capabilities(tl_model::remote_proto::Capabilities::ALL);
+    engine.restart(tl_ui_testkit::fake_engine::empty_snapshot());
+}
+
+#[gpui_kit::test]
+fn tab_cpu_follows_each_session_on_both_sides_of_a_switch(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["home"]);
+    let home = rig.remotes["home"].clone();
+    reconnect_fleet(&home);
+    rig.draw();
+    for (shown, local_cpu, home_cpu) in [(0, 23, 45), (1, 24, 46), (0, 25, 47)] {
+        rig.select_host(shown);
+        rig.local
+            .publish_with(|s| legacy_cpu(s, local_cpu as f32 + 0.1));
+        home.publish_with(|s| {
+            if shown == 1 {
+                legacy_cpu(s, 99.);
+            }
+            fleet_cpu(s, home_cpu as f32 - 0.2);
+        });
+        rig.draw();
+        let tabs = rig.drawn_tabs();
+        assert!(tabs[0].0.ends_with(&format!("{local_cpu}%")), "{tabs:?}");
+        assert!(tabs[1].0.ends_with(&format!("{home_cpu}%")), "{tabs:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
+    use tl_model::demand::{CpuDemand, Demand};
+    use tl_ui_base::hub::HiddenChanged;
+
+    let mut rig = boot(cx, &["home"]);
+    let home = rig.remotes["home"].clone();
+    let local = rig.local.clone();
+    let last = |engine: &FakeEngine| engine.demands().pop().expect("sent demand");
+    let background = Demand {
+        device_history: true,
+        ..Default::default()
+    };
+    let legacy = Demand {
+        any_surface_visible: true,
+        cpu: CpuDemand::Total,
+        ..background.clone()
+    };
+    rig.settle();
+    assert_eq!(last(&home), legacy);
+    reconnect_fleet(&home);
+    rig.draw();
+    rig.settle();
+    assert_eq!(
+        last(&home),
+        Demand {
+            fleet: Some(Default::default()),
+            ..background.clone()
+        }
+    );
+    rig.vcx
+        .update(|_, cx| TlSettings::update(cx, |d| d.settings.fleet.low_activity.for_minutes = 42));
+    rig.draw();
+    rig.settle();
+    let fleet = tl_model::fleet::FleetDemand {
+        for_minutes: 42,
+        ..Default::default()
+    };
+    let fleet_only = Demand {
+        fleet: Some(fleet.clone()),
+        ..background.clone()
+    };
+    assert_eq!(last(&home), fleet_only);
+    assert!(last(&local).process_table);
+
+    rig.select_host(1);
+    rig.select_tab(Tab::Services);
+    rig.settle();
+    assert_eq!(last(&local), legacy);
+    assert!(last(&home).services && !last(&home).process_table);
+    assert_eq!(last(&home).fleet, Some(fleet.clone()));
+
+    for hidden in [true, false] {
+        rig.vcx.update(|_, cx| {
+            let hub = HostContext::shown(cx).hub().unwrap().clone();
+            hub.update(cx, |_, cx| cx.emit(HiddenChanged { hidden }));
+        });
+        rig.draw();
+        rig.settle();
+        if hidden {
+            assert_eq!(last(&local), background);
+            assert_eq!(last(&home), background);
+        } else {
+            assert_eq!(last(&local), legacy);
+            assert!(last(&home).services);
+            assert_eq!(last(&home).fleet, Some(fleet.clone()));
+        }
+    }
+
+    rig.select_host(0);
+    rig.settle();
+    assert!(last(&local).process_table && !last(&local).services);
+    assert_eq!(last(&home), fleet_only);
+    rig.select_host(1);
+    rig.settle();
+    assert!(last(&home).services);
+    assert_eq!(last(&local), legacy);
+    reconnect_fleet(&local);
+    rig.draw();
+    rig.settle();
+    assert_eq!(last(&local), fleet_only);
+    rig.vcx
+        .update(|_, cx| TlSettings::update(cx, |d| d.settings.hosts.clear()));
+    rig.draw();
+    rig.settle();
+    assert_eq!(rig.shown(), 0);
+    assert!(last(&local).process_table && last(&local).fleet.is_none());
+    assert!(rig.drawn_tabs().is_empty());
+}
