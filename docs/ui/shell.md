@@ -238,19 +238,19 @@ This is the mode with "Use system title bar" off. The default is the server mode
 
 ### UI-SHL-008 Host tabs (several PCs in one window)
 
-- **Implements**: D-038, ADR-018 "Hosts".
-- **When shown**: only with more than one host. With one host nothing changes.
-- **Where**: in the menu row (UI-SHL-006) and in the client-drawn title bar (UI-SHL-003), right-aligned, just left of the pin. Each tab: a 6 px status dot, the host name in `t_sm`, and the host's CPU percent in `text_secondary` with tabular figures ("home · 23%"). Height 24, padding 8, gap 2. The selected host has the accent outline of UI-SHL-020. The local host is first.
-- **Status dot**: `ok` connected; `warn` connecting or reconnecting (pulses at 1 Hz); `danger` failed, with the reason as the tab tooltip ("Can't connect: ssh needs a key for home").
-- **Switching**: click, or Ctrl+1 to Ctrl+9 in tab order. The window title becomes "tasklens - <host>" for a remote host. Each host keeps its own main tab, selection, filter, scroll and Performance page; switching back restores them. Pages for a host are built the first time it is shown.
+- **Implements**: D-038, D-045, ADR-018 and ADR-022.
+- **When shown**: With at least 2 hosts. All comes first, then the local host and the other hosts.
+- **Where**: In the menu row (UI-SHL-006) and client-drawn title bar (UI-SHL-003), right-aligned just left of the pin. Height 24, padding 8, gap 2. Use the UI-SHL-020 accent outline for the selection.
+- **Host tab content**: [UI-FLT-020](fleet.md#ui-flt-020-host-tab-state-dot-and-micro-bars) defines the state dot, trouble glyph, micro bars, tooltip and accessible name. Link state takes precedence until connected.
+- **Switching**: Click a tab. In Hosts, Ctrl+Shift+A selects All and Ctrl+1 through Ctrl+9 select hosts in host order (UI-FLT-001). All takes no number. On All, hide the main page tabs and status bar and disable host commands and context menus (UI-FLT-002). The remote title is "tasklens - <host>". Build pages on first use. Each host keeps its main tab, selection, filter, scroll and Performance page.
 - **While reconnecting**: the host's pages keep their last data at 60% opacity with the banner "Reconnecting to home" across the top of the page; every action is disabled until fresh data arrives (ADR-018 Reconnect).
 - **Remote marks**: on a remote host, menu items that act on that PC's desktop or need root end with "on <host>" ("Switch to window on home"), and root actions ask "End process firefox on home as administrator?" first.
 - **Layouts on a remote host**: Overview boxes and device pages use the one shared widget layout. A saved device key the remote host lacks maps to that host's device of the same kind and order (owner decision 2026-11-07, UI-PRF-061 "Another host").
-- **Settings > Hosts**: a list of hosts (name, ssh target), with Add, Remove, Rename, Move up and down, and "Test connection", which shows the result line from ADR-018 Remote transport. Stored as `[[hosts]]` (`name`, `target`) in `settings.toml`; the local host is implicit and named by the hostname, renameable.
-- **Context menu on a host tab**: Reconnect, Settings for this host (opens the host settings of ADR-018 Settings), Remove host.
+- **Settings > Hosts**: List each host by name, SSH target and optional group. Offer Add, Remove, Rename, Move up and Move down. "Test connection" shows the result line from ADR-018 Remote transport. Store `id`, `name`, `target`, `enabled` and optional `group` in `[[hosts]]` in `settings.toml`. The local host appears automatically and uses its hostname until renamed.
+- **Context menu on a host tab**: Disabled on All. On a host, offer Reconnect, Settings for this host (opens the host settings of ADR-018 Settings), Remove host.
 - **Tests**: `host_tabs_hidden_with_one_host`; `host_tabs_switch_keeps_page_state` (two fake hosts, change tab, selection and filter on each, switch back and forth); `host_tab_reconnect_disables_actions`; `host_tab_failed_tooltip`; `host_tabs_ctrl_digit`.
 - **Phase**: P2.
-- **Decided here**: placement left of the pin, the tab content, Ctrl+digit, per-host page state.
+- **Decided here**: placement left of the pin, Ctrl+digit, per-host page state.
 
 ### UI-SHL-007 Active and inactive window appearance
 

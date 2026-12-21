@@ -1,6 +1,6 @@
 # tasklens UI spec index
 
-This file is the map of the six UI spec files in `docs/ui/`. It names what each file covers, puts
+This file is the map of the seven UI spec files in `docs/ui/`. It names what each file covers, puts
 the shared vocabulary in one place and maps every merged spec ID (PROC-001 to PROC-099, PERF-001
 to PERF-108, SYS-001 to SYS-037, APP-001 to APP-059) to the UI entries that realize it.
 
@@ -10,7 +10,7 @@ Inside the UI files: `foundation.md` is the authority for components and tokens,
 for `TlTreeTable` and its delegate, `shell.md` for window-level actions and constants
 (consistency pass of 2026-10-03, R-104 to R-128).
 
-## The six files
+## The seven files
 
 | File | ID prefix | Entries | Covers |
 |---|---|---|---|
@@ -20,6 +20,32 @@ for `TlTreeTable` and its delegate, `shell.md` for window-level actions and cons
 | `process-windows.md` | UI-PWN | 36 (001 to 036) | Secondary window frames for processes, the Properties data path, Process Properties (General, Threads, File descriptors, Memory maps, Security, Environment, Strings), App Properties, Set Affinity, Set Priority, Send Signal, Run window, Search File Handles, Low-memory rescue window, dump and VirusTotal toasts |
 | `performance.md` | UI-PRF | 43 (001 to 009, 010 to 016, 020 to 036, 040 to 045, 050 to 053) | Chart element, graph palette, Performance tab frame and sidebar, summary mode, device pages (CPU, Memory, Disk, Network, GPU, Fan, Battery), minigraph panel, detached graph windows, mini window, tray graph icons, Additional Setup rows |
 | `system-tabs.md` | UI-SYS | 70 (001 to 007, 010 to 024, 030 to 038, 040 to 050, 060 to 070, 080 to 096) | Shared system table frame and query, Services (strip, rows, menu, flows, Properties window with Logs), Startup Apps (rows, menu, flows, Properties), Connections (rows, menu, close flow, Properties, remote host, namespaces), Information tab |
+| [fleet.md](fleet.md) | UI-FLT | 20 (001 to 020) | All machines, host tabs, presets, resource meters, attention strip and workloads |
+
+### Fleet entries (D-045 and ADR-022)
+
+| ID | Entry |
+|---|---|
+| [UI-FLT-001](fleet.md#ui-flt-001-all-in-the-host-strip) | All in the host strip |
+| [UI-FLT-002](fleet.md#ui-flt-002-window-selection-and-focus) | Window selection and focus |
+| [UI-FLT-003](fleet.md#ui-flt-003-fleet-page-and-update-budgets) | Fleet page and update budgets |
+| [UI-FLT-004](fleet.md#ui-flt-004-table-columns-and-meters) | Table columns and meters |
+| [UI-FLT-005](fleet.md#ui-flt-005-row-states-and-primary-reason) | Row states and primary reason |
+| [UI-FLT-006](fleet.md#ui-flt-006-low-activity-badge) | Low activity badge |
+| [UI-FLT-007](fleet.md#ui-flt-007-vram-amounts-and-device-labels) | VRAM amounts and device labels |
+| [UI-FLT-008](fleet.md#ui-flt-008-incomplete-gpu-inventory) | Incomplete GPU inventory |
+| [UI-FLT-009](fleet.md#ui-flt-009-per-gpu-rows) | Per-GPU rows |
+| [UI-FLT-010](fleet.md#ui-flt-010-sorting-and-keyboard-navigation) | Sorting and keyboard navigation |
+| [UI-FLT-011](fleet.md#ui-flt-011-heat-cell-mode) | Heat-cell mode |
+| [UI-FLT-012](fleet.md#ui-flt-012-built-in-presets) | Built-in presets |
+| [UI-FLT-013](fleet.md#ui-flt-013-role-groups) | Role groups |
+| [UI-FLT-014](fleet.md#ui-flt-014-filters-and-membership) | Filters and membership |
+| [UI-FLT-015](fleet.md#ui-flt-015-folded-calm-rows) | Folded calm rows |
+| [UI-FLT-016](fleet.md#ui-flt-016-compact-view-on-all) | Compact view on All |
+| [UI-FLT-017](fleet.md#ui-flt-017-attention-strip) | Attention strip |
+| [UI-FLT-018](fleet.md#ui-flt-018-queue-line-and-freshness) | Queue line and freshness |
+| [UI-FLT-019](fleet.md#ui-flt-019-running-and-waiting-workloads) | Running and waiting workloads |
+| [UI-FLT-020](fleet.md#ui-flt-020-host-tab-state-dot-and-micro-bars) | Host tab state dot and micro bars |
 
 ## Shared vocabulary
 
