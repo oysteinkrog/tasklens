@@ -1318,6 +1318,7 @@ fn fleet_gates_and_one_sample_per_tick() {
         demand(REMOTE, fleet()),
     ];
     msgs.extend(data());
+    msgs.push(on(id, table_query(1, "")));
     rig.run(msgs);
     assert_eq!(pids(&page.latest.load()), [10, 11, 20]);
     assert!(page.latest.load().fleet.is_none());

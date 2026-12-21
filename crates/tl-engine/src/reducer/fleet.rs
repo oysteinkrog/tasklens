@@ -154,3 +154,63 @@ fn sample(s: &Snapshot, installed: Option<u32>) -> FleetSnapshot {
         units: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tl_model::devices::{DeviceEntry, DeviceIdentity};
+    use tl_model::ids::DeviceIdx;
+
+    #[test]
+    fn inventory_distinguishes_failed_empty_and_truncated_scans() {
+        let mut s = Snapshot::empty(BootId(1), 1);
+        let unknown = sample(&s, None);
+        assert!(unknown.installed_count.is_none() && !unknown.inventory_complete);
+        assert!(sample(&s, Some(0)).inventory_complete);
+        Arc::make_mut(&mut s.devices).entries = (0..10)
+            .map(|i| {
+                let key: Arc<str> = format!("gpu:{}", 9 - i).into();
+                DeviceEntry {
+                    idx: DeviceIdx(i),
+                    identity: DeviceIdentity::Gpu {
+                        uuid: [0; 16],
+                        pci_bus_id: key.clone(),
+                    },
+                    generation: 0,
+                    display_name: key.clone(),
+                    present: true,
+                    parent: None,
+                    persistent_key: key,
+                    net_kind: None,
+                    hot_c: None,
+                }
+            })
+            .collect();
+        let mut totals = crate::workers::gpu_drm::amd_totals(
+            &tl_collect::gpu_drm::AmdSample {
+                gpu_busy_pct: Some(52),
+                vram_used: Some(123),
+                vram_total: Some(456),
+                ..Default::default()
+            },
+            &[],
+        );
+        totals.device = DeviceIdx(9);
+        Arc::make_mut(&mut s.system).gpus = Arc::from([(totals.device, totals)]);
+        Arc::make_mut(&mut s.health).sources[SourceId::GpuDrm.index()].state = SourceState::Running;
+        let f = sample(&s, Some(10));
+        assert_eq!(f.installed_count, Some(10));
+        assert!(!f.inventory_complete);
+        assert_eq!(f.devices.len(), 8);
+        assert!(f.devices.windows(2).all(|w| w[0].key < w[1].key));
+        let gpu = &f.devices[0];
+        assert_eq!(gpu.index, DeviceIdx(9));
+        assert_eq!(gpu.utilization_pct, Some(52.0));
+        assert_eq!(gpu.memory_kind, MemoryKind::Dedicated);
+        assert_eq!(
+            (gpu.vram_used_bytes, gpu.vram_total_bytes),
+            (Some(123), Some(456))
+        );
+        assert_eq!(f.devices[1].utilization_pct, None);
+    }
+}

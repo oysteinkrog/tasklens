@@ -337,7 +337,10 @@ impl GpuDrmSource {
     /// `sample()` is `self.sample_at(Clock::now())`; tests call this with an injected clock.
     pub fn sample_at(mut self, clock: Clock) -> (Self, SourceUpdate) {
         let t_ns = clock.boot_ns;
-        if self.fleet_scan.take() || self.enum_clock.due(t_ns) {
+        if self.fleet_scan.take() {
+            self.enum_clock.force();
+        }
+        if self.enum_clock.due(t_ns) {
             self.enumerate(t_ns);
         }
         if self.cards.is_empty() {

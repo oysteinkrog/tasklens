@@ -1888,7 +1888,17 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
             advance(8 + second, tick());
             let mut snap = port.latest();
             if let Some(processes) = &other {
-                assert!(!processes.latest().processes.records.is_empty());
+                let shown = processes.latest();
+                assert!(!shown.processes.records.is_empty());
+                assert_eq!(shown.host_settings.values.history.device_metrics, history);
+                if second == 0 {
+                    // Switching from a page clears the installed page without sending empty parts.
+                    let frame = tl_remote::delta::encode(Some((1, &shown)), &snap, 2);
+                    assert_eq!(frame.base, 0);
+                    assert!(frame.processes.is_none() && frame.system.is_none());
+                    let reset = apply(&shown, 1, &frame, snap.sequence).unwrap();
+                    assert_eq!(reset, *snap);
+                }
                 // The engine tick and the fixture clock can straddle the same deadline.
                 while snap
                     .fleet
