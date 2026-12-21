@@ -192,8 +192,14 @@ fn hello() -> HelloTail {
     }
 }
 
-/// Runs a client on `connector` and waits for its first `Failed` reason.
 fn first_failure(connector: impl Connector) -> String {
+    match first_status(connector) {
+        LinkStatus::Failed(reason) => reason.to_string(),
+        status => panic!("expected a transport failure, got {status:?}"),
+    }
+}
+
+fn first_status(connector: impl Connector) -> LinkStatus {
     let client = RemoteClient::start(
         connector,
         ClientConfig {
@@ -206,8 +212,9 @@ fn first_failure(connector: impl Connector) -> String {
     .unwrap();
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        if let LinkStatus::Failed(reason) = client.status() {
-            return reason.to_string();
+        let status = client.status();
+        if status != LinkStatus::Connecting {
+            return status;
         }
         assert!(Instant::now() < deadline, "no failure within {TIMEOUT:?}");
         std::thread::sleep(Duration::from_millis(5));
@@ -291,7 +298,10 @@ fn fake_ssh_version_refused() {
     let mut frame = Vec::new();
     encode_refused(
         &Refused {
-            prefix: BootPrefix::ours(),
+            prefix: BootPrefix {
+                proto: 99,
+                ..BootPrefix::ours()
+            },
             reason: RefuseReason::Proto,
             text: Arc::from("the engine speaks protocol 99"),
         },
@@ -303,8 +313,10 @@ fn fake_ssh_version_refused() {
     std::fs::write(&refused, &frame).unwrap();
     // The server's answer, then a child that stays until the client ends it.
     let fake = Fake::new(&format!("cat '{}'\nexec sleep 30", refused.display()));
-    let reason = first_failure(SshConnector::new("home", "me@home", fake.program()));
-    assert_eq!(reason, "the engine speaks protocol 99");
+    let status = first_status(SshConnector::new("home", "me@home", fake.program()));
+    assert!(
+        matches!(status, LinkStatus::Incompatible { engine, needs } if engine.proto == 99 && needs == tl_model::remote_proto::PROTO)
+    );
     let pid = fake.pid();
     assert!(gone(pid), "ssh child {pid} still exists");
 }
