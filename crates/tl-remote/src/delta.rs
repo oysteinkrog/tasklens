@@ -234,7 +234,7 @@ impl DeltaEncoder {
             }
             trimmed = true;
         }
-        if complete {
+        if frame.base == 0 {
             self.last_complete_ns = Some(now_ns);
             self.force_complete = false;
         }
@@ -263,9 +263,31 @@ fn encoded_len(frame: &SnapshotFrame) -> Result<usize, DeltaError> {
     DeltaEncoder::default().encoded_len(frame)
 }
 
+/// Fleet-only sessions project every other part to its default. Check content so
+/// a page with a fleet tab never loses a part, even before its first version bump.
+fn fleet_only(s: &Snapshot) -> bool {
+    static EMPTY: std::sync::LazyLock<Snapshot> =
+        std::sync::LazyLock::new(|| Snapshot::empty(tl_model::time::BootId(0), 0));
+    s.fleet.is_some()
+        && s.system.header.version == 0
+        && *s
+            == Snapshot {
+                sequence: s.sequence,
+                epoch: s.epoch,
+                boot_id: s.boot_id,
+                published_ns: s.published_ns,
+                fleet: s.fleet.clone(),
+                ..EMPTY.clone()
+            }
+}
+
 /// Frame `frame` for `new`: a delta against `base` (frame number and snapshot), or complete when
 /// `base` is `None`.
 pub fn encode(base: Option<(u64, &Snapshot)>, new: &Snapshot, frame: u64) -> SnapshotFrame {
+    // A complete frame resets page data when a session switches to fleet only.
+    // Later deltas need no page fields, even at the periodic full refresh.
+    let summary = fleet_only(new);
+    let base = base.filter(|(_, old)| !summary || fleet_only(old));
     let (base_no, b) = match base {
         Some((n, s)) => (n, Some(s)),
         None => (0, None),
@@ -275,6 +297,9 @@ pub fn encode(base: Option<(u64, &Snapshot)>, new: &Snapshot, frame: u64) -> Sna
         old.fleet.as_ref().map(|f| f.header.version) != new.fleet.as_ref().map(|f| f.header.version)
     }) {
         f.fleet = Some(new.fleet.clone());
+    }
+    if summary {
+        return f;
     }
     f.system = whole(b.map(|b| &b.system), &new.system);
     f.series = part(b.map(|b| &b.series), &new.series, series_delta);

@@ -35,7 +35,7 @@ use tl_collect::apps::AppPaths;
 use tl_engine::client_session::ClientSessionId;
 use tl_engine::{Engine, EngineConfig, EngineHooks, EngineMode};
 use tl_model::demand::{CpuDemand, Demand};
-use tl_model::remote_proto::HostSettings;
+use tl_model::remote_proto::{Capabilities, HostSettings};
 
 use tl_model::actions::CgroupRef;
 use tl_model::devices::{AggregateKind, DeviceCatalog, DeviceEntry, DeviceIdentity, NetKind};
@@ -45,7 +45,7 @@ use tl_model::process::{
     AppCgroupSample, Coverage, GroupKind, GroupRow, GroupRowKind, ProcFlags, ProcState,
     ProcessExtras, ProcessExtrasP2, ProcessMeta, ProcessRecord,
 };
-use tl_model::remote_proto::{ClientMsg, Part, ServerMsg, SnapshotFrame, encode_message};
+use tl_model::remote_proto::{ClientMsg, Part, ServerMsg, SnapshotFrame};
 use tl_model::series::{Sample, SeriesView};
 use tl_model::snapshot::{
     BoardInfo, ComponentHeader, CpuStaticInfo, DeviceDetailsSnapshot, DiskDetails, DiskDrive,
@@ -1634,12 +1634,8 @@ impl Wire {
 
 /// The uncompressed bytes of each part of `frame`: the frame with only that part, less the
 /// frame with none.
-fn part_sizes(frame: &SnapshotFrame) -> Vec<(&'static str, usize)> {
-    let len = |f: &SnapshotFrame| {
-        let mut bytes = Vec::new();
-        encode_message(f, &mut bytes).unwrap();
-        bytes.len()
-    };
+fn part_sizes(frame: &SnapshotFrame, caps: Capabilities) -> Vec<(&'static str, usize)> {
+    let len = |f: &SnapshotFrame| caps.snapshot_len(f).unwrap();
     let empty = SnapshotFrame::unchanged(
         frame.frame,
         frame.base,
@@ -1657,6 +1653,7 @@ fn part_sizes(frame: &SnapshotFrame) -> Vec<(&'static str, usize)> {
         )*};
     }
     parts!(
+        fleet,
         system,
         series,
         processes,
@@ -1680,12 +1677,14 @@ fn part_sizes(frame: &SnapshotFrame) -> Vec<(&'static str, usize)> {
 
 /// Feed the same encoder and client from either the seeded host or a real session.
 fn measure_session(
+    caps: Capabilities,
     measure: std::ops::Range<u64>,
     mut sample: impl FnMut(u64) -> Snapshot,
     mut check: impl FnMut(u64, &SnapshotFrame),
 ) -> Wire {
-    let mut encoder = DeltaEncoder::default();
+    let mut encoder = DeltaEncoder::with_capabilities(tl_remote::delta::FRAME_LIMIT, caps);
     let mut writer = FrameWriter::new().unwrap();
+    writer.capabilities = caps;
     let mut wire = Wire {
         seconds: measure.end - measure.start,
         deltas: 0,
@@ -1724,10 +1723,10 @@ fn measure_session(
             wire.acks += ack.len();
             if frame.base == 0 {
                 wire.complete += bytes.len();
-                wire.whole = part_sizes(&frame);
+                wire.whole = part_sizes(&frame, caps);
             } else {
                 wire.deltas += 1;
-                let sizes = part_sizes(&frame);
+                let sizes = part_sizes(&frame, caps);
                 if wire.parts.is_empty() {
                     wire.carried = sizes.iter().map(|_| 0).collect();
                     wire.parts = sizes.iter().map(|(name, _)| (*name, 0)).collect();
@@ -1757,6 +1756,7 @@ fn run_session_with(shown: impl Fn(u64) -> bool, check: impl FnMut(u64, &Snapsho
     let mut host = Host::new(0x7a51_0e25);
     let empty = Snapshot::empty(BOOT, 0);
     measure_session(
+        Capabilities::default(),
         0..SECONDS,
         |second| {
             let visible = shown(second);
@@ -1785,7 +1785,7 @@ fn processes_tab_session_with_1500_processes_sends_at_most_64_kib_per_second() {
 
 /// Match the live engine test's fixture overlay and advance the aggregate CPU counters.
 /// The collector holds proc/stat open. Update its first line in place at a fixed width.
-fn hidden_session(history: bool) -> Wire {
+fn hidden_session(history: bool, fleet: bool) -> Wire {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = dir.path();
@@ -1843,12 +1843,29 @@ fn hidden_session(history: bool) -> Wire {
     settings.values.history.device_metrics = history;
     engine.install_host_settings(settings);
     let port = engine.open_session(ClientSessionId(1)).unwrap();
-    // MainWindow::sync_hosts, with no other visible session.
-    port.set_demand(Demand {
-        any_surface_visible: true,
-        cpu: CpuDemand::Total,
-        ..Demand::default()
+    let other = fleet.then(|| {
+        let processes = engine.open_session(ClientSessionId(2)).unwrap();
+        processes.set_demand(Demand {
+            any_surface_visible: true,
+            process_table: true,
+            ..Demand::default()
+        });
+        processes
     });
+    let caps = if fleet {
+        port.set_demand(Demand {
+            fleet: Some(Default::default()),
+            ..Demand::default()
+        });
+        Capabilities::ALL
+    } else {
+        port.set_demand(Demand {
+            any_surface_visible: true,
+            cpu: CpuDemand::Total,
+            ..Demand::default()
+        });
+        Capabilities::default()
+    };
     let start = Instant::now();
     let advance = |second: u64, line: String| {
         std::thread::sleep(Duration::from_secs(second).saturating_sub(start.elapsed()));
@@ -1863,19 +1880,58 @@ fn hidden_session(history: bool) -> Wire {
         advance(second, tick());
     }
     let mut valid_cpu = false;
+    let mut last = 0;
     let wire = measure_session(
+        caps,
         1..126,
         |second| {
             advance(8 + second, tick());
-            let snap = port.latest();
-            assert_eq!(snap.host_settings.rev, 1);
-            assert_eq!(snap.host_settings.values.history.device_metrics, history);
+            let mut snap = port.latest();
+            if let Some(processes) = &other {
+                assert!(!processes.latest().processes.records.is_empty());
+                // The engine tick and the fixture clock can straddle the same deadline.
+                while snap
+                    .fleet
+                    .as_ref()
+                    .is_some_and(|f| f.header.version == last)
+                {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(11 + second),
+                        "missing tick {second}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                    snap = port.latest();
+                }
+                let summary = snap.fleet.as_ref().unwrap();
+                assert!(summary.header.version > last);
+                last = summary.header.version;
+                valid_cpu |= summary.cpu_pct.is_some();
+                assert!(summary.ram_total_bytes.is_some());
+                assert!(summary.health.is_none() && summary.units.is_none());
+            } else {
+                assert_eq!(snap.host_settings.rev, 1);
+                assert_eq!(snap.host_settings.values.history.device_metrics, history);
+                valid_cpu |= snap.system.cpu.util_pct.validity == Validity::Valid;
+            }
             assert!(snap.table.rows.is_empty());
-            valid_cpu |= snap.system.cpu.util_pct.validity == Validity::Valid;
             (*snap).clone()
         },
-        |_, _| {},
+        |_, frame| {
+            if fleet {
+                let mut expected = SnapshotFrame::unchanged(
+                    frame.frame,
+                    frame.base,
+                    frame.epoch,
+                    frame.boot_id,
+                    frame.published_ns,
+                );
+                assert!(matches!(frame.fleet, Some(Some(_))));
+                expected.fleet = frame.fleet.clone();
+                assert_eq!(frame, &expected);
+            }
+        },
     );
+    drop(other);
     drop(port);
     assert!(engine.shutdown().clean());
     assert!(
@@ -1887,12 +1943,19 @@ fn hidden_session(history: bool) -> Wire {
 }
 
 #[test]
-#[ignore = "sync_hosts measured 4,068 B/s with history on against 2,048 B/s"]
+#[ignore = "report legacy tab traffic separately from the fleet budget"]
+fn legacy_hidden_host_traffic() {
+    for history in [false, true] {
+        hidden_session(history, false).print(&format!("legacy tab, history {history}"));
+    }
+}
+
+#[test]
 fn hidden_host_sends_at_most_2_kib_per_second() {
-    let off = hidden_session(false);
-    off.print("hidden host with device history off");
-    let on = hidden_session(true);
-    on.print("hidden host with device history on");
+    let off = hidden_session(false, true);
+    off.print("fleet with device history off");
+    let on = hidden_session(true, true);
+    on.print("fleet with device history on");
     for wire in [off, on] {
         assert!(
             wire.per_second() <= HIDDEN_HOST_MAX,
