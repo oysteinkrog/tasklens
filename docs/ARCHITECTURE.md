@@ -35,6 +35,7 @@ Where these records deviate from Astra, the ADR says so under "Deviation from As
 | 019 | Configurable widget layout |
 | 020 | tl-ui crate layers |
 | 021 | tl-netmon, the privileged eBPF collector for per-process network and storage operations (proposed, P4) |
+| 022 | Fleet view |
 
 ---
 
@@ -4003,3 +4004,353 @@ The owner accepted the answers Astra recommended on 2026-11-16 (review on bead `
 6. **Process history recording.** Default accepted: recording alone does not keep `tl-netmon` running. History shows gaps (missing values, never zero) while it is stopped.
 7. **Hook-time gate.** Default accepted: the prototype measures and proposes a limit; the shipping bead cannot close without the owner's number.
 8. **Prompt text and polkit action count.** The `.netmon` prompt now says "network and storage monitor" (D-019 amended by D-044, policy file and test updated). The action and the `tl-netmon` name stay. ADR-006, R-002 and `docs/spec/merged/sys-app.md` now list the fourth action, `.smart`.
+
+## ADR-022: Fleet view
+
+D-045, 2026-12-21. All machines shows one row per host. The engine classifies
+health and sends a compact summary to each subscribed client. The client combines
+it with link state and optional local jobd data. This amends ADR-018's hidden
+host demand and extends the crate rules in ADR-001 and ADR-020. Source references
+below use revision `9c98ada7`.
+
+### 1. Engine data and the fleet part
+
+Add `Demand.fleet: Option<FleetDemand>` and a separately versioned `Snapshot.fleet`
+in `tl-model`. Each session requests a Low activity duration (default 15 minutes)
+and up to four pairs of exact slice name and unit glob. Each string is at most
+64 UTF-8 bytes. Reject invalid names, patterns and limits at the engine. Match
+the glob only within its paired slice. Default to `(builds.slice, job-*.service)`.
+
+| Part of the summary | Data the engine sends |
+|---|---|
+| Sample | Engine instance, machine and boot identity, engine monotonic sample time and validity for each metric |
+| Resources | Total CPU utilization, RAM total, used and available in bytes |
+| GPU inventory | Installed count, inventory-complete flag and at most eight devices in stable key order |
+| Each GPU | Stable device key, engine device index, display label, utilization, dedicated or shared memory kind, VRAM used and total in bytes |
+| Health | Fleet tone and state start time, every qualifying rule with its source, device where applicable, value and start time, window-complete flag and sensor coverage |
+| Activity | Maximum CPU utilization and maximum utilization of each GPU over the requested duration, with validity |
+| Units | Coverage, sample time, total matches before truncation and up to eight active units |
+
+Count devices beyond eight and mark the inventory incomplete. Never infer zero
+devices from a failed scan. The pure `tl_model::fleet::multigpu` function picks
+the highest valid utilization and the highest valid dedicated VRAM used/total
+ratio independently. Return both labels and the latter device's free bytes.
+Break ties by lowest stable key. Keep engine indices as display ordinals across
+reordering and dropouts. Shared memory and missing or zero totals yield no VRAM
+percentage. Show a dash for absent GPUs. Return paired records for expansion.
+Show “+N” once when N = installed count minus one is positive. Ten installed
+means “+9”, eight rows and two explicitly unlisted devices.
+
+Refresh one shared user-manager unit collection every 5 s. Filter the union back
+to each session and count a unit once. List newest active start first, then unit
+name. Send name cut at a UTF-8 boundary within 64 bytes, slice and active-since.
+Include CPU time only when one `cpu.stat` read per listed unit suffices. Distinguish
+`Known(0)`, `Known(n)` and `Unknown` (manager inaccessible or listing failed).
+Show the omitted count. Only fresh `Known(0)` means no running workload.
+
+### 2. Bootstrap negotiation
+
+Keep ADR-018's protocol number and bootstrap tails. Use bits 1, 2 and 3 of
+`BootPrefix.flags` for `fleet_summary_v1`, `fleet_health_v1` and `fleet_units_v1`
+respectively. The client offers bits in `Hello`. The server returns the supported
+intersection in `Welcome`. Both sides mask unknown bits and clear health and units
+without summary. Health includes activity maxima. Units and health otherwise
+negotiate independently. Publish the result on `HostContext` for each connection,
+including the local socket. The in-process fallback uses its engine's supported
+set directly. Renegotiate and discard the old generation on every reconnect.
+
+The prefix reserves bit 0 for refusal and ignores other bits on read. The bridge
+preserves the prefix. The old server sends zero on success
+(`crates/tl-model/src/remote_proto.rs:67-69,280-286,473-506`,
+`crates/tl-app/src/bridge.rs:216-230`, `crates/tl-remote/src/server.rs:369-377`).
+Envelope flags reject unknown bits. Session messages use positional postcard
+fields and the decoder rejects trailing bytes
+(`crates/tl-model/src/remote_proto.rs:145-160,246-256,947-952,984-988`,
+`docs/research/fleet-hidden-host-traffic.md:196-206`).
+
+Select the codec per session before the first message. With no summary agreement
+use byte-identical legacy demand and snapshot layouts in both directions. An old
+client gets no new fields. With summary, use the v1 layouts with optional health
+and units, absent unless negotiated. Send the whole fleet part in a full frame.
+In deltas distinguish unchanged, replacement and removal against the acknowledged
+base. Clear withdrawn data on reconstruction, publish through the host hub and
+send a fresh part when demand returns.
+
+### 3. Engine compatibility
+
+| Handshake | Client behavior |
+|---|---|
+| Matching protocol with summary | Read tab CPU from fleet. Apply section 8. Show supported fields independently. Missing units mean unavailable workloads. Missing health means legacy trouble and no Low activity. |
+| Matching protocol without summary | Keep the old tab demand and CPU read path. Mark missing features “update engine”. Count legacy trouble and report traffic separately. |
+| Protocol mismatch | Map the bootstrap version failure through `tl-remote` to a new `HostLinkStatus::Incompatible { engine, needs }`. Show both versions, request no data and retry only at 30 s. |
+
+Compare protocol numbers for compatibility. Include the peer's advertised app
+version alongside its protocol and the required protocol. Keep transport errors
+separate. The prefix and refusal carry version information
+(`crates/tl-model/src/remote_proto.rs:272-286,372-380`). The slowest reconnect
+step is 30 s (`crates/tl-remote/src/client.rs:105-112`).
+
+### 4. Demand and session isolation
+
+For two or more hosts, apply this matrix in `sync_hosts`. Keep independent tray
+and recording requests in every row. With one host remove the host strip's demand.
+
+| Main window | Shown host | Other hosts |
+|---|---|---|
+| Host page visible | Normal page demand plus fleet for its tab | Fleet only |
+| All visible | Fleet for every host | No main-page demand anywhere |
+| Hidden | Remove fleet and main-page demand | Same |
+
+For legacy peers substitute the old tab request
+`{ any_surface_visible: true, cpu: Total }`. It still counts as a window. Its
+CPU reader finds the package in `devices` and reads `CPU_TOTAL` from `series`
+(`crates/tl-ui/src/window/main.rs:1958-1979`,
+`crates/tl-ui/src/window/host_tabs.rs:76-90`). The current window test compares
+a whole demand against a tray request. Window gates admit processes and series
+(`crates/tl-engine/src/client_session.rs:1216-1239,1293-1303`).
+
+Carry fleet through aggregation independently of window visibility. Fleet alone
+and tray plus fleet both fail the window test. Adding fleet to a real page keeps
+its gates. At 1 Hz sample CPU, memory, GPUs, memory PSI some and full, swap-in,
+CPU and GPU temperatures and throttle flags, disk activity and network use.
+Fleet starts no process sweep. Collect for the union but project each session
+separately. A fleet-only session gets only fleet and framing metadata, even in
+full frames and even when history or another session collects processes. Omit
+all page parts including system totals, series and device catalogs.
+
+### 5. Link state and clocks
+
+Extend the three link states in `crates/tl-ui-base/src/hosts_api.rs:15-22`.
+Legacy describes a connected peer's capabilities.
+
+| Link | Row and tab behavior |
+|---|---|
+| Connecting | Pulse on first contact. On retry retain the last failure and its start time until recovery. Dim last readings to 60% and disable host actions until the first complete frame (ADR-018). |
+| Connected | Install the complete frame and use engine health. Clear the previous failure. |
+| Failed | Show Offline and the failure reason. Advance elapsed time on the client's monotonic clock from the first failure across retries. |
+| Incompatible | Show “engine X, needs Y” and no readings. Time this condition locally. |
+| Connected, legacy | Keep available values. Show “update engine” and time the missing coverage locally. |
+
+Advance health duration only with engine samples. Freeze that duration during
+disconnects. Discard readings from a different machine, boot or engine instance.
+
+### 6. Health rules and trouble order
+
+Move the pure readings, thresholds, rule windows, hold logic and `cpu_hot_c`
+to `tl-status`. Keep process attribution and the free function mapping sources
+to `BoxKind` in Overview. The engine runs one classifier across sessions without
+process input. Hiding a window leaves the engine's rule state intact. Use
+continuing samples from other demand where available. Mark absent inputs
+uncovered. After a gap longer than 3 s or an engine restart, restart the windows
+and mark them partial until complete. Never count an unobserved gap as healthy.
+
+The current rules assign both CPU saturation and memory stall to `Saturated`.
+They track each rule's window before picking the Overview winner
+(`crates/tl-ui-overview/src/overview/status_bar/rules.rs:23-47,84-103,125-134,258-306,375-411`).
+Preserve Overview's winner and 10 s hold. For fleet, take every true rule whose
+own window has elapsed, before winner selection. The engine maps `tl_status::Source`
+to independent stable codes in `tl-model`. Encode throttle assertions as flags.
+The protocol has no dependency on `tl-status`.
+
+Use this priority for the primary reason on rows, tabs and the attention strip.
+The engine supplies the resource reasons. The client adds link and version reasons.
+
+| Rank | Trouble reason | Sources |
+|---|---|---|
+| 1 | Offline | Failed connection |
+| 2 | Incompatible | Protocol mismatch |
+| 3 | Memory | `MemStall`, `MemPressure`, `SwapIn` |
+| 4 | Hot | `CpuTemp`, `GpuTemp(idx)`, `CpuThrottle`, `GpuThrottle(idx)` |
+| 5 | Legacy | No fleet health |
+
+Within a rank prefer the longest duration, then the listed source order and
+lowest device key. Break host ties by stable host ID. Any trouble wins over
+working. Otherwise any Busy rule or `Saturated` from `Cpu` means working.
+Otherwise show calm with coverage indicated. CPU saturation plus Hot shows Hot.
+
+### 7. Low activity
+
+Use these client defaults in `settings.toml` only. Send only the duration to
+the engine. Validate percentages in 0 through 100, a nonnegative margin that
+keeps both exit limits at most 100%, and a positive whole number of minutes.
+
+```toml
+[fleet.low_activity]
+cpu_below_pct = 20
+gpu_below_pct = 10
+for_minutes = 15
+exit_margin_pct = 5
+```
+
+Use the engine's in-memory 1 s samples, including the latest sample. Compute
+sliding maxima per session over its requested duration. Never read disk or
+depend on `history.device_metrics`. Return unknown until a full continuous
+window exists or while an installed device lacks data. Restart the window on
+a gap over 3 s, engine restart, duration change or removal of that session's
+demand. Another session's history cannot shorten warm-up. After app start or
+return from hiding, any visible page counts toward the full interval.
+
+Enter only when both conditions hold for the configured duration.
+
+- The CPU maximum is strictly below its limit and every installed GPU maximum
+  is strictly below its limit. Require valid data and complete inventory.
+  A confirmed CPU-only host passes the GPU test.
+- Exactly one fresh mapped worker has `status_at` at most 60 s old and non-null
+  `eligible_since` at least the duration old. jobd counts continuous time up or
+  busy, routing, with no hold, freeze or away gate. Require those flags now too.
+  Hiding or restarting Tasklens leaves that clock intact. Restarting jobd resets it.
+
+Do not wait a second interval after the maxima qualify. Translate reported ages
+to the client's monotonic clock at receipt. Never subtract timestamps from
+different clock domains. Record when the maxima window first meets both load limits.
+Set `FleetHostState.low_since` to the later of that time and `eligible_since`.
+Show elapsed time in the state cell, for example “low activity 22 min”.
+Once low, keep the badge through the margin. Exit immediately when current CPU
+or any GPU exceeds its limit plus the margin in percentage points. Clear on lost
+eligibility, stale data, ambiguous mapping or missing coverage, even without
+another sample. A missing provider means no badge.
+
+### 8. Traffic and CPU budgets
+
+The capture at 1 Hz with history on measured 4,068.16 B/s for a hidden host
+alone and 4,405.15 B/s with a second session showing Processes
+(`docs/research/fleet-hidden-host-traffic.md:61-78`). Enforce these ceilings
+for summary sessions with every capability enabled.
+
+| Case | Maximum framed traffic |
+|---|---:|
+| Hidden host behind a shown host | 2 KiB/s per hidden host |
+| All visible | 2,048 B/s per host |
+| All visible with 15 hosts | 30,720 B/s combined |
+
+Measure both directions after compression, including acknowledgements and two
+periodic full frames over at least 125 s after bootstrap. Report bootstrap and
+legacy traffic separately. Exercise eight GPUs, eight changing units, health,
+history on and off, and a second session requesting processes. Compare engine
+CPU with the same fixture and settings before and after. CPU overhead is
+report-only in v1. Keep ADR-014's UI frame budgets.
+
+### 9. Rendering and membership
+
+Metric samples update only cached leaves whose displayed values changed.
+Never notify the page or a container for a sample. A committed filter change,
+fold, host addition or removal sends one structural event to update the visible
+list once. Retain host entities across filters and folds. Require 10 s continuously
+past an ordinary filter boundary. Commit at the monotonic deadline even without
+a new sample. Trouble bypasses hysteresis and unfolds a newly affected host.
+Apply sorting only on a header click or preset change. Add new hosts at the end and
+anchor scroll and selection by ID.
+
+### 10. Table body
+
+Use a scrollable plain column of independent cached host row entities under
+one shared header for up to 64 hosts. Reuse `TlTreeTableHeader`, `ColumnLayout`
+and `TableSort` for header layout, widths and sort indicators. The bounded row
+count lets us keep every entity alive without virtualization.
+
+`TlTreeTable` accepts generic row IDs and cells without `TableQuery` or
+`ProcessRecord`. Its `uniform_list` asks the core to build rows for a range.
+The core creates each row itself. The delegate supplies cells and has no slot
+for a cached row entity (`crates/tl-ui-table/src/table/tree_table.rs:80-101,247-261`,
+`crates/tl-ui-table/src/table/tree_core.rs:530-536,617-631,1619-1631`,
+`crates/tl-ui-table/src/table/header.rs:381-392`). Keep that body unchanged.
+
+### 11. Host identity and client state
+
+`HostEntry` has name, target and enabled fields only
+(`crates/tl-ui-settings/src/settings.rs:1633-1641`). The fleet-state migration
+adds `id` to each `[[hosts]]` entry. Generate a unique opaque 128-bit ID in hex
+once for each missing ID, including disabled entries. Persist it atomically under
+ADR-011 and reject duplicates. Reserve `local` for the local host. Preserve IDs
+across rename, reorder and reconnect. A newly added host gets a fresh ID.
+Keep ADR-018 machine identity checks separate from this settings key.
+
+In `tl-ui-base` the registry creates one `FleetHostState` entity per `HostContext`
+alongside its hub (`crates/tl-ui-base/src/host.rs:43-51`). Subscribe to that
+host's `SnapshotHub` and link state independently of page lifetime. Share the
+entity between its tab and All. Store raw metrics, GPU winners, coverage, health
+and link transition times. Join jobd workers and attempts by stable ID. Send raw
+samples and freshness events to filters and Low activity even when rounding
+hides a crossing. Use monotonic deadlines for both. Notify render subscribers
+only on displayed changes. The registry reports additions, removals and renames
+separately. Drop subscriptions on removal.
+
+### 12. Queue provider
+
+Accept `[[fleet.workload_sources]]` only from local `settings.toml`. Exclude
+commands from the Settings UI, exports, imports, remote settings and snapshots.
+Each source has a unique ID, a nonempty command vector with an absolute executable
+path, `refresh_seconds` (default 5) and `timeout_seconds` (default and maximum 2).
+
+Run directly off the UI thread without a shell. Close stdin, use the user's home
+as working directory and clear the inherited environment. Pass only `HOME`,
+`XDG_RUNTIME_DIR`, `PATH=/usr/bin:/bin` and `LANG=C.UTF-8`. Share one in-flight
+poll per source across visible subscribers. A visible filter counts even with
+the panel hidden. Cancel when the last visible subscriber goes away.
+
+Use one monotonic deadline through spawn, reading both pipes and exit. Cap stdout
+at 1 MiB and stderr at 4 KiB. On timeout, overflow or cancellation kill and reap
+the process group. After three consecutive failures poll every 30 s until success.
+Never log either stream. Keep snapshots in memory only, out of files, diagnostics
+and crash bundles.
+
+Parse only `job snapshot --json` schema_version 1. Reject other versions. Use
+jobd's queue scope, age and counts before truncation. Treat `fits` as starting.
+On failure or `jobd_up = false` mark the queue unavailable immediately and retain
+the last good snapshot's age. Expire data after two missed refresh intervals.
+Check both `observed_at` and local receipt age against twice the configured
+refresh interval, even during backoff. Map `(source_id, worker_id)` to one
+stable host ID. Reject duplicate keys and multiple claims on one host. Leave
+unmapped workers unmapped. Never infer a match from a display name.
+
+### 13. All shortcut
+
+Bind **Ctrl+Shift+A** in the Hosts context. It is free in the keymap
+(`crates/tl-ui-kit/src/actions.rs:203-265`, `docs/RECONCILIATION.md:2282-2347`).
+Ctrl+0 keeps `ScaleReset`. Ctrl+1 through Ctrl+9 retain host order regardless of
+sorting or filtering. All never consumes a number. Outside Hosts the global page
+shortcuts in reconciliation table (b) stay unchanged.
+
+### 14. Workload privacy
+
+Allow only schema fields in jobd displays and tooltips. Drop `reason_text` at
+parse time. Use only `reason_short` for waiting reasons, with paths replaced by
+`<path>`. Job, session and project names are allowed internal IDs under D-045.
+Never include job argv, cwd or environment in the snapshot, model or UI.
+
+### 15. Crates, settings and fixtures
+
+| Owner | Contract |
+|---|---|
+| `tl-model` | `fleet` module, wire codes, demand and part types, pure `multigpu` function |
+| `tl-status` | New non-UI library for shared rules, depends only on `tl-model` within the workspace. Used by `tl-engine` and `tl-ui-overview`. |
+| `tl-queue` | New non-UI library for the runner, jobd adapter and plain queue model. No UI or engine dependency. `tl-ui-base` owns the shared queue entity and subscriptions. |
+| `tl-ui-settings` | One file per section under `crates/tl-ui-settings/src/fleet/`, as below |
+
+| Client section | File | Bead |
+|---|---|---|
+| `[[fleet.workload_sources]]` | `workload_sources.rs` | tasklens-n1ppr.8 |
+| `[[fleet.worker_map]]` | `worker_map.rs` | tasklens-n1ppr.23 |
+| `[[fleet.workload_units]]` | `workload_units.rs` | tasklens-n1ppr.22 |
+| `[fleet.low_activity]` | `low_activity.rs` | tasklens-n1ppr.20 |
+
+The schema bead owns `docs/ui/fleet-jobd-schema.md` and both synthetic fixtures.
+
+- `crates/tl-queue/tests/fixtures/jobd-snapshot-fixture.json`
+- `crates/tl-queue/tests/fixtures/jobd-snapshot-fixture-truncated.json`
+
+### 16. Window selection and focus
+
+Use window selection `All | Host(id)` separate from the host's page tab. Put All
+first with at least two hosts. Restore it on restart if last shown. Preserve the
+last host and each host's page state. Keep offline rows even when all hosts fail.
+If only one host remains, select it and hide All.
+
+On entry leave compact view, focus the All page container and hide the main
+page tabs and status bar. Disable host commands, host context menus and F11.
+Compact view selects Performance (`crates/tl-ui/src/window/main.rs:2756-2770`,
+`crates/tl-ui-kit/src/actions.rs:259-261`). On returning to All restore row selection by ID.
+If the selected row disappears, select the next visible host in the old order,
+then the preceding host if there is no next one. Clear selection if none remain.
+GPU expansion keeps selection on the parent. Enter or double-click opens the
+selected host. On leaving All focus the destination host's page.

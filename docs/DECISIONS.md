@@ -2,6 +2,57 @@
 
 Decisions made by Oystein, newest first. Implementation agents must not reopen these.
 
+## 2026-12-21
+
+### D-045 All machines fleet view
+
+Oystein approved the fleet view for one window with several hosts (E34,
+`tasklens-n1ppr`). ADR-022 defines how the engine and client apply these decisions.
+
+**Trouble.** Show Busy and CPU saturation as working. Check every rule that has
+met its time requirement. CPU saturation can coincide with a memory stall or
+overheating. Either makes the host trouble. Rows, tabs and the attention strip
+rank trouble in this order, longest duration first within each rank.
+
+1. Offline after a failed connection.
+2. Incompatible protocol. Show the engine and required versions.
+3. Memory stall, memory pressure or swap-in.
+4. Hot CPU or GPU, including throttling.
+5. Legacy engine without fleet health. Show “update engine” because the client
+   cannot detect Pressure or Hot there. The host is still connected.
+
+Use the highest ranked reason. Show calm when no trouble or working rule applies.
+Keep the Overview status bar's own choice and hold time.
+
+**Low activity.** By default, CPU must stay below 20% and every installed GPU
+below 10% for 15 minutes. A confirmed CPU-only host can qualify. Missing readings
+or an incomplete inventory prevent entry. Require a fresh, unique jobd worker
+that has been eligible for the full interval. A held, frozen or away-gated worker
+cannot qualify. That includes home while Oystein uses it. Clear the badge as soon
+as eligibility or coverage lapses. Once low, exit above either limit plus
+5 percentage points. The client can set the limits, margin and duration in
+`settings.toml`.
+
+Keep the window visible on any page for a full interval after opening or hiding
+it. Hiding removes fleet demand and restarts the measurement window on return.
+Neither event resets jobd's eligibility clock. A jobd restart does, so the badge
+can take another full interval to return. Start the badge timer when the maxima
+first qualify or at jobd's `eligible_since`, whichever comes later.
+
+**Multiple GPUs.** Label the busiest GPU and the device with the fullest dedicated
+VRAM separately. Show “+N” for the other installed GPUs. Expand the row to pair
+each device's load with its memory. List up to eight and say how many are missing.
+
+**Workloads.** jobd alone schedules jobs. Tasklens shows running systemd units
+and the optional jobd queue with its age. It never decides whether a job fits,
+moves a job or cancels one.
+
+**Privacy.** Oystein uses this tool for his own queues. Allow job, session and
+project names as internal identifiers. For waiting reasons show only jobd's
+`reason_short`, with paths replaced by `<path>`. Discard `reason_text` because
+it can contain paths. Keep job arguments, working directories and environment
+out of all workload data.
+
 ## 2026-11-16
 
 ### D-044 ADR-021 accepted (tl-netmon, P4)
