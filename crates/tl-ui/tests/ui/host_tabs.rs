@@ -160,7 +160,14 @@ impl Rig {
 
     fn assert_hidden(&self, hidden: bool) {
         self.vcx.read_entity(&self.main, |main, cx| {
-            assert_eq!(main.host().hub().unwrap().read(cx).is_hidden(), hidden);
+            assert_eq!(
+                main.host()
+                    .hub()
+                    .expect("shown host hub")
+                    .read(cx)
+                    .is_hidden(),
+                hidden
+            );
         });
     }
 
@@ -1158,7 +1165,10 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
     assert_eq!(sent(), at_hide, "no transient requests while hidden");
     rig.vcx.update(|_, cx| {
         assert_eq!(
-            HostContext::local_hub(cx).unwrap().read(cx).generation(),
+            HostContext::local_hub(cx)
+                .expect("local host hub")
+                .read(cx)
+                .generation(),
             local.generation()
         );
     });
