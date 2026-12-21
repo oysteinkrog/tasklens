@@ -164,6 +164,8 @@ fn groups(procs: &[Proc]) -> Vec<Arc<MemGroup>> {
             pid: r.pid,
             start_ticks: r.stat.start_ticks,
             ruid: r.ruid,
+            user: if r.ruid == 0 { "root" } else { "alice" },
+            cmdline: r.meta.cmdline.as_deref(),
             kernel_thread: is_kernel_thread(&r.stat),
             comm: &r.meta.comm,
             exe: match &r.meta.exe {
@@ -269,7 +271,7 @@ fn mem_group_rules() {
             "exe:claude",
             "exe:claude",
             "comm:defunct-tool",
-            "system",
+            "other:root:sshd",
             "system",
         ]
     );
@@ -295,7 +297,7 @@ fn mem_group_rules() {
     assert_eq!(g[8].kind, MemGroupKind::Unknown);
     assert_eq!(&*g[8].name, "defunct-tool");
 
-    assert_eq!(&*g[9].name, "System");
+    assert_eq!(&*g[9].name, "sshd (root)");
     assert_eq!(g[10].kind, MemGroupKind::System);
 }
 
@@ -342,6 +344,8 @@ fn mem_group_keys_dropped_when_unused() {
         pid: 1,
         start_ticks: 1,
         ruid: UID,
+        user: "alice",
+        cmdline: None,
         kernel_thread: false,
         comm: "x",
         exe: Some(exe),
@@ -380,6 +384,8 @@ fn wine_groups(procs: &[(u32, Option<&str>, &str)], exe: &str) -> Vec<Arc<MemGro
             pid,
             start_ticks: u64::from(pid),
             ruid: UID,
+            user: "alice",
+            cmdline: None,
             kernel_thread: false,
             comm: image.rsplit('\\').next().unwrap_or(image),
             exe: Some(exe),
@@ -544,7 +550,7 @@ fn wine_folder_names_ignore_case() {
 }
 
 #[test]
-fn wine_process_of_another_user_is_system() {
+fn wine_process_of_another_user_groups_by_program() {
     let wine = WineProcess {
         prefix: Some(Arc::from(BACKBLAZE)),
         image: Some(Arc::from("C:\\Program Files\\Backblaze\\bzbui.exe")),
@@ -553,6 +559,8 @@ fn wine_process_of_another_user_is_system() {
         pid: 1,
         start_ticks: 1,
         ruid: UID + 1,
+        user: "stian",
+        cmdline: None,
         kernel_thread: false,
         comm: "bzbui.exe",
         exe: None,
@@ -563,5 +571,71 @@ fn wine_process_of_another_user_is_system() {
     };
     let mut out = Vec::new();
     MemGrouper::new().classify(&[input], UID, &mut out);
-    assert_eq!(&*out[0].key, "system");
+    assert_eq!(&*out[0].key, "other:stian:bzbui.exe");
+}
+
+#[test]
+fn other_programs_keep_their_owner_across_restarts() {
+    let vm = MemGroupInput {
+        pid: 10,
+        start_ticks: 1,
+        ruid: 0,
+        user: "root",
+        kernel_thread: false,
+        comm: "qemu-system-x86",
+        cmdline: Some("/usr/bin/qemu-system-x86_64 -m 8192"),
+        exe: None,
+        app_id: None,
+        app_name: None,
+        unit: None,
+        wine: None,
+    };
+    let runner = MemGroupInput {
+        pid: 11,
+        ruid: 1002,
+        user: "qa-runner",
+        comm: "Runner.Listener",
+        cmdline: Some("/usr/bin/dotnet Runner.Listener.dll"),
+        ..vm
+    };
+    let mut out = Vec::new();
+    MemGrouper::new().classify(
+        &[
+            vm,
+            runner,
+            MemGroupInput { pid: 12, ..runner },
+            MemGroupInput {
+                pid: 13,
+                ruid: 472,
+                user: "472",
+                cmdline: None,
+                ..runner
+            },
+        ],
+        UID,
+        &mut out,
+    );
+    assert_eq!(
+        keys(&out),
+        [
+            "other:root:qemu-system-x86_64",
+            "other:qa-runner:Runner.Listener",
+            "other:qa-runner:Runner.Listener",
+            "other:472:Runner.Listener"
+        ]
+    );
+    assert_eq!(&*out[0].name, "qemu-system-x86_64 (root)");
+    assert!(Arc::ptr_eq(&out[1], &out[2]));
+    assert_eq!(&*out[3].name, "Runner.Listener (472)");
+    let key = out[0].key.clone();
+    MemGrouper::new().classify(
+        &[MemGroupInput {
+            pid: 100,
+            start_ticks: 50,
+            ..vm
+        }],
+        UID,
+        &mut out,
+    );
+    assert_eq!(out[0].key, key);
 }

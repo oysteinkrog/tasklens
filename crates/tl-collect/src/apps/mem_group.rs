@@ -4,15 +4,19 @@
 //! executable sits beside the app's own; every other process of the user groups by program. Each
 //! process gets the first rule that applies:
 //!
-//! 1. System: kernel threads and processes of other users. Key `system`.
-//! 2. Wine: a Windows program of the current user, by its install folder per Wine prefix (see
+//! 1. System: kernel threads only. Key `system`.
+//! 2. Other users: group by program and real owner. Use `comm` unless the basename of
+//!    `argv[0]` completes a name cut to 15 bytes. No access to `exe` is needed.
+//!    The key `other:<user>:<program>` uses the account name to match the label.
+//!    If the lookup fails, the decimal UID keeps unknown owners separate.
+//! 3. Wine: a Windows program of the current user, by its install folder per Wine prefix (see
 //!    [`wine_app`]). Key `wine:<prefix>:<folder in lower case>`, as Windows folder names ignore
 //!    case. Wine's own processes (`C:\windows\...`) join the app of their prefix with the most
 //!    processes, else form `wine:<prefix>`, named "Wine (<prefix folder name>)".
-//! 3. Unknown: the executable cannot be read. Key `comm:<comm>`.
-//! 4. App: in an app scope, executable in the directory of the scope's oldest process. Key
+//! 4. Unknown: the executable cannot be read. Key `comm:<comm>`.
+//! 5. App: in an app scope, executable in the directory of the scope's oldest process. Key
 //!    `app:<app id>`.
-//! 5. Program: any other process of the current user with a readable executable. Key
+//! 6. Program: any other process of the current user with a readable executable. Key
 //!    `exe:<name>`.
 //!
 //! Keys are stable across restarts and reboots, so the stored history continues a group.
@@ -69,9 +73,10 @@ pub enum MemGroupKind {
 /// One memory group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemGroup {
-    /// `app:<app id>`, `exe:<name>`, `wine:<prefix>[:<folder>]`, `system` or `comm:<comm>`.
+    /// `app:<app id>`, `exe:<name>`, `other:<user>:<program>`,
+    /// `wine:<prefix>[:<folder>]`, `system` or `comm:<comm>`.
     pub key: Arc<str>,
-    /// The desktop entry name, the program's display name, the Wine install folder,
+    /// The desktop entry name, the program name (with owner for other users), the Wine install folder,
     /// "Wine (<prefix folder name>)", "System" or the `comm`.
     pub name: Arc<str>,
     pub kind: MemGroupKind,
@@ -89,6 +94,9 @@ pub struct MemGroupInput<'a> {
     pub start_ticks: u64,
     /// Real uid from status `Uid:`.
     pub ruid: u32,
+    /// Real owner's account name or decimal UID from the process sampler.
+    pub user: &'a str,
+    pub cmdline: Option<&'a str>,
     pub kernel_thread: bool,
     pub comm: &'a str,
     /// The `/proc/<pid>/exe` link target, `None` when it cannot be read.
@@ -322,10 +330,29 @@ fn group_of(
 ) -> MemGroupKind {
     key.clear();
     name.clear();
-    if p.kernel_thread || p.ruid != self_uid {
+    if p.kernel_thread {
         key.push_str(SYSTEM_KEY);
         name.push_str(SYSTEM_NAME);
         return MemGroupKind::System;
+    }
+    if p.ruid != self_uid {
+        // Keep a process-specific comm when argv[0] names a generic launcher.
+        let program = p
+            .cmdline
+            .filter(|_| p.comm.len() == 15)
+            .and_then(|line| line.split_ascii_whitespace().next())
+            .map(exe_basename)
+            .filter(|base| base.starts_with(p.comm) && base.len() > p.comm.len())
+            .unwrap_or(p.comm);
+        key.push_str("other:");
+        key.push_str(p.user);
+        key.push(':');
+        key.push_str(program);
+        name.push_str(program);
+        name.push_str(" (");
+        name.push_str(p.user);
+        name.push(')');
+        return MemGroupKind::Program;
     }
     if let Some(wine) = p.wine {
         let prefix = wine.prefix.as_deref();

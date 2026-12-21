@@ -222,6 +222,8 @@ impl MemGroups {
                     pid: r.key.pid,
                     start_ticks: r.key.start_ticks,
                     ruid: r.uid,
+                    user: &r.meta.user,
+                    cmdline: r.meta.cmdline.as_deref(),
                     kernel_thread: r.flags.contains(ProcFlags::KERNEL_THREAD),
                     comm: &r.meta.comm,
                     exe: r.meta.exe.as_deref(),
@@ -618,7 +620,7 @@ mod tests {
                 name: Arc::from(p.app.map_or(&*comm, |a| a.1)),
                 exe: p.exe.map(Arc::from),
                 cmdline: None,
-                user: Arc::from("alice"),
+                user: Arc::from(if p.uid == 0 { "root" } else { "alice" }),
                 cgroup: None,
                 app_id: p.app.map(|a| Arc::from(a.0)),
                 icon: None,
@@ -985,7 +987,7 @@ mod tests {
             [
                 ("app:google-chrome", "Google Chrome", 105, 2),
                 ("exe:claude", "Claude Code", 70, 2),
-                ("system", "System", 7, 1),
+                ("other:root:systemd", "systemd (root)", 7, 1),
                 ("exe:bash", "bash", 3, 1),
                 ("comm:hidden", "hidden", 2, 1),
             ]
@@ -1184,16 +1186,18 @@ mod tests {
         set_cpu(&mut records, 2, 3.0, None);
         set_cpu(&mut records, 1, 1.0, None);
         let b = groups.bands_with_cpu(&records, &extras, None, Some(&sweep_cpu(w, &[])));
-        // The memory chart does not change: the kernel thread counts in system with 0 bytes.
-        assert_eq!(b.top.len(), 1);
-        assert_eq!(&*b.top[0].group.key, "system");
-        assert_eq!(b.top[0].processes, 2);
+        assert_eq!(b.top.len(), 2);
+        assert_eq!(&*b.top[0].group.key, "other:root:systemd");
+        assert_eq!(b.top[0].processes, 1);
+        assert_eq!(&*b.top[1].group.key, "system");
+        assert_eq!(b.top[1].bytes, 0);
+        assert_eq!(b.top[1].processes, 1);
         let cpu = b.cpu.expect("a window");
         assert!(near(cpu.system[KTHREADS], 3.0));
         assert_eq!(cpu.kernel_threads, 1);
-        let system = cpu_of(&cpu, "system").expect("system group");
-        assert!(near(system.pct, 1.0), "kernel thread CPU is not in system");
-        assert_eq!(system.processes, 1);
+        let systemd = cpu_of(&cpu, "other:root:systemd").expect("systemd group");
+        assert!(near(systemd.pct, 1.0));
+        assert_eq!(systemd.processes, 1);
         assert!(near(cpu.system[1], 2.0));
         assert!(near(cpu.system[2], 3.0));
         assert!(near(cpu.system[3], 1.0));
