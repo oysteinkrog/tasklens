@@ -28,9 +28,9 @@ use std::sync::Arc;
 use tl_model::ids::{GraphTarget, NodeId, ProcessKey, ProcessSeriesId, SeriesId};
 use tl_model::process::{AppCgroupSample, GroupRow, ProcessExtras, ProcessExtrasP2, ProcessRecord};
 use tl_model::remote_proto::{
-    DeviceHistoryDelta, HEADER_LEN, KeyedDelta, MAX_FRAME_LEN, Part, ProcessChange,
-    ProcessRecordPatch, ProcessRow, ProcessSeriesDelta, ProcessesDelta, ProtoError, SeriesSetDelta,
-    SnapshotFrame, TableDelta, Tail, ViewTail, ViewsDelta, encode_message,
+    DeviceHistoryDelta, KeyedDelta, MAX_FRAME_LEN, Part, ProcessChange, ProcessRecordPatch,
+    ProcessRow, ProcessSeriesDelta, ProcessesDelta, ProtoError, SeriesSetDelta, SnapshotFrame,
+    TableDelta, Tail, ViewTail, ViewsDelta,
 };
 use tl_model::series::{Sample, SeriesView};
 use tl_model::snapshot::{
@@ -149,19 +149,9 @@ impl Default for DeltaEncoder {
 
 impl DeltaEncoder {
     fn encoded_len(&self, frame: &SnapshotFrame) -> Result<usize, DeltaError> {
-        if self.capabilities.fleet_summary_v1() {
-            let mut bytes = Vec::new();
-            match self.capabilities.encode_server(
-                &tl_model::remote_proto::ServerMsg::Snapshot(Box::new(frame.clone())),
-                &mut bytes,
-            ) {
-                Ok(()) => Ok(bytes.len() - HEADER_LEN),
-                Err(ProtoError::TooLarge { len, .. }) => Ok(len),
-                Err(e) => Err(DeltaError::Proto(e)),
-            }
-        } else {
-            encoded_len(frame)
-        }
+        self.capabilities
+            .snapshot_len(frame)
+            .map_err(DeltaError::Proto)
     }
 
     /// `limit` is the largest encoded frame in bytes, without the envelope header.
@@ -260,14 +250,9 @@ impl DeltaEncoder {
     }
 }
 
-/// The payload length of `frame` as one session frame. Over 64 MiB counts as its real length.
+#[cfg(test)]
 fn encoded_len(frame: &SnapshotFrame) -> Result<usize, DeltaError> {
-    let mut bytes = Vec::new();
-    match encode_message(frame, &mut bytes) {
-        Ok(()) => Ok(bytes.len() - HEADER_LEN),
-        Err(ProtoError::TooLarge { len, .. }) => Ok(len),
-        Err(e) => Err(DeltaError::Proto(e)),
-    }
+    DeltaEncoder::default().encoded_len(frame)
 }
 
 /// Frame `frame` for `new`: a delta against `base` (frame number and snapshot), or complete when
@@ -1140,7 +1125,7 @@ mod tests {
         AppCgroupSample, Coverage, GroupKind, GroupRow, GroupRowKind, ProcFlags, ProcState,
         ProcessMeta,
     };
-    use tl_model::remote_proto::{RawFrame, decode_message, read_frame};
+    use tl_model::remote_proto::{RawFrame, decode_message, encode_message, read_frame};
     use tl_model::snapshot::{
         ComponentHeader, DeviceTimeline, ServiceBackend, ServiceStatus, ServicesSnapshot,
         StartupType, SystemSnapshot, UnitRecord,

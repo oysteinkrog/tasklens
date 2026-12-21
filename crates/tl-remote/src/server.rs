@@ -341,7 +341,7 @@ fn send_refused<W: Write>(w: &mut W, refused: &Refused) -> Result<(), HandshakeE
 
 /// Reads the client's `Hello` and answers it. `accept` runs only for a `Hello` on this
 /// protocol: it returns who the engine is plus a value for the caller (the session), or a
-/// `Refused`. Returns the client's `Hello` tail with that value once `Welcome` is sent.
+/// `Refused`. Returns the tail, the accepted value and the capabilities sent in `Welcome`.
 pub fn handshake<R: Read, W: Write, T>(
     r: &mut R,
     w: &mut W,

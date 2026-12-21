@@ -40,7 +40,8 @@
 //! replayed. The newest demand and table queries are session state, not commands: they are sent
 //! again on each new connection.
 //!
-//! A session that fails before its first snapshot is a failed attempt, not a drop: its status is
+//! Protocol mismatches report `Incompatible` and retry at the slowest step.
+//! Other failures before the first snapshot set the status to
 //! `Failed` with the reason, and the backoff keeps growing. When the engine runs another tasklens
 //! version, the reason names both versions (`mismatch_text`). Each new reason goes once to
 //! `ClientConfig::on_failed`, so the app logs it. An engine that takes `Hello` and sends no

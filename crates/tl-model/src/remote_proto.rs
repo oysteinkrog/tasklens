@@ -52,7 +52,7 @@ pub const MAGIC: [u8; 4] = *b"TLR1";
 ///
 /// 2 from 1.5.9: 1.1.0 to 1.5.8 all sent 1 with changing wire types (tasklens-j5ss5). 3 after
 /// 1.5.9: `GpuTotals` gained `groups` and `vram_groups` (tasklens-g00wx.1). Bump it for every
-/// wire change.
+/// incompatible wire change. ADR-022 negotiates optional fleet data in the prefix.
 pub const PROTO: u16 = 3;
 /// The app version sent in bootstrap frames.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,8 +64,7 @@ pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 pub const FLAG_ZSTD: u8 = 0x01;
 /// Longest `app_version` in a bootstrap prefix, in bytes.
 pub const APP_VERSION_MAX: usize = 64;
-/// Bootstrap prefix flag bit 0: this server frame is `Refused`, not `Welcome`. Other bits are
-/// ignored on read, so a later version may use them.
+/// Bootstrap bit 0 marks a refusal. Bits 1 through 3 advertise fleet capabilities.
 pub const BOOT_REFUSED: u32 = 0x01;
 
 #[derive(Debug, thiserror::Error)]
@@ -618,6 +617,9 @@ impl<'a> Cursor<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct StreamId(pub u32);
 
+/// Outer None keeps the base. Inner None withdraws a previous reading.
+pub type FleetPart = Option<Option<Arc<crate::fleet::FleetSnapshot>>>;
+
 /// Body of one snapshot frame (ADR-018 Snapshot deltas). Each part is `None` when it is the same
 /// as in the base frame. In a complete frame (`base` 0) every part is sent whole, except that a
 /// frame over the size limit leaves out `process_series` and `device_history`; the client then
@@ -626,7 +628,7 @@ pub struct StreamId(pub u32);
 pub struct SnapshotFrame {
     /// None keeps the base, Some(None) withdraws it. Only the v1 codec writes this.
     #[serde(skip)]
-    pub fleet: Option<Option<Arc<crate::fleet::FleetSnapshot>>>,
+    pub fleet: FleetPart,
     /// Numbered from 1 per session.
     pub frame: u64,
     /// The frame this is a delta against; 0 means complete.
@@ -1087,20 +1089,36 @@ impl Capabilities {
         finish_payload(msg, rest)
     }
 
+    /// Measure the frame body before trimming. The envelope reserves space for the tag.
+    pub fn snapshot_len(self, frame: &SnapshotFrame) -> Result<usize, ProtoError> {
+        let size = postcard::ser_flavors::Size::default();
+        if self.fleet_summary_v1() {
+            postcard::serialize_with_flavor(&(frame, self.fleet_part(frame)?), size)
+        } else {
+            postcard::serialize_with_flavor(frame, size)
+        }
+        .map_err(ProtoError::Encode)
+    }
+
+    fn fleet_part(self, frame: &SnapshotFrame) -> Result<FleetPart, ProtoError> {
+        let mut fleet = frame.fleet.clone();
+        if let Some(Some(f)) = &mut fleet {
+            if !self.fleet_health_v1() {
+                Arc::make_mut(f).health = None;
+            }
+            if !self.fleet_units_v1() {
+                Arc::make_mut(f).units = None;
+            }
+            self.validate_summary(f)?;
+        }
+        Ok(fleet)
+    }
+
     pub fn encode_server(self, msg: &ServerMsg, out: &mut Vec<u8>) -> Result<(), ProtoError> {
         if self.fleet_summary_v1()
             && let ServerMsg::Snapshot(frame) = msg
         {
-            let mut fleet = frame.fleet.clone();
-            if let Some(Some(f)) = &mut fleet {
-                if !self.fleet_health_v1() {
-                    Arc::make_mut(f).health = None;
-                }
-                if !self.fleet_units_v1() {
-                    Arc::make_mut(f).units = None;
-                }
-                self.validate_summary(f)?;
-            }
+            let fleet = self.fleet_part(frame)?;
             return encode_message(&(msg, fleet), out);
         }
         encode_message(msg, out)
