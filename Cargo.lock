@@ -8125,6 +8125,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tl-queue"
+version = "1.5.2"
+dependencies = [
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "tl-remote"
 version = "1.5.2"
 dependencies = [

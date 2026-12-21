@@ -58,6 +58,7 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("tl-status", &["tl-model", "smallvec"]),
+    ("tl-queue", &["rustix"]),
     // UI settings and layouts, moved from tl-model (ADR-020). toml: `LayoutEntry::Kept` keeps
     // a layout entry as read (ADR-019).
     ("tl-ui-settings", &["tl-model", "serde", "bitflags", "toml"]),

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/tl-model",
   "crates/tl-status",
+  "crates/tl-queue",
   "crates/tl-collect",
   "crates/tl-ops",
   "crates/tl-engine",
@@ -104,6 +105,7 @@ criterion = "0.8.2"
 
 # Workspace crates
 tl-status  = { path = "crates/tl-status" }
+tl-queue   = { path = "crates/tl-queue" }
 tl-model   = { path = "crates/tl-model" }
 tl-collect = { path = "crates/tl-collect" }
 tl-ops     = { path = "crates/tl-ops" }
