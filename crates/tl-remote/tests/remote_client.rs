@@ -1489,3 +1489,25 @@ fn fleet_full_delta_withdrawal_and_restoration() {
         previous = latest;
     }
 }
+
+#[test]
+fn invalid_fleet_demand_keeps_the_live_session_and_replays_the_last_valid_request() {
+    let (client, conns) = client();
+    let mut server = fleet_server(&conns, 0);
+    let valid = Demand {
+        fleet: Some(Default::default()),
+        ..Default::default()
+    };
+    client.set_demand(valid.clone());
+    assert!(matches!(server.recv(), ClientMsg::SetDemand(d) if d == valid));
+
+    let mut invalid = valid.clone();
+    invalid.fleet.as_mut().unwrap().for_minutes = 0;
+    client.set_demand(invalid);
+    assert!(server.settle(&client, &snapshot(1, 100)).is_empty());
+    assert_eq!(client.status(), LinkStatus::Connected);
+    drop(server);
+
+    let mut reconnected = fleet_server(&conns, 0);
+    assert!(matches!(reconnected.recv(), ClientMsg::SetDemand(d) if d == valid));
+}

@@ -518,6 +518,9 @@ impl EngineClient for RemoteClient {
     }
 
     fn set_demand(&self, demand: Demand) {
+        if demand.fleet.as_ref().is_some_and(|f| !f.is_valid()) {
+            return;
+        }
         let mut st = lock(&self.shared.state);
         if st.demand.as_ref() == Some(&demand) {
             return;
