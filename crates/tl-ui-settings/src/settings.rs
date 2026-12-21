@@ -1775,6 +1775,7 @@ pub struct Settings {
     /// `[[hosts]]`: the remote PCs, in tab order (ADR-018, UI-SHL-008). The local host is
     /// implicit and always first, so it is never listed here.
     pub hosts: Vec<HostEntry>,
+    pub fleet: crate::fleet::FleetSettings,
 }
 
 impl Default for Settings {
@@ -1804,6 +1805,7 @@ impl Default for Settings {
             debug: DebugSettings::default(),
             local: LocalHostSettings::default(),
             hosts: Vec::new(),
+            fleet: Default::default(),
         }
     }
 }
@@ -2413,6 +2415,10 @@ impl Settings {
         let pages = crate::layout_pages::convert_old_page_settings(&mut self.performance);
         if boxes || pages {
             c.push(LAYOUTS_CONVERTED_KEY);
+        }
+        if !self.fleet.low_activity.is_valid() {
+            self.fleet.low_activity = Default::default();
+            c.push("fleet.low_activity");
         }
         // `[local]`: a name with a control character falls back to the kernel's host name.
         if self.local.validate().is_err() {

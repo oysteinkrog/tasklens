@@ -4,6 +4,8 @@
 //! re-exports the engine's settings types from tl-model, so UI code imports every setting from
 //! one path. No file I/O and no gpui-kit.
 
+pub mod fleet;
+
 pub mod settings;
 
 pub mod layout;
