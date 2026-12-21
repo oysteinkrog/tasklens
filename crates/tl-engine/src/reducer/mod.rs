@@ -404,11 +404,8 @@ impl Reducer {
             tracing::debug!(target: "tasklens::engine", applied, "reducer publish");
             // No await between the store and the wake (ADR-005).
             let mut next = self.build_snapshot();
-            self.fleet.publish(
-                &mut next,
-                self.clients.iter().any(|s| s.demand.fleet.is_some()),
-                &self.identity,
-            );
+            self.fleet
+                .publish(&mut next, &mut self.clients, &self.identity, &settings);
             if let Some(sink) = self.metric_sink.as_mut() {
                 sink.on_snapshot(&next);
             }

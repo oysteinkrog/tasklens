@@ -8051,6 +8051,7 @@ dependencies = [
  "tl-history",
  "tl-model",
  "tl-ops",
+ "tl-status",
  "tracing",
  "ureq",
  "x11rb",

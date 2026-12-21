@@ -1,5 +1,9 @@
 //! One shared 1 Hz resource sample for fleet subscribers (ADR-022).
 
+mod activity;
+mod health;
+use crate::client_session::{ClientSessions, background_demand};
+pub(crate) use activity::Window;
 use std::fs::File;
 use std::io::Read;
 use std::sync::Arc;
@@ -59,19 +63,52 @@ pub(super) struct Fleet {
     pub(super) tick: bool,
     pub(super) installed: Option<u32>,
     current: Option<Arc<FleetSnapshot>>,
+    health: health::Health,
+    activity: activity::Activity,
 }
 
 impl Fleet {
-    pub(super) fn publish(&mut self, snapshot: &mut Snapshot, wanted: bool, host: &HostIdentity) {
+    pub(super) fn publish(
+        &mut self,
+        snapshot: &mut Snapshot,
+        clients: &mut ClientSessions,
+        host: &HostIdentity,
+        settings: &tl_model::settings::EngineSettings,
+    ) {
+        let wanted = clients.iter().any(|s| s.demand.fleet.is_some());
         let tick = std::mem::take(&mut self.tick);
         if !wanted {
+            if tick || self.current.is_some() {
+                let demand =
+                    clients.combined(&clients.local().demand, &background_demand(settings));
+                self.health.step(snapshot, Some(&demand));
+            }
             self.current = None;
             self.installed = None;
+            self.activity = activity::Activity::default();
         } else if tick || self.current.is_none() {
-            self.current = Some(Arc::new(sample(snapshot, self.installed, host)));
+            let mut next = sample(snapshot, self.installed, host);
+            next.health = self.health.step(snapshot, None);
+            self.activity.push(&next);
+            self.current = Some(Arc::new(next));
+        }
+        for client in clients.iter_mut() {
+            client.fleet_window.update(
+                client.demand.fleet.as_ref(),
+                self.current.as_ref(),
+                snapshot.published_ns,
+                &self.activity,
+            );
         }
         snapshot.fleet = self.current.clone();
     }
+}
+
+fn fresh(s: &Snapshot, id: SourceId) -> bool {
+    matches!(
+        s.health.get(id).state,
+        SourceState::Running | SourceState::Late
+    )
 }
 
 fn valid<T: Copy + Default>(metric: Metric<T>) -> Option<T> {
@@ -79,12 +116,7 @@ fn valid<T: Copy + Default>(metric: Metric<T>) -> Option<T> {
 }
 
 fn sample(s: &Snapshot, installed: Option<u32>, host: &HostIdentity) -> FleetSnapshot {
-    let fresh = |id| {
-        matches!(
-            s.health.get(id).state,
-            SourceState::Running | SourceState::Late
-        )
-    };
+    let fresh = |id| fresh(s, id);
     let memory = &s.system.memory;
     let ram = fresh(SourceId::Memory) && memory.validity == Validity::Valid;
     let mut cards: Vec<_> = s.devices.present_of(DeviceKind::Gpu).collect();
@@ -153,6 +185,49 @@ mod tests {
     use super::*;
     use tl_model::devices::{DeviceEntry, DeviceIdentity};
     use tl_model::ids::DeviceIdx;
+
+    #[test]
+    fn history_setting_does_not_change_fleet_maxima_or_shorten_warmup() {
+        use tl_model::{demand::Demand, fleet::FleetDemand, settings::EngineSettings};
+        let mut s = Snapshot::empty(BootId(1), 1);
+        let host = host_identity(s.boot_id);
+        Arc::make_mut(&mut s.health).sources[SourceId::Cpu.index()].state = SourceState::Running;
+        for history in [false, true] {
+            let mut settings = EngineSettings::default();
+            settings.history.device_metrics = history;
+            let mut clients = ClientSessions::new(&s);
+            let mut fleet = Fleet::default();
+            let request = Demand {
+                fleet: Some(FleetDemand {
+                    for_minutes: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            for t in 0..=181 {
+                if t == 60 || t == 122 {
+                    clients.set_local_demand(request.clone());
+                } else if t == 121 {
+                    clients.set_local_demand(Demand::default());
+                }
+                s.published_ns = t * 1_000_000_000;
+                s.sequence = t;
+                Arc::make_mut(&mut s.system).cpu.util_pct =
+                    Metric::valid(if t == 85 { 73. } else { 5. });
+                fleet.installed = Some(0);
+                fleet.tick = true;
+                fleet.publish(&mut s, &mut clients, &host, &settings);
+                let projected = clients.local().snapshot(s.clone());
+                if t < 60 || t == 121 {
+                    assert!(projected.fleet.is_none());
+                } else {
+                    let health = projected.fleet.unwrap().health.clone().unwrap();
+                    assert_eq!(health.cpu_max_pct, (t == 120).then_some(73.));
+                    assert_eq!(health.window_complete, t == 120);
+                }
+            }
+        }
+    }
 
     #[test]
     fn inventory_distinguishes_failed_empty_and_truncated_scans() {

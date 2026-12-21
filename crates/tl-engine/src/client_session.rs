@@ -554,6 +554,7 @@ pub enum OpenError {
 
 /// One connected window's queries and the table parts built for them.
 pub struct ClientSession {
+    pub(crate) fleet_window: crate::reducer::fleet::Window,
     id: ClientSessionId,
     /// The window's demand (ADR-018), part of the combined demand. The local session's comes
     /// from the reducer's demand watch at each publish.
@@ -629,6 +630,7 @@ impl ClientSession {
         ClientSession {
             id,
             demand: Demand::default(),
+            fleet_window: Default::default(),
             query: TableQuery::default(),
             sys_queries: [None, None, None],
             table: Arc::clone(&empty.table),
@@ -1200,7 +1202,7 @@ impl ClientSession {
     /// A fast chart can publish between fleet ticks. Skip those wakes only if
     /// the previous projection was also fleet only. A page may share the same sample.
     pub(crate) fn unchanged_fleet(&self, base: &Snapshot, latest: &ArcSwap<Snapshot>) -> bool {
-        let Some(fleet) = &base.fleet else {
+        let Some(fleet) = self.fleet_window.sample.as_ref().or(base.fleet.as_ref()) else {
             return false;
         };
         if !fleet_only(&self.demand) {
@@ -1256,7 +1258,10 @@ impl ClientSession {
     /// The reducer rebuilds a table built from older processes before the publish
     /// (`ClientSessions::stale_tables`), so the first snapshot that carries the table again
     /// holds the current one.
-    pub fn snapshot(&self, base: Snapshot) -> Snapshot {
+    pub fn snapshot(&self, mut base: Snapshot) -> Snapshot {
+        if let Some(sample) = &self.fleet_window.sample {
+            base.fleet = Some(sample.clone());
+        }
         let d = &self.demand;
         let e = &self.empty;
         if fleet_only(d) {

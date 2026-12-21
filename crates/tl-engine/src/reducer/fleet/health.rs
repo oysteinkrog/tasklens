@@ -1,0 +1,300 @@
+//! Fleet uses every qualifying rule, before Overview picks its winner.
+
+use std::sync::Arc;
+use tl_model::demand::{CpuDemand, Demand};
+use tl_model::devices::DeviceCatalog;
+use tl_model::fleet::{
+    FleetHealth, FleetRule, FleetTone, MAX_DEVICE_BYTES, MAX_HEALTH_ENTRIES, RuleSource, RuleValue,
+};
+use tl_model::health::{SourceId, SourceState};
+use tl_model::snapshot::Snapshot;
+use tl_status::{GAP_NS, MachineState, Reading, Reason, Source, StatusRules};
+
+type Coverage = (RuleSource, Option<Arc<str>>);
+
+fn wire(source: Source, devices: &DeviceCatalog) -> Option<Coverage> {
+    use RuleSource as Code;
+    let (code, idx) = match source {
+        Source::Cpu => (Code::Cpu, None),
+        Source::Gpu(i) => (Code::Gpu, Some(i)),
+        Source::Disk(i) => (Code::Disk, Some(i)),
+        Source::Net(i) => (Code::Net, Some(i)),
+        Source::MemPressure => (Code::MemPressure, None),
+        Source::MemStall => (Code::MemStall, None),
+        Source::SwapIn => (Code::SwapIn, None),
+        Source::CpuTemp => (Code::CpuTemp, None),
+        Source::GpuTemp(i) => (Code::GpuTemp, Some(i)),
+        Source::CpuThrottle => (Code::CpuThrottle, None),
+        Source::GpuThrottle(i) => (Code::GpuThrottle, Some(i)),
+    };
+    let key = if let Some(idx) = idx {
+        let d = devices.get(idx)?;
+        if !d.present || d.persistent_key.len() > MAX_DEVICE_BYTES {
+            return None;
+        }
+        Some(d.persistent_key.clone())
+    } else {
+        None
+    };
+    Some((code, key))
+}
+
+fn owner(source: Source, devices: &DeviceCatalog) -> Option<SourceId> {
+    Some(match source {
+        Source::Cpu | Source::CpuTemp | Source::CpuThrottle => SourceId::Cpu,
+        Source::MemPressure | Source::MemStall | Source::SwapIn => SourceId::Memory,
+        Source::Gpu(i) | Source::GpuTemp(i) | Source::GpuThrottle(i) => {
+            super::super::apply::gpu_owner(&devices.get(i)?.identity)?
+        }
+        Source::Disk(_) => SourceId::Disk,
+        Source::Net(_) => SourceId::Net,
+    })
+}
+
+fn inputs(s: &Snapshot, paused: impl Fn(Source) -> bool) -> (Reading, Vec<Coverage>) {
+    let mut r = Reading::from_system(s.published_ns, &s.system, &s.devices);
+    let mut coverage = Vec::new();
+    let mut covered = |source, valid| {
+        if valid
+            && !paused(source)
+            && owner(source, &s.devices).is_some_and(|id| super::fresh(s, id))
+            && let Some(entry) = wire(source, &s.devices)
+        {
+            if coverage.len() < MAX_HEALTH_ENTRIES {
+                coverage.push(entry);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !covered(Source::Cpu, r.cpu_pct.is_some()) {
+        r.cpu_pct = None;
+    }
+    if !covered(
+        Source::CpuTemp,
+        r.cpu_temp_c.is_some() && r.cpu_hot_c.is_some(),
+    ) {
+        r.cpu_temp_c = None;
+    }
+    r.cpu_throttling &= covered(
+        Source::CpuThrottle,
+        s.system.cpu.throttling.validity.is_valid(),
+    );
+    if !covered(Source::MemPressure, r.psi_some_pct.is_some()) {
+        r.psi_some_pct = None;
+    }
+    if !covered(Source::MemStall, r.psi_full_pct.is_some()) {
+        r.psi_full_pct = None;
+    }
+    if !covered(Source::SwapIn, r.swap_in_pps.is_some()) {
+        r.swap_in_pps = None;
+    }
+    for (g, (_, totals)) in r.gpus.iter_mut().zip(s.system.gpus.iter()) {
+        if !covered(Source::Gpu(g.idx), g.util_pct.is_some()) {
+            g.util_pct = None;
+        }
+        if !covered(
+            Source::GpuTemp(g.idx),
+            g.temp_c.is_some() && g.hot_c.is_some(),
+        ) {
+            g.temp_c = None;
+        }
+        g.throttling &= covered(
+            Source::GpuThrottle(g.idx),
+            totals.throttling.validity.is_valid(),
+        );
+    }
+    r.disks
+        .retain(|d| covered(Source::Disk(d.idx), d.active_pct.is_some()));
+    r.nets.retain(|entry| {
+        let idx = entry.0;
+        let valid = s.system.nets.iter().any(|(i, n)| {
+            *i == idx
+                && [n.rx_bps, n.tx_bps]
+                    .iter()
+                    .any(|m| m.validity.is_valid() && m.value.is_finite())
+        });
+        covered(Source::Net(idx), valid)
+    });
+    (r, coverage)
+}
+
+// The aggregate uses Busy for working and Pressure or Hot for trouble.
+// Individual rules retain their original states, including both Saturated rules.
+fn tone(active: &[Reason]) -> FleetTone {
+    active
+        .iter()
+        .fold(FleetTone::Calm, |tone, reason| match reason.rule.source {
+            Source::MemStall | Source::MemPressure | Source::SwapIn => FleetTone::Pressure,
+            _ if tone == FleetTone::Pressure => tone,
+            Source::CpuTemp | Source::GpuTemp(_) | Source::CpuThrottle | Source::GpuThrottle(_) => {
+                FleetTone::Hot
+            }
+            _ if tone == FleetTone::Hot => tone,
+            _ => FleetTone::Busy,
+        })
+}
+
+fn rule(reason: &Reason, s: &Snapshot) -> Option<FleetRule> {
+    let (source, device_key) = wire(reason.rule.source, &s.devices)?;
+    let value = match source {
+        RuleSource::CpuThrottle | RuleSource::GpuThrottle => RuleValue::Flag(true),
+        _ => RuleValue::Reading(reason.value),
+    };
+    Some(FleetRule {
+        source,
+        device_key,
+        value,
+        tone: match reason.rule.state {
+            MachineState::Calm => FleetTone::Calm,
+            MachineState::Busy => FleetTone::Busy,
+            MachineState::Pressure => FleetTone::Pressure,
+            MachineState::Hot => FleetTone::Hot,
+            MachineState::Saturated => FleetTone::Saturated,
+        },
+        since_ns: s.published_ns - reason.for_ns,
+    })
+}
+
+// A process sweep keeps the memory worker alive without requesting PSI or swap-in.
+fn requested(d: &Demand, source: Source) -> bool {
+    d.device_history
+        || match source {
+            Source::Cpu | Source::CpuTemp => {
+                d.cpu != CpuDemand::Off || d.process_table || d.recording
+            }
+            Source::CpuThrottle => d.cpu != CpuDemand::Off,
+            Source::MemPressure | Source::MemStall | Source::SwapIn => d.memory,
+            Source::Gpu(_) | Source::GpuTemp(_) | Source::GpuThrottle(_) => {
+                d.gpus || d.recording || (d.any_surface_visible && d.gpu_process)
+            }
+            Source::Disk(_) => d.disks || d.recording,
+            Source::Net(_) => d.nets || d.recording,
+        }
+}
+
+#[derive(Default)]
+pub(super) struct Health {
+    rules: StatusRules,
+    state: Option<(FleetTone, u64)>,
+    last: Option<u64>,
+    paused: bool,
+}
+
+impl Health {
+    // When fleet is hidden, advance only inputs still requested by other consumers.
+    pub(super) fn step(
+        &mut self,
+        s: &Snapshot,
+        background: Option<&Demand>,
+    ) -> Option<Arc<FleetHealth>> {
+        let now = s.published_ns;
+        let paused = |source| {
+            background.is_some_and(|d| !requested(d, source))
+                || owner(source, &s.devices)
+                    .is_some_and(|id| s.health.get(id).state == SourceState::Off)
+        };
+        let (reading, coverage) = inputs(s, paused);
+        let active = self.rules.step_with_pauses(&reading, paused).active;
+        let elapsed = now.saturating_sub(self.last.replace(now).unwrap_or(now));
+        let current = tone(&active);
+        let idle = coverage.is_empty() && paused(Source::Cpu) && paused(Source::MemPressure);
+        let (old, start) = self.state.unwrap_or((current, now));
+        let since = if idle || (old == current && self.paused) {
+            start.saturating_add(elapsed).min(now)
+        } else if old == current && elapsed <= GAP_NS && start <= now {
+            start
+        } else {
+            now
+        };
+        self.paused = idle;
+        self.state = Some((if idle { old } else { current }, since));
+        background.is_none().then(|| {
+            Arc::new(FleetHealth {
+                tone: current,
+                since_ns: since,
+                rules: active
+                    .iter()
+                    .filter_map(|r| rule(r, s))
+                    .take(MAX_HEALTH_ENTRIES)
+                    .collect(),
+                coverage: coverage.into(),
+                window_complete: false,
+                cpu_max_pct: None,
+                gpu_max_pct: Arc::from([]),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tl_model::{system::Metric, time::BootId};
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn running() -> Snapshot {
+        let mut s = Snapshot::empty(BootId(1), 1);
+        for id in [SourceId::Cpu, SourceId::Memory] {
+            Arc::make_mut(&mut s.health).sources[id.index()].state = SourceState::Running;
+        }
+        s
+    }
+
+    #[test]
+    fn trouble_beats_both_cpu_rules_and_missing_sensors_are_uncovered() {
+        let mut s = running();
+        let mut h = Health::default();
+        Arc::make_mut(&mut s.system).cpu.util_pct = Metric::valid(96.);
+        for t in 0..=60 {
+            s.published_ns = t * SEC;
+            let f = h.step(&s, None).unwrap();
+            assert_eq!(
+                f.tone,
+                if t < 30 {
+                    FleetTone::Calm
+                } else {
+                    FleetTone::Busy
+                }
+            );
+            assert_eq!(&*f.coverage, &[(RuleSource::Cpu, None)]);
+            if t == 60 {
+                assert_eq!(f.since_ns, 30 * SEC);
+                assert_eq!(f.rules.len(), 2);
+                assert_eq!(f.rules[0].tone, FleetTone::Saturated);
+                assert_eq!(f.rules[0].since_ns, 0);
+            }
+        }
+        s.published_ns += SEC;
+        Arc::make_mut(&mut s.system).cpu.throttling = Metric::valid(true);
+        let f = h.step(&s, None).unwrap();
+        assert_eq!(f.tone, FleetTone::Hot);
+        assert_eq!(f.rules[2].value, RuleValue::Flag(true));
+        s.published_ns += SEC;
+        Arc::make_mut(&mut s.system).memory.psi_some_pct = Metric::valid(6.);
+        let f = h.step(&s, None).unwrap();
+        assert_eq!(f.tone, FleetTone::Pressure);
+        assert_eq!(f.rules.len(), 4);
+        s.published_ns += GAP_NS + 1;
+        let f = h.step(&s, None).unwrap();
+        assert_eq!(f.since_ns, s.published_ns);
+        assert_eq!(f.rules.len(), 2);
+        assert!(!f.window_complete);
+    }
+
+    #[test]
+    fn memory_stall_alone_is_trouble_and_stale_data_is_uncovered() {
+        let mut s = running();
+        let mut h = Health::default();
+        Arc::make_mut(&mut s.system).memory.psi_full_pct = Metric::valid(2.5);
+        let f = h.step(&s, None).unwrap();
+        assert_eq!(f.tone, FleetTone::Pressure);
+        assert_eq!(f.rules[0].source, RuleSource::MemStall);
+        assert_eq!(f.rules[0].value, RuleValue::Reading(2.5));
+        Arc::make_mut(&mut s.health).sources[SourceId::Memory.index()].state = SourceState::Stale;
+        let f = h.step(&s, None).unwrap();
+        assert!(f.rules.is_empty() && f.coverage.is_empty());
+    }
+}

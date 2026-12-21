@@ -1809,6 +1809,17 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                 .success()
         );
     }
+    let throttle = root.join("sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count");
+    if fleet {
+        fs::create_dir_all(root.join("proc/pressure")).unwrap();
+        fs::copy(
+            fixtures.join("pressure/proc/pressure/memory"),
+            root.join("proc/pressure/memory"),
+        )
+        .unwrap();
+        fs::create_dir_all(throttle.parent().unwrap()).unwrap();
+        fs::write(&throttle, "0\n").unwrap();
+    }
     let stat = root.join("proc/stat");
     let text = fs::read_to_string(&stat).unwrap();
     let (first, rest) = text.split_once('\n').unwrap();
@@ -1852,20 +1863,12 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
     settings.values.history.device_metrics = history;
     engine.install_host_settings(settings);
     let port = engine.open_session(ClientSessionId(1)).unwrap();
-    let other = fleet.then(|| {
-        let processes = engine.open_session(ClientSessionId(2)).unwrap();
-        processes.set_demand(Demand {
-            any_surface_visible: true,
-            process_table: true,
-            cpu: CpuDemand::Total,
-            cpu_fast: true,
-            ..Demand::default()
-        });
-        processes
-    });
     let caps = if fleet {
         port.set_demand(Demand {
-            fleet: Some(Default::default()),
+            fleet: Some(tl_model::fleet::FleetDemand {
+                for_minutes: 1,
+                ..Default::default()
+            }),
             ..Demand::default()
         });
         Capabilities::ALL
@@ -1877,6 +1880,46 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         });
         Capabilities::default()
     };
+    if fleet && !history {
+        use tl_model::fleet::{RuleSource, RuleValue};
+        // Check the real workers before opening Processes. Fleet is the only demand.
+        let start = Instant::now();
+        loop {
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(15),
+                "missing fleet inputs: {:?}",
+                port.latest().fleet
+            );
+            fs::write(&throttle, format!("{}\n", elapsed.as_millis())).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            let snap = port.latest();
+            if let Some(h) = snap.fleet.as_ref().and_then(|f| f.health.as_ref()) {
+                let found = |source, value| {
+                    h.rules
+                        .iter()
+                        .any(|r| r.source == source && r.value == value)
+                };
+                if found(RuleSource::MemPressure, RuleValue::Reading(6.25))
+                    && found(RuleSource::MemStall, RuleValue::Reading(2.5))
+                    && found(RuleSource::CpuThrottle, RuleValue::Flag(true))
+                {
+                    break;
+                }
+            }
+        }
+    }
+    let other = fleet.then(|| {
+        let processes = engine.open_session(ClientSessionId(2)).unwrap();
+        processes.set_demand(Demand {
+            any_surface_visible: true,
+            process_table: true,
+            cpu: CpuDemand::Total,
+            cpu_fast: true,
+            ..Demand::default()
+        });
+        processes
+    });
     const WINDOW: u64 = 125;
     let write_stat = |line: String| {
         fs::OpenOptions::new()
@@ -1940,7 +1983,7 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                         last_version = summary.header.version;
                         valid_cpu |= summary.cpu_pct.is_some();
                         assert!(summary.ram_total_bytes.is_some());
-                        assert!(summary.health.is_none() && summary.units.is_none());
+                        assert!(summary.health.is_some() && summary.units.is_none());
                         if first.is_none() {
                             // Switching to fleet must clear installed page data.
                             let shown = processes.latest();
@@ -1967,7 +2010,7 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                 frame.boot_id,
                 frame.published_ns,
             );
-            assert!(matches!(frame.fleet, Some(Some(_))));
+            assert!(matches!(&frame.fleet, Some(Some(f)) if f.health.is_some()));
             expected.fleet = frame.fleet.clone();
             assert_eq!(frame, &expected);
         });

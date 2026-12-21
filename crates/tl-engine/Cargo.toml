@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 tl-model      = { workspace = true }
+tl-status     = { workspace = true }
 tl-collect    = { workspace = true }
 tl-ops        = { workspace = true }
 tl-history    = { workspace = true }
