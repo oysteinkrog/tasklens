@@ -501,7 +501,12 @@ pub fn root_endpoints(
         events_tx,
         requests_tx,
         config,
-        boot_id: FAKE_BOOT,
+        identity: Arc::new(tl_model::remote_proto::HostIdentity {
+            host_name: "test".into(),
+            machine_id: "fixture".into(),
+            boot_id: FAKE_BOOT,
+            engine_instance: 1,
+        }),
         hooks: tl_engine::bridge::EngineHooks::default(),
         workers,
         next_sequence: 0,

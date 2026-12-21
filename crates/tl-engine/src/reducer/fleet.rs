@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use tl_model::devices::DeviceKind;
 use tl_model::fleet::{
     FleetGpu, FleetSnapshot, MAX_DEVICE_BYTES, MAX_GPUS, MAX_MACHINE_ID_BYTES, MemoryKind,
@@ -16,27 +16,21 @@ use tl_model::validity::Validity;
 use tracing::warn;
 
 /// Who this engine is, for every `Welcome` (ADR-018 Identity and reconnects).
-pub fn host_identity(boot_id: BootId) -> HostIdentity {
-    static HOST: LazyLock<HostIdentity> = LazyLock::new(|| {
-        let line = |path: &str| {
-            std::fs::read_to_string(path)
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_default()
-        };
-        let mut host_name = line("/proc/sys/kernel/hostname");
-        if host_name.is_empty() {
-            host_name = "localhost".to_owned();
-        }
-        HostIdentity {
-            host_name: Arc::from(host_name),
-            machine_id: bounded(&line("/etc/machine-id"), MAX_MACHINE_ID_BYTES),
-            boot_id: BootId(0),
-            engine_instance: engine_instance(),
-        }
-    });
+pub(crate) fn host_identity(boot_id: BootId) -> HostIdentity {
+    let line = |path: &str| {
+        std::fs::read_to_string(path)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let mut host_name = line("/proc/sys/kernel/hostname");
+    if host_name.is_empty() {
+        host_name = "localhost".to_owned();
+    }
     HostIdentity {
+        host_name: Arc::from(host_name),
+        machine_id: bounded(&line("/etc/machine-id"), MAX_MACHINE_ID_BYTES),
         boot_id,
-        ..HOST.clone()
+        engine_instance: engine_instance(),
     }
 }
 
@@ -68,13 +62,13 @@ pub(super) struct Fleet {
 }
 
 impl Fleet {
-    pub(super) fn publish(&mut self, snapshot: &mut Snapshot, wanted: bool) {
+    pub(super) fn publish(&mut self, snapshot: &mut Snapshot, wanted: bool, host: &HostIdentity) {
         let tick = std::mem::take(&mut self.tick);
         if !wanted {
             self.current = None;
             self.installed = None;
         } else if tick || self.current.is_none() {
-            self.current = Some(Arc::new(sample(snapshot, self.installed)));
+            self.current = Some(Arc::new(sample(snapshot, self.installed, host)));
         }
         snapshot.fleet = self.current.clone();
     }
@@ -84,8 +78,7 @@ fn valid<T: Copy + Default>(metric: Metric<T>) -> Option<T> {
     (metric.validity == Validity::Valid).then_some(metric.value)
 }
 
-fn sample(s: &Snapshot, installed: Option<u32>) -> FleetSnapshot {
-    let host = host_identity(s.boot_id);
+fn sample(s: &Snapshot, installed: Option<u32>, host: &HostIdentity) -> FleetSnapshot {
     let fresh = |id| {
         matches!(
             s.health.get(id).state,
@@ -140,7 +133,7 @@ fn sample(s: &Snapshot, installed: Option<u32>) -> FleetSnapshot {
             validity: Validity::Valid,
         },
         engine_instance: host.engine_instance,
-        machine_id: host.machine_id,
+        machine_id: host.machine_id.clone(),
         boot_id: s.boot_id,
         sample_ns: s.published_ns,
         cpu_pct: valid(s.system.cpu.util_pct).filter(|n| fresh(SourceId::Cpu) && n.is_finite()),
@@ -164,9 +157,10 @@ mod tests {
     #[test]
     fn inventory_distinguishes_failed_empty_and_truncated_scans() {
         let mut s = Snapshot::empty(BootId(1), 1);
-        let unknown = sample(&s, None);
+        let host = host_identity(s.boot_id);
+        let unknown = sample(&s, None, &host);
         assert!(unknown.installed_count.is_none() && !unknown.inventory_complete);
-        assert!(sample(&s, Some(0)).inventory_complete);
+        assert!(sample(&s, Some(0), &host).inventory_complete);
         Arc::make_mut(&mut s.devices).entries = (0..10)
             .map(|i| {
                 let key: Arc<str> = format!("gpu:{}", 9 - i).into();
@@ -198,7 +192,7 @@ mod tests {
         totals.device = DeviceIdx(9);
         Arc::make_mut(&mut s.system).gpus = Arc::from([(totals.device, totals)]);
         Arc::make_mut(&mut s.health).sources[SourceId::GpuDrm.index()].state = SourceState::Running;
-        let f = sample(&s, Some(10));
+        let f = sample(&s, Some(10), &host);
         assert_eq!(f.installed_count, Some(10));
         assert!(!f.inventory_complete);
         assert_eq!(f.devices.len(), 8);

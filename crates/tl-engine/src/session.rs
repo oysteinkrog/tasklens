@@ -26,7 +26,7 @@ use futures_lite::future::poll_fn;
 use tl_model::actions::ActionEvent;
 use tl_model::demand::Demand;
 use tl_model::health::SourceId;
-use tl_model::remote_proto::HostSettings;
+use tl_model::remote_proto::{HostIdentity, HostSettings};
 use tl_model::settings::EngineSettings;
 use tl_model::snapshot::Snapshot;
 use tl_model::time::{BootId, now_boot_ns};
@@ -83,7 +83,7 @@ pub struct RootEndpoints {
     /// The local session's request ends (ADR-018). Every reducer sends on it.
     pub requests_tx: async_channel::Sender<RequestEvent>,
     pub config: Arc<EngineConfig>,
-    pub boot_id: BootId,
+    pub identity: Arc<HostIdentity>,
     pub hooks: EngineHooks,
     /// The workers every session starts. `Engine::start` passes `workers_for(config.mode)`;
     /// tests pass a fake set.
@@ -166,7 +166,8 @@ pub async fn engine_root(cx: Cx, mut ep: RootEndpoints) {
 async fn engine_session(cx: &Cx, ep: &mut RootEndpoints, epoch: u32) -> Result<(), SessionEnd> {
     // `watch::Sender` is not `Clone`, so the reducer borrows the root's sender for the session.
     let control = std::mem::replace(&mut ep.control, placeholder_control());
-    let mut reducer = Reducer::new(epoch, ep.boot_id, control, ep.events_tx.clone());
+    let mut reducer =
+        Reducer::with_identity(epoch, ep.identity.clone(), control, ep.events_tx.clone());
     reducer.clients.set_local_requests(ep.requests_tx.clone());
     reducer.clients.resume_engine_ids(ep.last_engine_id);
     let result = run_session(cx, ep, &mut reducer, epoch).await;
@@ -239,7 +240,7 @@ async fn run_session(
         make(HookCtx {
             events_tx: ep.events_tx.clone(),
             msgs_tx: ep.msgs_tx.clone(),
-            boot_id: ep.boot_id,
+            boot_id: ep.identity.boot_id,
             config: ep.config.clone(),
             shared: shared.clone(),
         })
@@ -280,7 +281,7 @@ async fn run_session(
         );
         let ctl = SourceController::new(
             SourceId::HistoryRecorder,
-            history_factory(&ep.config, ep.boot_id, epoch, io, slot.clone()),
+            history_factory(&ep.config, ep.identity.boot_id, epoch, io, slot.clone()),
             ep.msgs_tx.clone(),
         )
         .with_restart_counts(reducer.health.restart_counts());
@@ -301,7 +302,7 @@ async fn run_session(
         );
         let ctl = SourceController::new(
             SourceId::MetricHistory,
-            metric_history_factory(&ep.config, ep.boot_id, io, slot.clone()),
+            metric_history_factory(&ep.config, ep.identity.boot_id, io, slot.clone()),
             ep.msgs_tx.clone(),
         )
         .with_restart_counts(reducer.health.restart_counts());

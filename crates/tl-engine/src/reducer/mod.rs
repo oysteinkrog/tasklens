@@ -42,7 +42,7 @@ use tl_model::health::{HealthSnapshot, SourceId};
 use tl_model::history::{HistoryView, RecordSink};
 use tl_model::ids::ProcessKey;
 use tl_model::process::ProcFlags;
-use tl_model::remote_proto::HostSettings;
+use tl_model::remote_proto::{HostIdentity, HostSettings};
 use tl_model::request::RequestEvent;
 use tl_model::settings::EngineSettings;
 use tl_model::snapshot::{
@@ -178,6 +178,7 @@ pub struct AdmissionView<'a> {
 
 pub struct Reducer {
     fleet: fleet::Fleet,
+    identity: Arc<HostIdentity>,
     pub epoch: u32,
     pub boot_id: BootId,
     pub sequence: u64,
@@ -262,6 +263,21 @@ impl Reducer {
         control: watch::Sender<WorkerControl>,
         events_tx: async_channel::Sender<ActionEvent>,
     ) -> Self {
+        Self::with_identity(
+            epoch,
+            Arc::new(fleet::host_identity(boot_id)),
+            control,
+            events_tx,
+        )
+    }
+
+    pub(crate) fn with_identity(
+        epoch: u32,
+        identity: Arc<HostIdentity>,
+        control: watch::Sender<WorkerControl>,
+        events_tx: async_channel::Sender<ActionEvent>,
+    ) -> Self {
+        let boot_id = identity.boot_id;
         let empty = Snapshot::empty(boot_id, epoch);
         let windows = WindowsSnapshot {
             header: ComponentHeader {
@@ -272,6 +288,7 @@ impl Reducer {
         };
         Reducer {
             fleet: fleet::Fleet::default(),
+            identity,
             epoch,
             boot_id,
             sequence: 0,
@@ -390,6 +407,7 @@ impl Reducer {
             self.fleet.publish(
                 &mut next,
                 self.clients.iter().any(|s| s.demand.fleet.is_some()),
+                &self.identity,
             );
             if let Some(sink) = self.metric_sink.as_mut() {
                 sink.on_snapshot(&next);

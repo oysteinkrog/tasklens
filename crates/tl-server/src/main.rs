@@ -154,9 +154,7 @@ fn run(signals: &libc::sigset_t) -> Result<ExitCode, String> {
             applier.install_host_settings(current.clone());
         }),
     ));
-    let identity = Arc::new(tl_engine::reducer::fleet::host_identity(
-        engine.latest().boot_id,
-    ));
+    let identity = engine.host_identity();
     spawn_accept(listener, uid, engine.clone(), identity, host)
         .map_err(|e| format!("accept thread: {e}"))?;
 

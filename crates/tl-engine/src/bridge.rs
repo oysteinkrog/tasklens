@@ -19,7 +19,9 @@ use tl_model::command::{Command, CommandError, KWinCommand};
 use tl_model::demand::Demand;
 use tl_model::history::RecordSink;
 use tl_model::journal::{JournalError, JournalEvent, JournalHandle, JournalQuery};
-use tl_model::remote_proto::{HostSettings, HostSettingsChanges, SetHostSettingsReply};
+use tl_model::remote_proto::{
+    HostIdentity, HostSettings, HostSettingsChanges, SetHostSettingsReply,
+};
 use tl_model::request::RequestEvent;
 use tl_model::settings::EngineSettings;
 use tl_model::snapshot::{ComponentHeader, Snapshot, WindowsSnapshot};
@@ -270,6 +272,7 @@ pub struct EngineHandle {
 }
 
 struct Inner {
+    identity: Arc<HostIdentity>,
     latest: Arc<ArcSwap<Snapshot>>,
     wake_rx: async_channel::Receiver<()>,
     /// `None` once `shutdown` has dropped them (ADR-004 step 1).
@@ -312,6 +315,7 @@ impl EngineHandle {
     /// empty; the last demand starts as the demand channel's current value.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        identity: Arc<HostIdentity>,
         latest: Arc<ArcSwap<Snapshot>>,
         wake_rx: async_channel::Receiver<()>,
         events_rx: async_channel::Receiver<ActionEvent>,
@@ -328,6 +332,7 @@ impl EngineHandle {
         let last_demand = Mutex::new(demand_tx.borrow().clone());
         Self {
             inner: Arc::new(Inner {
+                identity,
                 latest,
                 wake_rx,
                 links: Mutex::new(Some(Links {
@@ -350,6 +355,11 @@ impl EngineHandle {
                 remote_admin,
             }),
         }
+    }
+
+    /// The identity shared by Welcome and every fleet sample for this engine.
+    pub fn host_identity(&self) -> Arc<HostIdentity> {
+        self.inner.identity.clone()
     }
 
     fn links(&self) -> std::sync::MutexGuard<'_, Option<Links>> {
@@ -780,7 +790,7 @@ impl Engine {
             .map_err(|e| EngineError::Runtime(e.to_string().into()))?;
         let boot_id = read_boot_id(&config.sys_root);
         // Read identity before the reducer starts. Its publish path must never block on I/O.
-        crate::reducer::fleet::host_identity(boot_id);
+        let identity = Arc::new(crate::reducer::fleet::host_identity(boot_id));
         let desktop = config.desktop.clone();
         let remote_admin = config.remote_admin.clone();
 
@@ -811,7 +821,7 @@ impl Engine {
             events_tx,
             requests_tx,
             config: Arc::new(config),
-            boot_id,
+            identity: identity.clone(),
             hooks,
             workers,
             next_sequence: 0,
@@ -823,6 +833,7 @@ impl Engine {
             .map_err(|e| EngineError::Spawn(e.to_string().into()))?;
 
         let handle = EngineHandle::new(
+            identity,
             latest,
             wake_rx,
             events_rx,
@@ -1058,6 +1069,7 @@ mod tests {
         let (settings_tx, settings_rx) = watch::channel(EngineSettings::default());
         let (msgs_tx, msgs_rx) = mpsc::channel(QUEUE);
         let handle = EngineHandle::new(
+            Arc::new(crate::reducer::fleet::host_identity(BootId(0))),
             latest,
             wake_rx,
             events_rx,
@@ -1340,6 +1352,36 @@ mod tests {
         assert_eq!(snap.sequence, 0);
         assert_eq!(snap.windows.header.validity, Validity::Unsupported);
         assert_eq!(snap.system.header.validity, Validity::WarmingUp);
+    }
+
+    #[test]
+    fn each_engine_has_its_own_fleet_and_welcome_identity() {
+        let start = || {
+            let state = tempfile::tempdir().unwrap();
+            let config = EngineConfig::new(EngineMode::LowMemory, state.path().join("state"))
+                .with_desktop(DesktopSource::None);
+            let engine =
+                Engine::start_with_workers(config, EngineHooks::default(), Vec::new()).unwrap();
+            let identity = engine.host_identity();
+            engine.set_demand(Demand {
+                fleet: Some(Default::default()),
+                ..Default::default()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let sample = loop {
+                if let Some(sample) = &engine.latest().fleet {
+                    break sample.clone();
+                }
+                assert!(Instant::now() < deadline, "no fleet sample");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(sample.engine_instance, identity.engine_instance);
+            assert_eq!(sample.machine_id, identity.machine_id);
+            assert_eq!(sample.boot_id, identity.boot_id);
+            assert!(engine.shutdown().clean());
+            identity.engine_instance
+        };
+        assert_ne!(start(), start());
     }
 
     #[test]
