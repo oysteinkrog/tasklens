@@ -1070,6 +1070,12 @@ impl Capabilities {
         if self.fleet_summary_v1()
             && let ClientMsg::SetDemand(d) = &mut msg
         {
+            // Option tag, minutes, pair count and two one-byte lengths per pair.
+            // Bound the tail before postcard can allocate strings or a list.
+            use crate::fleet::{MAX_NAME_BYTES, MAX_PAIRS};
+            if rest.len() > 3 + MAX_PAIRS * 2 * (1 + MAX_NAME_BYTES) {
+                return Err(ProtoError::InvalidFleet);
+            }
             d.fleet = decode_payload(rest)?;
             if d.fleet.as_ref().is_some_and(|f| {
                 !f.is_valid() || (!self.fleet_units_v1() && !f.workload_units.is_empty())
@@ -2007,5 +2013,62 @@ mod tests {
             let _ = decode_hello(&frame);
             let _ = decode_server_bootstrap(&frame);
         }
+    }
+    #[test]
+    fn legacy_peers_keep_the_protocol_three_layout() {
+        let legacy = Capabilities::default();
+        let demand = ClientMsg::SetDemand(Demand {
+            fleet: Some(Default::default()),
+            ..Default::default()
+        });
+        let mut bytes = Vec::new();
+        legacy.encode_client(&demand, &mut bytes).unwrap();
+        // Pre-fleet SetDemand tag, 29 fields including four column words and six tray flags.
+        let mut old_demand = [0; 38];
+        old_demand[0] = 1;
+        assert_eq!(&bytes[HEADER_LEN..], old_demand);
+        assert!(
+            matches!(legacy.decode_client(&old_demand), Ok(ClientMsg::SetDemand(d)) if d.fleet.is_none())
+        );
+        assert!(Capabilities::ALL.decode_client(&old_demand).is_err());
+
+        let mut frame = SnapshotFrame::unchanged(2, 1, 0, BootId(0), 0);
+        frame.fleet = Some(None);
+        bytes.clear();
+        legacy
+            .encode_server(&ServerMsg::Snapshot(Box::new(frame)), &mut bytes)
+            .unwrap();
+        // Snapshot tag, five scalars and seventeen absent parts.
+        let mut old_snapshot = [0; 23];
+        old_snapshot[1] = 2;
+        old_snapshot[2] = 1;
+        assert_eq!(&bytes[HEADER_LEN..], old_snapshot);
+        assert!(
+            matches!(legacy.decode_server(&old_snapshot), Ok(ServerMsg::Snapshot(f)) if f.fleet.is_none())
+        );
+        assert!(Capabilities::ALL.decode_server(&old_snapshot).is_err());
+    }
+
+    #[test]
+    fn reject_invalid_fleet_demand_from_the_wire() {
+        let msg = ClientMsg::SetDemand(Demand::default());
+        let mut bytes = Vec::new();
+        for minutes in [0, 61] {
+            let fleet = crate::fleet::FleetDemand {
+                for_minutes: minutes,
+                ..Default::default()
+            };
+            bytes.clear();
+            encode_message(&(&msg, Some(fleet)), &mut bytes).unwrap();
+            assert!(matches!(
+                Capabilities::ALL.decode_client(&bytes[HEADER_LEN..]),
+                Err(ProtoError::InvalidFleet)
+            ));
+            assert!(matches!(
+                Capabilities::default().decode_client(&bytes[HEADER_LEN..]),
+                Err(ProtoError::TrailingBytes { .. })
+            ));
+        }
+        assert_eq!(Capabilities::ALL.negotiate(u32::MAX), Capabilities::ALL);
     }
 }

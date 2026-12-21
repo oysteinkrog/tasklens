@@ -1325,3 +1325,167 @@ fn repeated_finals_for_one_target_leave_the_others_room() {
     }
     assert_eq!(all, vec![Some(0), Some(1), None]);
 }
+
+fn fleet_sample() -> tl_model::fleet::FleetSnapshot {
+    use tl_model::fleet::*;
+    FleetSnapshot {
+        header: tl_model::snapshot::ComponentHeader {
+            version: 1,
+            ..Default::default()
+        },
+        engine_instance: 1,
+        machine_id: Arc::from("m1"),
+        boot_id: BootId(7),
+        sample_ns: 150,
+        cpu_pct: Some(12.0),
+        ram_total_bytes: Some(1024),
+        ram_used_bytes: Some(700),
+        ram_available_bytes: Some(324),
+        installed_count: Some(1),
+        inventory_complete: true,
+        devices: Arc::from([FleetGpu {
+            key: Arc::from("pci:1"),
+            index: tl_model::ids::DeviceIdx(9),
+            label: Arc::from("Discrete GPU"),
+            utilization_pct: None,
+            memory_kind: MemoryKind::Dedicated,
+            vram_used_bytes: Some(17),
+            vram_total_bytes: Some(32),
+        }]),
+        health: Some(Arc::new(FleetHealth {
+            tone: FleetTone::Hot,
+            since_ns: 120,
+            rules: Arc::from([FleetRule {
+                source: RuleSource::GpuThrottle,
+                device_key: Some(Arc::from("pci:1")),
+                tone: FleetTone::Hot,
+                value: RuleValue::Flag(true),
+                since_ns: 120,
+            }]),
+            coverage: Arc::from([(RuleSource::Cpu, None)]),
+            window_complete: false,
+            cpu_max_pct: Some(40.0),
+            gpu_max_pct: Arc::from([(Arc::from("pci:1"), None)]),
+        })),
+        units: Some(Arc::new(FleetUnits {
+            sample_ns: 100,
+            total_matches: Some(1),
+            active: Arc::from([FleetUnit {
+                name: Arc::from("job-123.service"),
+                slice: Arc::from("builds.slice"),
+                active_since_ns: 50,
+                cpu_time_ns: None,
+            }]),
+        })),
+    }
+}
+
+fn fleet_server(to: &mpsc::Sender<Connection>, hidden: u32) -> Server {
+    let (stream, theirs) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    to.send(Connection::unix(theirs).unwrap()).unwrap();
+    let mut frames = FrameReader::new().unwrap();
+    frames.hide_capabilities(hidden);
+    let mut writer = FrameWriter::new().unwrap();
+    let (_, (), caps) = tl_remote::server::handshake(
+        &mut &stream,
+        &mut stream.try_clone().unwrap(),
+        &frames,
+        |_| {
+            Ok((
+                HostIdentity {
+                    host_name: Arc::from("home"),
+                    machine_id: Arc::from("m1"),
+                    boot_id: BootId(7),
+                    engine_instance: 1,
+                },
+                (),
+            ))
+        },
+    )
+    .unwrap();
+    frames.capabilities = caps;
+    writer.capabilities = caps;
+    Server {
+        stream,
+        frames,
+        writer,
+        encoder: DeltaEncoder::default(),
+    }
+}
+
+#[test]
+fn fleet_reconnect_renegotiates_and_replays_demand() {
+    use tl_model::remote_proto::Capabilities;
+    let (client, conns) = client();
+    let requested = Demand {
+        fleet: Some(Default::default()),
+        ..Default::default()
+    };
+    client.set_demand(requested.clone());
+    let mut snap = snapshot(1, 100);
+    snap.fleet = Some(Arc::new(fleet_sample()));
+    for flags in [14, 0, 2, 6, 10, 4, 8, 12, 14] {
+        let mut server = fleet_server(&conns, !flags);
+        let caps = Capabilities::ALL.negotiate(flags);
+        assert_eq!(caps.flags(), if flags & 2 == 0 { 0 } else { flags });
+        let ClientMsg::SetDemand(d) = server.recv() else {
+            panic!("expected demand")
+        };
+        assert_eq!(client.capabilities(), caps);
+        assert_eq!(d.fleet.is_some(), caps.fleet_summary_v1());
+        if let Some(f) = d.fleet {
+            assert_eq!(f.for_minutes, 15);
+            assert_eq!(!f.workload_units.is_empty(), caps.fleet_units_v1());
+        }
+        assert_eq!(server.publish(&snap), (1, 0));
+        server.ack();
+        let latest = client.latest();
+        assert_eq!(latest.fleet.is_some(), caps.fleet_summary_v1());
+        if let Some(f) = &latest.fleet {
+            assert_eq!(f.health.is_some(), caps.fleet_health_v1());
+            assert_eq!(f.units.is_some(), caps.fleet_units_v1());
+        }
+    }
+}
+
+#[test]
+fn fleet_full_delta_withdrawal_and_restoration() {
+    use tl_model::snapshot::ComponentMask;
+    let (client, conns) = client();
+    let mut server = fleet_server(&conns, 0);
+    let mut snap = snapshot(1, 100);
+    let mut sample = fleet_sample();
+    let mut previous = client.latest();
+    for (i, version) in [Some(1), Some(1), Some(2), None, Some(2)]
+        .into_iter()
+        .enumerate()
+    {
+        let d = Demand {
+            fleet: version.map(|_| Default::default()),
+            ..Default::default()
+        };
+        if matches!(i, 0 | 3 | 4) {
+            client.set_demand(d.clone());
+            assert!(matches!(server.recv(), ClientMsg::SetDemand(got) if got == d));
+        }
+        snap.fleet = version.map(|v| {
+            sample.header.version = v;
+            sample.cpu_pct = Some(v as f32);
+            Arc::new(sample.clone())
+        });
+        assert_eq!(server.publish(&snap), (i as u64 + 1, i as u64));
+        server.ack();
+        let latest = client.latest();
+        assert_eq!(latest.fleet, snap.fleet);
+        let changed = latest.changed_since(&previous, &mut Default::default());
+        assert_eq!(changed.contains(ComponentMask::FLEET), i != 1);
+        if i == 1 {
+            assert!(Arc::ptr_eq(
+                latest.fleet.as_ref().unwrap(),
+                previous.fleet.as_ref().unwrap()
+            ));
+        }
+        previous = latest;
+    }
+}

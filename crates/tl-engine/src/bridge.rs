@@ -1106,6 +1106,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_fleet_demand_preserves_the_active_request() {
+        let mut r = rig(None);
+        let mut d = Demand {
+            fleet: Some(Default::default()),
+            ..Default::default()
+        };
+        r.handle.set_demand(d.clone());
+        assert_eq!(*r.demand_rx.borrow_and_update(), d);
+        d.fleet.as_mut().unwrap().for_minutes = 0;
+        r.handle.set_demand(d);
+        assert!(!r.demand_rx.has_changed());
+    }
+
+    #[test]
     fn set_demand_dedups() {
         let mut r = rig(None);
         let d = Demand {
