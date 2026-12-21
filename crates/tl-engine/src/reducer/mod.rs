@@ -514,6 +514,7 @@ impl Reducer {
             device_details: Arc::clone(local.device_details()),
             device_history: Arc::clone(local.device_history()),
             host_settings: self.host_settings.load_full(),
+            fleet: None,
         }
     }
 }
