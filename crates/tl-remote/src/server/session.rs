@@ -1124,8 +1124,8 @@ fn write_loop<P: Port>(sh: &Shared<P>, bell: &mpsc::Receiver<()>) {
         return;
     };
     frames.capabilities = sh.config.capabilities;
-    let mut encoder = DeltaEncoder::default();
-    encoder.capabilities = sh.config.capabilities;
+    let mut encoder =
+        DeltaEncoder::with_capabilities(crate::delta::FRAME_LIMIT, sh.config.capabilities);
     let start = Instant::now();
     let mut last_snapshot = start;
     // The publish the last frame was built from, and when that frame was written.

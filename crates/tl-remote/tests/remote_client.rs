@@ -1410,7 +1410,7 @@ fn fleet_server(to: &mpsc::Sender<Connection>, hidden: u32) -> Server {
         stream,
         frames,
         writer,
-        encoder: DeltaEncoder::default(),
+        encoder: DeltaEncoder::with_capabilities(tl_remote::delta::FRAME_LIMIT, caps),
     }
 }
 
@@ -1578,4 +1578,37 @@ fn fleet_limits_apply_during_deserialization_and_before_transmission() {
         let units = Arc::make_mut(f.units.as_mut().unwrap());
         Arc::make_mut(&mut units.active)[0].slice = "x".repeat(MAX_NAME_BYTES + 1).into();
     });
+}
+
+#[test]
+fn fleet_bytes_force_trimming_and_history_returns_after_ack() {
+    let (client, conns) = client();
+    let mut server = fleet_server(&conns, 0);
+    let caps = server.writer.capabilities;
+    let mut snap = snapshot(1, 100);
+    Arc::make_mut(&mut snap.device_history).boots = (0..512).collect();
+
+    // The full frame fits exactly until the fleet reading arrives.
+    let limit = caps
+        .snapshot_len(&tl_remote::delta::encode(None, &snap, 1))
+        .unwrap();
+    let mut without = DeltaEncoder::with_capabilities(limit, caps);
+    assert!(!without.next_frame(&snap, 0).unwrap().unwrap().trimmed);
+    server.encoder = DeltaEncoder::with_capabilities(limit, caps);
+    snap.fleet = Some(Arc::new(fleet_sample()));
+    let first = server.encoder.next_frame(&snap, 0).unwrap().unwrap();
+    assert!(first.trimmed);
+    assert!(first.frame.device_history.is_none() && first.frame.process_series.is_none());
+    assert!(caps.snapshot_len(&first.frame).unwrap() <= limit);
+    server.send(&ServerMsg::Snapshot(Box::new(first.frame)));
+    server.ack();
+    let latest = client.latest();
+    assert_eq!(latest.fleet, snap.fleet);
+    assert!(latest.device_history.boots.is_empty());
+
+    assert_eq!(server.publish(&snap), (2, 1));
+    server.ack();
+    let latest = client.latest();
+    assert_eq!(latest.device_history, snap.device_history);
+    assert_eq!(latest.fleet, snap.fleet);
 }

@@ -130,7 +130,7 @@ pub struct BuiltFrame {
 /// Builds the snapshot frames of one session.
 #[derive(Debug)]
 pub struct DeltaEncoder {
-    pub(crate) capabilities: tl_model::remote_proto::Capabilities,
+    capabilities: tl_model::remote_proto::Capabilities,
     limit: usize,
     next: u64,
     /// The newest acknowledged frame and the snapshot the client built from it.
@@ -156,8 +156,16 @@ impl DeltaEncoder {
 
     /// `limit` is the largest encoded frame in bytes, without the envelope header.
     pub fn new(limit: usize) -> Self {
+        Self::with_capabilities(limit, Default::default())
+    }
+
+    /// Keep frame size accounting on the codec chosen at handshake.
+    pub fn with_capabilities(
+        limit: usize,
+        capabilities: tl_model::remote_proto::Capabilities,
+    ) -> Self {
         DeltaEncoder {
-            capabilities: Default::default(),
+            capabilities,
             limit,
             next: 1,
             acked: None,
