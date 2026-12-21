@@ -10,6 +10,9 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
+mod multigpu;
+pub use multigpu::{GpuDevice, GpuRow, GpuSummary, VramUsage, multigpu};
+
 pub const MIN_MINUTES: u8 = 1;
 pub const MAX_MINUTES: u8 = 60;
 pub const MAX_PAIRS: usize = 4;
