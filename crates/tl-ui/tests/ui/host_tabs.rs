@@ -158,6 +158,37 @@ impl Rig {
         self.draw();
     }
 
+    fn assert_hidden(&self, hidden: bool) {
+        self.vcx.read_entity(&self.main, |main, cx| {
+            assert_eq!(main.host().hub().unwrap().read(cx).is_hidden(), hidden);
+        });
+    }
+
+    /// Leave a snapshot pending past the hub's one-second visibility timeout.
+    fn hide(&mut self, shown: &FakeEngine) {
+        self.vcx.update(|window, cx| window.simulate_next_frame(cx));
+        self.assert_hidden(false);
+        shown.publish_with(|s| Arc::make_mut(&mut s.processes).header.version += 1);
+        self.vcx.run_until_parked();
+        self.vcx
+            .executor()
+            .advance_clock(Duration::from_millis(1500));
+        self.settle_hidden();
+    }
+
+    fn settle_hidden(&mut self) {
+        self.vcx.run_until_parked();
+        self.vcx.executor().advance_clock(DEMAND_COALESCE * 2);
+        self.vcx.run_until_parked();
+        self.assert_hidden(true);
+    }
+
+    fn show(&mut self) {
+        self.vcx.update(|window, cx| window.simulate_next_frame(cx));
+        self.settle();
+        self.assert_hidden(false);
+    }
+
     fn select_host(&mut self, index: usize) {
         self.main.update_in(&mut self.vcx, |m, window, cx| {
             m.select_host(index, window, cx)
@@ -1059,7 +1090,6 @@ fn tab_cpu_follows_each_session_on_both_sides_of_a_switch(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
     use tl_model::demand::{CpuDemand, Demand};
-    use tl_ui_base::hub::HiddenChanged;
 
     let mut rig = boot(cx, &["home"]);
     let home = rig.remotes["home"].clone();
@@ -1108,22 +1138,43 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
     assert!(last(&home).services && !last(&home).process_table);
     assert_eq!(last(&home).fleet, Some(fleet.clone()));
 
-    for hidden in [true, false] {
-        rig.vcx.update(|_, cx| {
-            let hub = HostContext::shown(cx).hub().unwrap().clone();
-            hub.update(cx, |_, cx| cx.emit(HiddenChanged { hidden }));
-        });
-        rig.draw();
-        rig.settle();
-        if hidden {
-            assert_eq!(last(&local), background);
-            assert_eq!(last(&home), background);
-        } else {
-            assert_eq!(last(&local), legacy);
-            assert!(last(&home).services);
-            assert_eq!(last(&home).fleet, Some(fleet.clone()));
-        }
-    }
+    rig.hide(&home);
+    let sent = || (local.demands().len(), home.demands().len());
+    let at_hide = sent();
+    assert_eq!(last(&local), background);
+    assert_eq!(last(&home), background);
+    rig.vcx
+        .update(|_, cx| TlSettings::update(cx, |d| d.settings.fleet.low_activity.for_minutes = 27));
+    rig.settle_hidden();
+    assert_eq!(last(&local), background);
+    assert_eq!(last(&home), background);
+
+    // The parked host gains fleet support while the shown hub is still hidden.
+    reconnect_fleet(&local);
+    rig.settle_hidden();
+    assert_eq!(last(&local), background);
+    assert_eq!(last(&home), background);
+
+    assert_eq!(sent(), at_hide, "no transient requests while hidden");
+    rig.vcx.update(|_, cx| {
+        assert_eq!(
+            HostContext::local_hub(cx).unwrap().read(cx).generation(),
+            local.generation()
+        );
+    });
+
+    rig.show();
+    let fleet = tl_model::fleet::FleetDemand {
+        for_minutes: 27,
+        ..fleet
+    };
+    let fleet_only = Demand {
+        fleet: Some(fleet.clone()),
+        ..background
+    };
+    assert_eq!(last(&local), fleet_only);
+    assert!(last(&home).services);
+    assert_eq!(last(&home).fleet, Some(fleet));
 
     rig.select_host(0);
     rig.settle();
@@ -1132,10 +1183,6 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
     rig.select_host(1);
     rig.settle();
     assert!(last(&home).services);
-    assert_eq!(last(&local), legacy);
-    reconnect_fleet(&local);
-    rig.draw();
-    rig.settle();
     assert_eq!(last(&local), fleet_only);
     rig.vcx
         .update(|_, cx| TlSettings::update(cx, |d| d.settings.hosts.clear()));
@@ -1151,7 +1198,6 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn tab_demand_leaves_tray_and_recording_alone(cx: &mut TestAppContext) {
     use tl_model::demand::{Demand, TrayDemand};
-    use tl_ui_base::hub::HiddenChanged;
 
     let mut rig = boot(cx, &["home"]);
     let local = rig.local.clone();
@@ -1188,14 +1234,11 @@ fn tab_demand_leaves_tray_and_recording_alone(cx: &mut TestAppContext) {
         ..tray_only.clone()
     };
     assert_eq!(last(), with_tab);
-    for hidden in [true, false] {
-        rig.vcx.update(|_, cx| {
-            let hub = HostContext::shown(cx).hub().unwrap().clone();
-            hub.update(cx, |_, cx| cx.emit(HiddenChanged { hidden }));
-        });
-        rig.settle();
-        assert_eq!(&last(), if hidden { &tray_only } else { &with_tab });
-    }
+    let home = rig.remotes["home"].clone();
+    rig.hide(&home);
+    assert_eq!(last(), tray_only);
+    rig.show();
+    assert_eq!(last(), with_tab);
     for enabled in [false, true] {
         rig.vcx
             .update(|_, cx| TlSettings::update(cx, |d| d.settings.hosts[0].enabled = enabled));
