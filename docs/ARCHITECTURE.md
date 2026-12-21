@@ -4016,10 +4016,10 @@ below use revision `9c98ada7`.
 ### 1. Engine data and the fleet part
 
 Add `Demand.fleet: Option<FleetDemand>` and a separately versioned `Snapshot.fleet`
-in `tl-model`. Each session requests a Low activity duration (default 15 minutes)
-and up to four pairs of exact slice name and unit glob. Each string is at most
-64 UTF-8 bytes. Reject invalid names, patterns and limits at the engine. Match
-the glob only within its paired slice. Default to `(builds.slice, job-*.service)`.
+in `tl-model`. Each session requests a Low activity duration (1 to 60 whole
+minutes, default 15) and up to four pairs of exact slice name and unit glob.
+Each string is at most 64 UTF-8 bytes. The engine rejects invalid names,
+patterns and limits. Match the glob only within its paired slice. Default to `(builds.slice, job-*.service)`.
 
 | Part of the summary | Data the engine sends |
 |---|---|
@@ -4139,10 +4139,22 @@ disconnects. Discard readings from a different machine, boot or engine instance.
 Move the pure readings, thresholds, rule windows, hold logic and `cpu_hot_c`
 to `tl-status`. Keep process attribution and the free function mapping sources
 to `BoxKind` in Overview. The engine runs one classifier across sessions without
-process input. Hiding a window leaves the engine's rule state intact. Use
-continuing samples from other demand where available. Mark absent inputs
-uncovered. After a gap longer than 3 s or an engine restart, restart the windows
-and mark them partial until complete. Never count an unobserved gap as healthy.
+process input. When a window hides, keep advancing each rule for which another
+consumer still supplies samples. When demand for an input stops, pause its
+rules at the last valid sample. Keep each rule's elapsed qualifying time and
+remaining hold time in the engine. Mark paused inputs uncovered.
+
+On the first valid sample after a demand pause, check the rule again. If it
+still holds, resume with the saved elapsed time. If false, clear its qualifying
+time and apply the normal release rule. Resume any remaining hold from that
+sample. Shift the affected rule and state start times forward by the unobserved
+interval before publishing them. For example, 20 s toward a 30 s rule still
+needs 10 s after an hour without demand. A hold with 4 s left still has 4 s.
+
+The 3 s gap reset applies only to unexpected gaps while sampling is requested.
+Restart affected windows after such a gap and all windows on engine restart.
+Mark them partial until complete. Only health timers survive a demand pause.
+Low activity always starts a new window under section 7.
 
 The current rules assign both CPU saturation and memory stall to `Saturated`.
 They track each rule's window before picking the Overview winner
@@ -4172,7 +4184,10 @@ Otherwise show calm with coverage indicated. CPU saturation plus Hot shows Hot.
 
 Use these client defaults in `settings.toml` only. Send only the duration to
 the engine. Validate percentages in 0 through 100, a nonnegative margin that
-keeps both exit limits at most 100%, and a positive whole number of minutes.
+keeps both exit limits at most 100%, and `for_minutes` in 1 through 60 inclusive.
+Define the bounds once in `tl-model`. Reject invalid settings before sending.
+The engine independently rejects out-of-range `FleetDemand` before converting
+minutes to seconds, allocating storage or changing the session's active demand.
 
 ```toml
 [fleet.low_activity]
@@ -4182,10 +4197,15 @@ for_minutes = 15
 exit_margin_pct = 5
 ```
 
-Use the engine's in-memory 1 s samples, including the latest sample. Compute
-sliding maxima per session over its requested duration. Never read disk or
-depend on `history.device_metrics`. Return unknown until a full continuous
-window exists or while an installed device lacks data. Restart the window on
+Keep one shared in-memory ring of 3,601 one-second slots per engine, enough
+for 60 minutes and both endpoints. Each slot holds a monotonic timestamp,
+CPU utilization and up to eight keyed GPU readings with validity. Overwrite
+the oldest slot on wrap. Never allocate a ring per session or retain separate
+rings for departed devices. Keep only the duration and coverage start per
+session. At each 1 Hz tick scan the shared samples in the requested interval
+`(now - duration, now]` for exact maxima, including the latest sample. Never
+read disk or depend on `history.device_metrics`. Return unknown until a full
+continuous window exists or while an installed device lacks data. Restart the window on
 a gap over 3 s, engine restart, duration change or removal of that session's
 demand. Another session's history cannot shorten warm-up. After app start or
 return from hiding, any visible page counts toward the full interval.
@@ -4205,8 +4225,19 @@ to the client's monotonic clock at receipt. Never subtract timestamps from
 different clock domains. Record when the maxima window first meets both load limits.
 Set `FleetHostState.low_since` to the later of that time and `eligible_since`.
 Show elapsed time in the state cell, for example “low activity 22 min”.
-Once low, keep the badge through the margin. Exit immediately when current CPU
-or any GPU exceeds its limit plus the margin in percentage points. Clear on lost
+
+On every installed fleet sample, including a full frame after a dropped delta,
+compare the raw CPU and per-GPU **maxima** with their respective limits plus
+the margin in percentage points. Exit and clear `low_since` as soon as any
+maximum exceeds its exit limit. Equality keeps the badge. A missed 26% CPU
+sample followed by 12% still forces exit at the default 25% exit limit.
+Re-entry requires the strict entry test again.
+
+If a delta lacks its base, invalidate coverage until a complete frame arrives.
+If no fresh sample arrives for a full requested duration, expire the badge on
+a local monotonic deadline. Also discard the old badge before processing samples
+whose engine timestamps are at least one window apart. A spike could already
+have aged out. Evaluate the new complete window as a fresh entry. Clear on lost
 eligibility, stale data, ambiguous mapping or missing coverage, even without
 another sample. A missing provider means no badge.
 
