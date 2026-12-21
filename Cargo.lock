@@ -8157,6 +8157,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tl-status"
+version = "1.5.2"
+dependencies = [
+ "smallvec",
+ "tl-model",
+]
+
+[[package]]
 name = "tl-tray"
 version = "1.5.2"
 dependencies = [
@@ -8264,6 +8272,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "smallvec",
  "tl-model",
+ "tl-status",
  "tl-ui-base",
  "tl-ui-chart",
  "tl-ui-kit",

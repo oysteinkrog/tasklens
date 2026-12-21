@@ -596,7 +596,7 @@ impl StatusBar {
         if !force && !self.rules.due(snap.published_ns) {
             return;
         }
-        let reading = Reading::from_snapshot(&snap);
+        let reading = Reading::from_system(snap.published_ns, &snap.system, &snap.devices);
         let edges_before: SmallVec<[MachineState; 5]> = rules::EDGE_BOXES
             .iter()
             .map(|k| self.rules.box_state(*k))

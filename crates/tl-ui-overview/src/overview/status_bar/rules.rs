@@ -1,138 +1,34 @@
-//! The machine status rules of the status bar (UI-PRF-054, D-030): the five states with their
-//! thresholds and windows, the 10 s hold, the chip tones and the top process for the reason.
-//!
-//! [`Reading::from_snapshot`] takes what the rules need from one snapshot. [`StatusRules::step`]
-//! runs once per second of snapshot time: it tracks how long each rule has been true, picks the
-//! highest state whose window has passed, and holds a shown state for at least [`HOLD_S`]
-//! before it may drop. The same rules, limited to one box's device, give the Overview box state
-//! edges. Nothing here draws or formats text.
+//! Overview edges, process attribution and chips for the shared status rules.
 
 use std::sync::Arc;
 
+use crate::overview::layout::BoxKind;
 use smallvec::SmallVec;
 use tl_model::ids::DeviceIdx;
 use tl_model::process::{ProcFlags, ProcessRecord};
-use tl_model::snapshot::{ProcessSnapshot, Snapshot};
-use tl_model::system::Metric;
+use tl_model::snapshot::ProcessSnapshot;
+#[cfg(test)]
 use tl_model::time::TimeNs;
-
-use crate::overview::layout::BoxKind;
-use tl_ui_perf_core::core::sensors::cpu_hot_c;
-
-/// CPU, GPU, disk active time or network use above this percent gives `Busy`.
-pub const BUSY_PCT: f32 = 80.;
-/// How long a `Busy` rule must hold, s.
-pub const BUSY_FOR_S: u64 = 30;
-/// Memory PSI `some` avg10 at or above this percent gives `Pressure`.
-pub const PRESSURE_PSI_PCT: f32 = 5.;
-/// Swap-in above this many pages per second gives `Pressure`.
-pub const SWAP_IN_PPS: f32 = 500.;
-/// How long the swap-in rule must hold, s.
-pub const SWAP_IN_FOR_S: u64 = 10;
-/// How long a temperature at or above its threshold must hold for `Hot`, s.
-pub const HOT_FOR_S: u64 = 30;
-/// CPU above this percent gives `Saturated`.
-pub const SATURATED_CPU_PCT: f32 = 95.;
-/// How long the CPU `Saturated` rule must hold, s.
-pub const SATURATED_FOR_S: u64 = 60;
-/// Memory PSI `full` avg10 at or above this percent gives `Saturated`.
-pub const SATURATED_PSI_FULL_PCT: f32 = 2.;
-/// A shown state holds at least this long before it may drop, s.
-pub const HOLD_S: u64 = 10;
-/// A process sweep older than this is not running: the slowest refresh is 10 s.
-const SWEEP_FRESH_NS: u64 = 12 * NS;
-/// A step more than this after the last one follows a gap in the samples (the bar was hidden,
-/// the engine paused or the UI stalled). The device totals come at 1 Hz and a step can skip one
-/// that came a little early, so 2 s between steps is normal.
-pub const GAP_NS: u64 = 3 * NS;
+#[cfg(test)]
+use tl_status::cpu_hot_c;
+pub use tl_status::{
+    BUSY_FOR_S, BUSY_PCT, DiskReading, GAP_NS, GpuReading, HOLD_S, HOT_FOR_S, MachineState,
+    PRESSURE_PSI_PCT, Reading, Rule, SATURATED_CPU_PCT, SATURATED_FOR_S, SATURATED_PSI_FULL_PCT,
+    SWAP_IN_FOR_S, SWAP_IN_PPS, Source, Tone,
+};
 
 const NS: u64 = 1_000_000_000;
+/// A process sweep older than this is not running: the slowest refresh is 10 s.
+const SWEEP_FRESH_NS: u64 = 12 * NS;
 
-/// The machine states, lowest first. The highest true one wins.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-pub enum MachineState {
-    #[default]
-    Calm,
-    Busy,
-    Pressure,
-    Hot,
-    Saturated,
-}
-
-impl MachineState {
-    /// `status.warning` for Busy and Pressure, `status.danger` for Hot and Saturated.
-    pub fn tone(self) -> Tone {
-        match self {
-            Self::Calm => Tone::Neutral,
-            Self::Busy | Self::Pressure => Tone::Warning,
-            Self::Hot | Self::Saturated => Tone::Danger,
-        }
-    }
-}
-
-/// The colour of a chip, an edge or the pill.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-pub enum Tone {
-    #[default]
-    Neutral,
-    Warning,
-    Danger,
-}
-
-/// What a rule watches.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Source {
-    /// CPU total percent.
-    Cpu,
-    /// GPU utilization percent.
-    Gpu(DeviceIdx),
-    /// Disk active time percent.
-    Disk(DeviceIdx),
-    /// Network use: the busier direction as a percent of the link speed.
-    Net(DeviceIdx),
-    /// Memory PSI `some` avg10 percent.
-    MemPressure,
-    /// Memory PSI `full` avg10 percent.
-    MemStall,
-    /// Pages swapped in per second.
-    SwapIn,
-    CpuTemp,
-    GpuTemp(DeviceIdx),
-    CpuThrottle,
-    GpuThrottle(DeviceIdx),
-}
-
-impl Source {
-    /// The Overview box that shows this source's device.
-    pub fn box_kind(self) -> BoxKind {
-        match self {
-            Self::Cpu | Self::CpuTemp | Self::CpuThrottle => BoxKind::Cpu,
-            Self::MemPressure | Self::MemStall | Self::SwapIn => BoxKind::Memory,
-            Self::Gpu(_) | Self::GpuTemp(_) | Self::GpuThrottle(_) => BoxKind::Gpu,
-            Self::Disk(_) => BoxKind::Disk,
-            Self::Net(_) => BoxKind::Net,
-        }
-    }
-}
-
-/// One rule: the state it gives and what it watches.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Rule {
-    pub state: MachineState,
-    pub source: Source,
-}
-
-impl Rule {
-    /// How long the rule must be true before it counts, ns.
-    fn window_ns(self) -> u64 {
-        let s = match (self.state, self.source) {
-            (MachineState::Busy, _) => BUSY_FOR_S,
-            (MachineState::Pressure, Source::SwapIn) => SWAP_IN_FOR_S,
-            (MachineState::Hot, Source::CpuTemp | Source::GpuTemp(_)) => HOT_FOR_S,
-            (MachineState::Saturated, Source::Cpu) => SATURATED_FOR_S,
-            _ => 0,
-        };
-        s * NS
+/// The Overview box that shows this source's device.
+pub fn box_kind(source: Source) -> BoxKind {
+    match source {
+        Source::Cpu | Source::CpuTemp | Source::CpuThrottle => BoxKind::Cpu,
+        Source::MemPressure | Source::MemStall | Source::SwapIn => BoxKind::Memory,
+        Source::Gpu(_) | Source::GpuTemp(_) | Source::GpuThrottle(_) => BoxKind::Gpu,
+        Source::Disk(_) => BoxKind::Disk,
+        Source::Net(_) => BoxKind::Net,
     }
 }
 
@@ -148,188 +44,6 @@ pub struct Reason {
     pub process: Option<Arc<str>>,
 }
 
-/// One GPU's values.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GpuReading {
-    pub idx: DeviceIdx,
-    pub util_pct: Option<f32>,
-    pub temp_c: Option<f32>,
-    /// The device catalog's `hot_c` (ADR-016).
-    pub hot_c: Option<f32>,
-    pub throttling: bool,
-}
-
-/// One disk's values.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DiskReading {
-    pub idx: DeviceIdx,
-    pub active_pct: Option<f32>,
-    pub temp_c: Option<f32>,
-    pub hot_c: Option<f32>,
-}
-
-/// What the rules and chips read from one snapshot. `None` is a value that is not valid now.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Reading {
-    /// CLOCK_BOOTTIME of the snapshot, ns. Also the uptime.
-    pub t_ns: TimeNs,
-    pub cpu_pct: Option<f32>,
-    pub cpu_temp_c: Option<f32>,
-    pub cpu_hot_c: Option<f32>,
-    pub cpu_throttling: bool,
-    pub gpus: SmallVec<[GpuReading; 2]>,
-    pub disks: SmallVec<[DiskReading; 4]>,
-    /// Per adapter with a link speed: the busier direction as a percent of it.
-    pub nets: SmallVec<[(DeviceIdx, f32); 4]>,
-    pub psi_some_pct: Option<f32>,
-    pub psi_full_pct: Option<f32>,
-    pub swap_in_pps: Option<f32>,
-    pub load1: Option<f32>,
-    pub logical_cpus: u32,
-}
-
-fn valid(m: Metric<f32>) -> Option<f32> {
-    (m.validity.is_valid() && m.value.is_finite()).then_some(m.value)
-}
-
-fn flag(m: Metric<bool>) -> bool {
-    m.validity.is_valid() && m.value
-}
-
-impl Reading {
-    pub fn from_snapshot(snap: &Snapshot) -> Self {
-        let sys = &snap.system;
-        let hot = |idx: DeviceIdx| snap.devices.get(idx).and_then(|e| e.hot_c);
-        let gpus = sys
-            .gpus
-            .iter()
-            .map(|(idx, g)| GpuReading {
-                idx: *idx,
-                util_pct: valid(g.util_pct),
-                temp_c: valid(g.temp_c),
-                hot_c: hot(*idx),
-                throttling: flag(g.throttling),
-            })
-            .collect();
-        let disks = sys
-            .disks
-            .iter()
-            .map(|(idx, d)| DiskReading {
-                idx: *idx,
-                active_pct: valid(d.active_pct),
-                temp_c: valid(d.temp_c),
-                hot_c: hot(*idx),
-            })
-            .collect();
-        let nets = sys
-            .nets
-            .iter()
-            .filter_map(|(idx, n)| {
-                let speed = n.link_speed_mbps;
-                if !speed.validity.is_valid() || speed.value == 0 {
-                    return None;
-                }
-                let rate = |m: Metric<f64>| if m.validity.is_valid() { m.value } else { 0. };
-                let busier = rate(n.rx_bps).max(rate(n.tx_bps));
-                let pct = busier * 8. / (f64::from(speed.value) * 1e6) * 100.;
-                pct.is_finite().then_some((*idx, pct as f32))
-            })
-            .collect();
-        let load = sys.cpu.load_avg;
-        Self {
-            t_ns: snap.published_ns,
-            cpu_pct: valid(sys.cpu.util_pct),
-            cpu_temp_c: valid(sys.cpu.temp_c),
-            cpu_hot_c: cpu_hot_c(&snap.devices),
-            cpu_throttling: flag(sys.cpu.throttling),
-            gpus,
-            disks,
-            nets,
-            psi_some_pct: valid(sys.memory.psi_some_pct),
-            psi_full_pct: valid(sys.memory.psi_full_pct),
-            swap_in_pps: valid(sys.memory.swap_in_pps),
-            load1: (load.validity.is_valid() && load.value[0].is_finite()).then_some(load.value[0]),
-            logical_cpus: sys.cpu_topology.online.count(),
-        }
-    }
-
-    /// Every rule that is true now, with its value, in a fixed order.
-    fn true_rules(&self, out: &mut SmallVec<[(Rule, f32); 16]>) {
-        use MachineState::{Busy, Hot, Pressure, Saturated};
-        let mut push = |state, source, value| out.push((Rule { state, source }, value));
-        if let Some(v) = self.cpu_pct {
-            if v > SATURATED_CPU_PCT {
-                push(Saturated, Source::Cpu, v);
-            }
-            if v > BUSY_PCT {
-                push(Busy, Source::Cpu, v);
-            }
-        }
-        if let Some(v) = self.psi_full_pct.filter(|v| *v >= SATURATED_PSI_FULL_PCT) {
-            push(Saturated, Source::MemStall, v);
-        }
-        if let (Some(t), Some(hot)) = (self.cpu_temp_c, self.cpu_hot_c)
-            && t >= hot
-        {
-            push(Hot, Source::CpuTemp, t);
-        }
-        if self.cpu_throttling {
-            push(Hot, Source::CpuThrottle, f32::NAN);
-        }
-        for g in &self.gpus {
-            if let (Some(t), Some(hot)) = (g.temp_c, g.hot_c)
-                && t >= hot
-            {
-                push(Hot, Source::GpuTemp(g.idx), t);
-            }
-            if g.throttling {
-                push(Hot, Source::GpuThrottle(g.idx), f32::NAN);
-            }
-            if let Some(v) = g.util_pct.filter(|v| *v > BUSY_PCT) {
-                push(Busy, Source::Gpu(g.idx), v);
-            }
-        }
-        if let Some(v) = self.psi_some_pct.filter(|v| *v >= PRESSURE_PSI_PCT) {
-            push(Pressure, Source::MemPressure, v);
-        }
-        if let Some(v) = self.swap_in_pps.filter(|v| *v > SWAP_IN_PPS) {
-            push(Pressure, Source::SwapIn, v);
-        }
-        for d in &self.disks {
-            if let Some(v) = d.active_pct.filter(|v| *v > BUSY_PCT) {
-                push(Busy, Source::Disk(d.idx), v);
-            }
-        }
-        for &(idx, v) in &self.nets {
-            if v > BUSY_PCT {
-                push(Busy, Source::Net(idx), v);
-            }
-        }
-    }
-}
-
-/// A shown state and when it was entered.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Held {
-    state: MachineState,
-    since_ns: TimeNs,
-    reason: Option<Reason>,
-}
-
-impl Held {
-    /// Rises at once; drops only after the state was shown [`HOLD_S`].
-    fn step(&mut self, raw: MachineState, reason: Option<Reason>, now: TimeNs) {
-        let drop_ok = now.saturating_sub(self.since_ns) >= HOLD_S * NS;
-        if raw > self.state || (raw < self.state && drop_ok) {
-            self.state = raw;
-            self.since_ns = now;
-            self.reason = reason;
-        } else if raw == self.state {
-            self.reason = reason;
-        }
-    }
-}
-
 /// The box kinds that get a state edge, in [`StatusRules::boxes`] order.
 pub const EDGE_BOXES: [BoxKind; 5] = [
     BoxKind::Cpu,
@@ -339,85 +53,65 @@ pub const EDGE_BOXES: [BoxKind; 5] = [
     BoxKind::Net,
 ];
 
-/// The rule tracker. One per status bar.
 #[derive(Debug, Default)]
 pub struct StatusRules {
-    /// Each true rule and when it became true.
-    since: SmallVec<[(Rule, TimeNs); 16]>,
-    shown: Held,
-    /// Per box in [`EDGE_BOXES`] order.
-    boxes: [Held; 5],
-    last_ns: Option<TimeNs>,
+    rules: tl_status::StatusRules,
+    boxes: [tl_status::Held; 5],
+    reason: Option<Reason>,
 }
 
 impl StatusRules {
-    /// Whether `t_ns` is at least a second after the last step (or the first, or after the clock
-    /// went back).
-    pub fn due(&self, t_ns: TimeNs) -> bool {
-        self.last_ns
-            .is_none_or(|last| t_ns < last || t_ns - last >= NS)
+    pub fn due(&self, t_ns: tl_model::time::TimeNs) -> bool {
+        self.rules.due(t_ns)
     }
 
     /// One evaluation. `processes` names the top process while a sweep runs. Returns whether
     /// the shown state, its reason or a box state changed.
     pub fn step(&mut self, r: &Reading, processes: Option<&ProcessSnapshot>) -> bool {
-        let now = r.t_ns;
-        if self.last_ns.is_some_and(|last| now < last) {
-            // A new engine session: start over.
-            *self = Self::default();
+        let before = (
+            self.rules.shown().clone(),
+            self.boxes.clone(),
+            self.reason.clone(),
+        );
+        let result = self.rules.step(r);
+        if result.first {
+            self.boxes = Default::default();
         }
-        if self.last_ns.is_none() {
-            self.shown.since_ns = now;
-            for b in &mut self.boxes {
-                b.since_ns = now;
-            }
-        }
-        if self.last_ns.is_some_and(|last| now - last > GAP_NS) {
-            // Nothing was seen in the gap, so it does not count toward a window: each rule
-            // that is still true starts its window again now.
-            self.since.clear();
-        }
-        self.last_ns = Some(now);
-        let mut truths = SmallVec::new();
-        r.true_rules(&mut truths);
-        self.since
-            .retain(|(rule, _)| truths.iter().any(|(t, _)| t == rule));
-        for (rule, _) in &truths {
-            if !self.since.iter().any(|(r, _)| r == rule) {
-                self.since.push((*rule, now));
-            }
-        }
-        // Rules whose window has passed, with value and how long they held.
-        let active: SmallVec<[(Rule, f32, u64); 16]> = truths
-            .iter()
-            .filter_map(|&(rule, value)| {
-                let since = self.since.iter().find(|(r, _)| *r == rule)?.1;
-                let held = now - since;
-                (held >= rule.window_ns()).then_some((rule, value, held))
-            })
-            .collect();
-        let sweep = processes.filter(|p| {
-            p.header.validity.is_valid()
-                && !p.records.is_empty()
-                && now.saturating_sub(p.header.observed_end) <= SWEEP_FRESH_NS
-        });
-        let before = (self.shown.clone(), self.boxes.clone());
-        let (raw, reason) = pick(&active, |_| true, sweep);
-        self.shown.step(raw, reason, now);
         for (held, kind) in self.boxes.iter_mut().zip(EDGE_BOXES) {
-            let (raw, reason) = pick(&active, |s| s.box_kind() == kind, None);
-            held.step(raw, reason, now);
+            held.step(&result.active, |s| box_kind(s) == kind, r.t_ns);
         }
-        before != (self.shown.clone(), self.boxes.clone())
+        if result.refreshed {
+            self.reason = self.rules.shown().reason().map(|reason| {
+                let process = processes
+                    .filter(|p| {
+                        p.header.validity.is_valid()
+                            && !p.records.is_empty()
+                            && r.t_ns.saturating_sub(p.header.observed_end) <= SWEEP_FRESH_NS
+                    })
+                    .and_then(|p| top_process(&p.records, reason.rule.source))
+                    .map(|r| Arc::clone(&r.meta.name));
+                Reason {
+                    rule: reason.rule,
+                    value: reason.value,
+                    for_ns: reason.for_ns,
+                    process,
+                }
+            });
+        }
+        // The old classifier compared against a fresh Calm state on a new clock.
+        if result.first {
+            return self.state() != MachineState::Calm;
+        }
+        before.0 != *self.rules.shown() || before.1 != self.boxes || before.2 != self.reason
     }
 
     pub fn state(&self) -> MachineState {
-        self.shown.state
+        self.rules.shown().state()
     }
 
     /// `None` while Calm.
     pub fn reason(&self) -> Option<&Reason> {
-        self.shown.reason.as_ref()
+        self.reason.as_ref()
     }
 
     /// The state of `kind`'s device, for its edge. `TopProcs` is always Calm.
@@ -425,38 +119,8 @@ impl StatusRules {
         EDGE_BOXES
             .iter()
             .position(|k| *k == kind)
-            .map_or(MachineState::Calm, |i| self.boxes[i].state)
+            .map_or(MachineState::Calm, |i| self.boxes[i].state())
     }
-}
-
-/// The highest state among the active rules `keep` accepts, and the reason: the rule of that
-/// state with the highest value (a throttling flag last).
-fn pick(
-    active: &[(Rule, f32, u64)],
-    keep: impl Fn(Source) -> bool,
-    sweep: Option<&ProcessSnapshot>,
-) -> (MachineState, Option<Reason>) {
-    let kept = || active.iter().filter(|(r, _, _)| keep(r.source));
-    let Some(state) = kept().map(|(r, _, _)| r.state).max() else {
-        return (MachineState::Calm, None);
-    };
-    let rank = |v: f32| if v.is_nan() { f32::NEG_INFINITY } else { v };
-    let best =
-        kept()
-            .filter(|(r, _, _)| r.state == state)
-            .fold(None::<&(Rule, f32, u64)>, |best, cur| match best {
-                Some(b) if rank(b.1) >= rank(cur.1) => Some(b),
-                _ => Some(cur),
-            });
-    let reason = best.map(|&(rule, value, for_ns)| Reason {
-        rule,
-        value,
-        for_ns,
-        process: sweep
-            .and_then(|p| top_process(&p.records, rule.source))
-            .map(|r| Arc::clone(&r.meta.name)),
-    });
-    (state, reason)
 }
 
 /// The live process that uses most of `source`'s resource, `None` when none uses any.
@@ -581,6 +245,9 @@ pub fn chips(r: &Reading, out: &mut SmallVec<[Chip; 8]>) {
         out.push(temp_chip(ChipKind::DiskTemp(d.idx), t, d.hot_c));
     }
 }
+
+#[cfg(test)]
+mod legacy;
 
 #[cfg(test)]
 mod tests {
@@ -976,5 +643,68 @@ mod tests {
             cpu_hot_c(&catalog(vec![sensor(1, "nvme", "x", Some(1.))])),
             None
         );
+    }
+
+    #[test]
+    fn matches_original_classifier_on_every_step() {
+        let mut old = legacy::StatusRules::default();
+        let mut new = StatusRules::default();
+        let reason = |r: &Reason| (r.rule, r.value.to_bits(), r.for_ns, r.process.clone());
+        let mut compare = |r: Reading, procs: Option<&ProcessSnapshot>| {
+            let t = r.t_ns;
+            assert_eq!(old.due(t), new.due(t), "due at {t}");
+            assert_eq!(old.step(&r, procs), new.step(&r, procs), "change at {t}");
+            assert_eq!(old.state(), new.state(), "state at {t}");
+            assert_eq!(
+                old.reason().map(reason),
+                new.reason().map(reason),
+                "reason at {t}"
+            );
+            for kind in EDGE_BOXES {
+                assert_eq!(old.box_state(kind), new.box_state(kind), "{kind:?} at {t}");
+            }
+        };
+        let procs = sweep(
+            30 * NS,
+            vec![record(1, "cpu", 95., 1.), record(2, "gpu", 1., 95.)],
+        );
+        for t in 0..=85 {
+            let mut r = calm(t);
+            if t <= 65 {
+                r.cpu_pct = Some(96.);
+                r.gpus[0].util_pct = Some(96.);
+                r.gpus[0].temp_c = Some(90.);
+                r.cpu_temp_c = Some(90.);
+                r.cpu_hot_c = Some(90.);
+                r.disks.push(DiskReading {
+                    idx: DeviceIdx(3),
+                    active_pct: Some(99.),
+                    temp_c: None,
+                    hot_c: None,
+                });
+                r.nets.push((DeviceIdx(4), 98.));
+                r.swap_in_pps = Some(501.);
+            }
+            if t == 61 || t == 80 {
+                r.psi_full_pct = Some(2.);
+            }
+            if t == 25 {
+                r.psi_some_pct = Some(5.);
+            }
+            compare(r, (t >= 30).then_some(&procs));
+        }
+        // Clock reset, equal timestamps, a held throttle with a missing sweep,
+        // then gaps on both sides of the reset threshold.
+        compare(calm(5), None);
+        for t in (5..=36).chain(39..=42).chain(46..=110) {
+            let mut r = calm(t);
+            r.cpu_throttling = t == 5;
+            r.gpus[0].throttling = t == 16;
+            r.cpu_pct = Some(if t < 10 { 95. } else { 96. });
+            r.gpus[0].util_pct = Some(80.);
+            r.swap_in_pps = Some(500.);
+            let fresh = sweep(t * NS, vec![record(3, "worker", 55., 44.)]);
+            compare(r, (t == 5 || t == 16 || t == 76).then_some(&fresh));
+        }
     }
 }

@@ -1,10 +1,8 @@
-//! Sensor lookups that the Fan page, the status bar rules and the widgets share: the fan's
-//! default temperature sensor, a sensor's catalog device and the CPU temperature's `hot_c`
-//! (PERF-077). Moved from `sensors.rs` and `status_bar/rules.rs` (tasklens-zljr5.22).
+//! Fan sensor lookups (PERF-077).
 
 use std::sync::Arc;
 
-use tl_model::devices::{DeviceCatalog, DeviceIdentity};
+use tl_model::devices::DeviceIdentity;
 use tl_model::ids::DeviceIdx;
 use tl_model::snapshot::Snapshot;
 
@@ -47,29 +45,4 @@ pub fn sensor_device(snap: &Snapshot, sensor: &str) -> Option<DeviceIdx> {
                 .is_some_and(|k| k == sensor)
         })
         .map(|e| e.idx)
-}
-
-/// The hwmon chips the engine reads the CPU temperature from, in its order (tl-collect
-/// `CPU_TEMP_CHIPS`), and the labels it prefers on them.
-const CPU_TEMP_CHIPS: [&str; 4] = ["k10temp", "zenpower", "coretemp", "cpu_thermal"];
-const CPU_TEMP_LABELS: [&str; 2] = ["Tctl", "Package id 0"];
-
-/// The CPU temperature's `hot_c`: the sensor the engine reads `CpuTotals.temp_c` from, the
-/// first CPU chip in the engine's order, the `Tctl` or `Package id 0` input on it, else its
-/// first input.
-pub fn cpu_hot_c(devices: &DeviceCatalog) -> Option<f32> {
-    let sensors = || {
-        devices.entries.iter().filter_map(|e| match &e.identity {
-            DeviceIdentity::Sensor { chip, label } if e.present => Some((chip, label, e.hot_c)),
-            _ => None,
-        })
-    };
-    let chip = CPU_TEMP_CHIPS
-        .iter()
-        .find(|wanted| sensors().any(|(chip, _, _)| &**chip == **wanted))?;
-    let on_chip = || sensors().filter(|(c, _, _)| &***c == *chip);
-    on_chip()
-        .find(|(_, label, _)| CPU_TEMP_LABELS.contains(&&***label))
-        .or_else(|| on_chip().next())
-        .and_then(|(_, _, hot)| hot)
 }

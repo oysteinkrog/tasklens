@@ -39,12 +39,12 @@ use tl_ui_settings::layout_pages::{
 use tl_ui_settings::settings::OverviewRange;
 
 use crate::overview::range::{Figures, figures, figures_minus};
+use tl_status::cpu_hot_c;
 use tl_ui_chart::chart::labels::{NetFormat, format_value};
 use tl_ui_chart::chart::{ValueFormat, YScale};
 use tl_ui_perf_core::core::core_clocks::ClockScale;
 use tl_ui_perf_core::core::gpu::gpu_totals;
 use tl_ui_perf_core::core::scales::throughput_scale;
-use tl_ui_perf_core::core::sensors::cpu_hot_c;
 
 /// The unit a metric's values are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
