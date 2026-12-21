@@ -212,14 +212,17 @@ Check each entry in light and dark themes on a private display.
   | Low activity | Full badge rule in UI-FLT-006 |
   | Free RAM | Available RAM at least 8 GiB by default |
   | Free VRAM | At least 4 GiB free by default on any one dedicated GPU |
-  | No running workload | Fresh unit coverage `Known(0)` only |
+  | No running workload | Only `Known(0)` with a unit sample less than 10 s old |
   | Trouble only | Any trouble in UI-FLT-005 |
 
 - **States**: Keep membership until the raw value stays across an ordinary boundary for 10 s in either direction. Cancel a pending change on reversal. Trouble changes bypass this delay. A newly troubled host unfolds immediately. Other filters can still hide it until a strip reveal.
 - **Interaction**: Set the RAM and VRAM minima independently. Check each GPU separately, including devices other than the VRAM winner. Never sum free VRAM across devices.
 - **Data binding**: Consume raw values and freshness events. Current-load filters need no jobd eligibility. A visible filter that needs jobd keeps its subscription even with the panel hidden.
 - **Build**: Commit once at the monotonic deadline even without another sample. Keep the cached hosts. Update the list only for committed changes.
+  - Expire unit coverage at 10 s (two 5 s collection intervals). At receipt, subtract the unit sample time from the fleet sample time on the same engine clock. Set a client monotonic deadline for the remaining time. Expire immediately if the sample is already 10 s old. Repeated frames with the same unit timestamp never extend the deadline.
+  - At expiry mark coverage `Unknown` and emit a freshness event even if all frames stop. “No running workload” stops matching. Cancel pending entry and start the ordinary 10 s removal delay for a visible match. A fresh `Known(0)` during that delay cancels removal.
 - **Tests**: Exercise every filter, equality at both minima and 2 GPUs with 2 GiB free each. Alternate 15 hosts around an edge for 60 samples. Expect zero membership changes or new host entities after setup. Cross within a rounding bucket and hold for 10 s without another sample. Expect one change.
+  - Start with a matching row and a new `Known(0)` at 0 s. Stop unit updates. Check fresh at 9 s, unknown at 10 s and exactly one removal at 20 s. Repeat with 1 Hz frames carrying the same unit timestamp, then with no frames. In another run restore fresh `Known(0)` at 15 s and check the row stays.
 - **Phase**: E34 v1.
 
 ### UI-FLT-015 Folded calm rows
@@ -274,16 +277,17 @@ Check each entry in light and dark themes on a private display.
 - **Where**: Below the table in Overview and Capacity.
 - **Anatomy**:
   - Running shows each host's active unit count, names and elapsed times. Use jobd names for matched attempts. Label duplicates and unmatched attempts. Show up to 8 units per host and the omitted count.
-  - Waiting shows name, project, requested cores, RAM and GPU resources, wait time and the clipped `reason_short`. Show reason age from `reason_at` when known. Show `fits` as “starting”. Use the schema caps of 200 requests including starting and 200 running attempts. Show “N more” from `cut.waiting` and `cut.running`.
+  - Waiting shows name, project, requested cores, RAM and GPU resources, wait time and the clipped, redacted `reason_short`. Show reason age from `reason_at` when known. Show `fits` as “starting”. Use the schema caps of 200 requests including starting and 200 running attempts. Show “N more” from `cut.waiting` and `cut.running`.
   - Label scope, for example “Build queue (global), 7 waiting. 6 of 12 workers shown here”. Use snapshot `scope`, visible mapped workers and `workers_total`. Filtering hosts changes only the visible count.
-- **States**: Without jobd show running units alone. Distinguish unavailable and empty as in UI-FLT-018. Only fresh `Known(0)` means no running workload. `Known(n)` counts matches before truncation. An inaccessible manager or failed listing gives `Unknown`. Provider data cannot turn unknown coverage into idle.
-- **Interaction**: Show the full `reason_short` in the tooltip with paths replaced by `<path>`. Only jobd schedules work. Never compute fit, offer a fit badge, cancel or move jobs.
+- **States**: Without jobd show running units alone. Distinguish unavailable and empty as in UI-FLT-018. Only fresh `Known(0)` means no running workload. Show unknown when unit coverage expires (UI-FLT-014). `Known(n)` counts matches before truncation. An inaccessible manager or failed listing gives `Unknown`. Provider data cannot turn unknown coverage into idle.
+- **Interaction**: Replace paths in `reason_short` with `<path>` at parse time, before clipping. Clip the redacted value for the row and show that same value in full in the tooltip. Only jobd schedules work. Never compute fit, offer a fit badge, cancel or move jobs.
 - **Data binding**: Use the totals and oldest wait from UI-FLT-018. Map `(source_id, worker_id)` to one stable host ID through `[[fleet.worker_map]]`. Reject duplicate keys and multiple claims on one host. Leave unmapped workers unmapped. Match attempts by source, mapped host and attempt ID, including remote attempts with null unit. Never guess from display names.
 - **Build**:
   - Accept up to 4 exact slice and unit-glob pairs in `[[fleet.workload_units]]`. Limit each string to 64 UTF-8 bytes. Reject invalid names, globs and limits. Default to `builds.slice` with `job-*.service`. Match only within the paired slice. Refresh one shared user-manager collection every 5 s. Filter the union per session and count each unit once.
   - Order newest active start first, then unit name. Send sample time, coverage, total, slice, active-since and names cut at a UTF-8 boundary within 64 bytes. Include CPU time only if one `cpu.stat` read per listed unit suffices.
   - Allow only schema fields, including in tooltips. Allow job, session and project names as internal IDs. Discard `reason_text` at parse time. Exclude job argv, working directory and environment throughout.
 - **Tests**: Use both [fixtures](../../crates/tl-queue/tests/fixtures/). The truncated snapshot shows 207 waiting and 23 starting with 200 listed and 30 more. Check 2 remote attempts on one worker, duplicates, unmatched attempts, unmapped workers, no provider and unavailable data. Verify the fake credential and private path never reach model, text or tooltips.
+  - Put a private path at the start of a long `reason_short` so it crosses the clipping point. Check that the row and tooltip both start with `<path>` and neither shows any part of the path. Only the row should clip the remaining text.
 - **Phase**: E34 v1.
 
 ### UI-FLT-020 Host tab state dot and micro bars
