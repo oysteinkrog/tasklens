@@ -261,11 +261,14 @@ pub struct GlobalDemand(pub Entity<DemandAggregator>);
 impl Global for GlobalDemand {}
 
 /// Field-wise merge: bools OR, `cpu` maximum, column sets union, lists deduplicated in
-/// first-seen order and capped (ADR-008). With no visible part every periodic source is off and
-/// only `recording` is kept.
+/// first-seen order and capped (ADR-008). The host strip supplies one fleet request.
+/// Keep it and recording even without a visible page.
 fn merge<'a>(parts: impl Iterator<Item = &'a Demand> + Clone) -> Demand {
     let mut m = Demand::default();
     for p in parts.clone() {
+        if m.fleet.is_none() {
+            m.fleet = p.fleet.clone();
+        }
         m.any_surface_visible |= p.any_surface_visible || p.tray.icons_shown;
         if cpu_rank(p.cpu) > cpu_rank(m.cpu) {
             m.cpu = p.cpu;
@@ -302,6 +305,7 @@ fn merge<'a>(parts: impl Iterator<Item = &'a Demand> + Clone) -> Demand {
     }
     if !m.any_surface_visible {
         return Demand {
+            fleet: m.fleet,
             recording: m.recording,
             ..Demand::default()
         };
@@ -539,5 +543,31 @@ mod tests {
             &m.remote_host_cookies[..],
             &(0..5000).collect::<Vec<u64>>()[..]
         );
+    }
+
+    #[test]
+    fn fleet_does_not_make_a_page_visible() {
+        let fleet = Demand {
+            fleet: Some(Default::default()),
+            ..Default::default()
+        };
+        assert_eq!(merge([&fleet].into_iter()), fleet);
+        let mut other = Demand {
+            recording: true,
+            ..Default::default()
+        };
+        for i in 0..3 {
+            if i == 1 {
+                other.tray.icons_shown = true;
+                other.tray.cpu = true;
+            }
+            if i == 2 {
+                other.process_table = true;
+                other.any_surface_visible = true;
+            }
+            let mut expected = merge([&other].into_iter());
+            expected.fleet = fleet.fleet.clone();
+            assert_eq!(merge([&other, &fleet].into_iter()), expected);
+        }
     }
 }

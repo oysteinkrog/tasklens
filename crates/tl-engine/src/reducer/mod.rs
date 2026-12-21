@@ -11,6 +11,7 @@
 pub mod app_detail;
 pub mod apply;
 pub mod devices;
+pub mod fleet;
 pub mod gpu_groups;
 pub mod health;
 pub mod mem_groups;
@@ -176,6 +177,7 @@ pub struct AdmissionView<'a> {
 }
 
 pub struct Reducer {
+    fleet: fleet::Fleet,
     pub epoch: u32,
     pub boot_id: BootId,
     pub sequence: u64,
@@ -269,6 +271,7 @@ impl Reducer {
             ..(*empty.windows).clone()
         };
         Reducer {
+            fleet: fleet::Fleet::default(),
             epoch,
             boot_id,
             sequence: 0,
@@ -383,7 +386,11 @@ impl Reducer {
             self.rebuild_stale_tables(&settings);
             tracing::debug!(target: "tasklens::engine", applied, "reducer publish");
             // No await between the store and the wake (ADR-005).
-            let next = self.build_snapshot();
+            let mut next = self.build_snapshot();
+            self.fleet.publish(
+                &mut next,
+                self.clients.iter().any(|s| s.demand.fleet.is_some()),
+            );
             if let Some(sink) = self.metric_sink.as_mut() {
                 sink.on_snapshot(&next);
             }
@@ -391,6 +398,12 @@ impl Reducer {
             // After the publish, which closes the sessions whose link is gone (ADR-018).
             if let Some(sink) = self.history_cmd.as_mut() {
                 sink.set_sessions(self.clients.iter().map(ClientSession::id));
+            }
+            let local = self.clients.local();
+            if local.demand.fleet.is_some() {
+                next = local.snapshot(next);
+            } else {
+                next.fleet = None;
             }
             publisher.publish(next);
         }

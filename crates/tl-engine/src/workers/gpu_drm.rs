@@ -30,8 +30,8 @@ use tl_collect::gpu_drm::intel::{
     IntelDriver, IntelSample, fdinfo_memory, i915_engine_name, read_intel,
 };
 use tl_collect::gpu_drm::{
-    AmdSample, AmdTemp, DrmCard, FdinfoScan, PcieLink, discover_cards, engine_busy,
-    engine_busy_cycles, main_temp, read_amd, read_pcie_link, scan,
+    AmdSample, AmdTemp, DrmCard, FdinfoScan, PcieLink, engine_busy, engine_busy_cycles, main_temp,
+    read_amd, read_pcie_link, scan, scan_cards,
 };
 use tl_collect::parse::udev::{UdevProps, pci_entry, read_udev_props};
 use tl_collect::sanitize::sanitize_text;
@@ -299,6 +299,8 @@ pub struct GpuDrmSource {
     pending_extra: VecDeque<SourceUpdate>,
     /// `wants_processes` of the demand `period` saw last.
     processes: Cell<bool>,
+    fleet: Cell<bool>,
+    fleet_scan: Cell<bool>,
     /// `Demand.device_history` of the demand `period` saw last.
     history: Cell<bool>,
     /// When device history alone gets process rows.
@@ -319,6 +321,8 @@ impl GpuDrmSource {
             cur_scan: FdinfoScan::default(),
             pending_extra: VecDeque::new(),
             processes: Cell::new(false),
+            fleet: Cell::new(false),
+            fleet_scan: Cell::new(false),
             history: Cell::new(false),
             history_rows: HistoryRows::default(),
             vram: Vec::new(),
@@ -333,7 +337,7 @@ impl GpuDrmSource {
     /// `sample()` is `self.sample_at(Clock::now())`; tests call this with an injected clock.
     pub fn sample_at(mut self, clock: Clock) -> (Self, SourceUpdate) {
         let t_ns = clock.boot_ns;
-        if self.enum_clock.due(t_ns) {
+        if self.fleet_scan.take() || self.enum_clock.due(t_ns) {
             self.enumerate(t_ns);
         }
         if self.cards.is_empty() {
@@ -434,7 +438,13 @@ impl GpuDrmSource {
     /// Re-reads the card list. When the `amdgpu`, `i915` and `xe` set changed, queues `Devices`
     /// and `GpuInfo`.
     fn enumerate(&mut self, t_ns: u64) {
-        let (cards, state): (Vec<DrmCard>, Vec<CardState>) = discover_cards(&self.root.sys)
+        let (found, complete) = scan_cards(&self.root.sys);
+        if self.fleet.get() {
+            self.pending_extra.push_back(SourceUpdate::GpuInventory(
+                complete.then_some(found.len() as u32),
+            ));
+        }
+        let (cards, state): (Vec<DrmCard>, Vec<CardState>) = found
             .into_iter()
             .filter_map(|c| {
                 let state = CardState::new(&self.root, &c)?;
@@ -504,6 +514,9 @@ impl Source for GpuDrmSource {
     }
 
     fn period(&self, d: &Demand, s: &EngineSettings) -> Option<Duration> {
+        if !self.fleet.replace(d.fleet.is_some()) && d.fleet.is_some() {
+            self.fleet_scan.set(true);
+        }
         self.processes.set(wants_processes(d));
         self.history.set(d.device_history);
         gpu_period(d, s)

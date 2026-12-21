@@ -1213,10 +1213,15 @@ impl ClientSession {
     /// and gpus flags; "own" is a scan, handle search or eject of the session's own that it
     /// still shows.
     ///
+    /// Fleet alone carries only the summary and frame header (ADR-022). Tray graphs and
+    /// recording keep their own gates. Neither makes fleet a window. A shown page or the
+    /// legacy visible CPU total request still opens the window gates.
+    ///
     /// | Part | Gate |
     /// |---|---|
     /// | `sequence`, `epoch`, `boot_id`, `published_ns` | always (frame header) |
-    /// | `system` | always: it holds the title bar value, all a host that is not shown asks for |
+    /// | `fleet` | this session requests fleet |
+    /// | `system`, `host_settings` | every session except fleet only |
     /// | `series`, `health` | a window or tray graphs |
     /// | `devices` | a window, tray graphs or own (`device_details` names its disks by index) |
     /// | `processes` | a window, `graph_targets` or the `table` gate (table rows index into it) |
@@ -1230,7 +1235,7 @@ impl ClientSession {
     /// | `details` | `details`, `affinity_targets` or own |
     /// | `device_details` | a window or own |
     /// | `device_history` | a window or `device_history_range` |
-    /// | `history` | always: only the answers to the session's own history queries |
+    /// | `history` | except fleet only: only the answers to the session's own history queries |
     ///
     /// The reducer rebuilds a table built from older processes before the publish
     /// (`ClientSessions::stale_tables`), so the first snapshot that carries the table again
@@ -1238,6 +1243,16 @@ impl ClientSession {
     pub fn snapshot(&self, base: Snapshot) -> Snapshot {
         let d = &self.demand;
         let e = &self.empty;
+        if fleet_only(d) {
+            return Snapshot {
+                sequence: base.sequence,
+                epoch: base.epoch,
+                boot_id: base.boot_id,
+                published_ns: base.published_ns,
+                fleet: base.fleet,
+                ..e.clone()
+            };
+        }
         let window = window_visible(d);
         let tray = d.tray.cpu || d.tray.memory || d.tray.disks || d.tray.nets || d.tray.gpus;
         let targets = !d.graph_targets.is_empty();
@@ -1247,6 +1262,7 @@ impl ClientSession {
             d.services || d.service_cgroup_stats || !d.unit_details.is_empty() || d.process_table;
         let details = !d.details.is_empty() || !d.affinity_targets.is_empty() || own;
         Snapshot {
+            fleet: base.fleet.filter(|_| d.fleet.is_some()),
             series: gate(window || tray, base.series, &e.series),
             devices: gate(window || tray || own, base.devices, &e.devices),
             health: gate(window || tray, base.health, &e.health),
@@ -1290,19 +1306,31 @@ fn gate<T>(on: bool, part: Arc<T>, empty: &Arc<T>) -> Arc<T> {
     if on { part } else { Arc::clone(empty) }
 }
 
-/// A window surface is visible. The UI's merge counts shown tray icons as a visible surface
-/// too (tl-ui `DemandAggregator`), so a demand whose only visible surface is the tray, one that
-/// asks for nothing but the tray, graph targets, recording and device history, is not a window.
+/// Fleet and the tray can be visible without a window. Ignore their contributions and
+/// the background requests when testing for a page. Legacy tabs ask for a visible CPU
+/// total, which still counts as a window (ADR-022).
 fn window_visible(d: &Demand) -> bool {
-    let tray_only = Demand {
-        any_surface_visible: true,
+    d.any_surface_visible && (!(d.tray.icons_shown || d.fleet.is_some()) || !background_only(d))
+}
+
+fn background_only(d: &Demand) -> bool {
+    *d == Demand {
+        any_surface_visible: d.any_surface_visible,
+        fleet: d.fleet.clone(),
         tray: d.tray,
         graph_targets: Arc::clone(&d.graph_targets),
         recording: d.recording,
         device_history: d.device_history,
         ..Demand::default()
-    };
-    d.any_surface_visible && !(d.tray.icons_shown && *d == tray_only)
+    }
+}
+
+pub(crate) fn fleet_only(d: &Demand) -> bool {
+    d.fleet.is_some()
+        && d.tray == Default::default()
+        && !d.recording
+        && d.graph_targets.is_empty()
+        && background_only(d)
 }
 
 fn unversioned(header: ComponentHeader) -> ComponentHeader {
@@ -1338,6 +1366,10 @@ fn cpu_rank(cpu: CpuDemand) -> u8 {
 pub fn combine(parts: &[&Demand]) -> Demand {
     let mut m = Demand::default();
     for p in parts {
+        // The worker union needs only presence. Each session keeps its own parameters.
+        if m.fleet.is_none() {
+            m.fleet = p.fleet.clone();
+        }
         m.any_surface_visible |= p.any_surface_visible;
         if cpu_rank(p.cpu) > cpu_rank(m.cpu) {
             m.cpu = p.cpu;
@@ -1369,6 +1401,16 @@ pub fn combine(parts: &[&Demand]) -> Demand {
         m.recording |= p.recording;
         m.device_history |= p.device_history;
         m.device_timeline |= p.device_timeline;
+    }
+    if m.fleet.is_some() {
+        if m.cpu == CpuDemand::Off {
+            m.cpu = CpuDemand::Total;
+        }
+        m.memory = true;
+        m.gpus = true;
+        m.sensors = true;
+        m.disks = true;
+        m.nets = true;
     }
     m.device_history_range = parts.first().and_then(|p| p.device_history_range);
     m.detail_keys = fill(parts.iter().map(|p| &p.detail_keys), DETAIL_KEYS_MAX);
@@ -1827,6 +1869,14 @@ impl ClientSessions {
                 false
             }
             Some(link) => {
+                // A fast chart in another session can publish ten times per second.
+                if fleet_only(&s.demand) && let Some(fleet) = &base.fleet {
+                    let last = link.latest.load();
+                    if last.fleet.as_ref().is_some_and(|old| Arc::ptr_eq(old, fleet))
+                        && Arc::ptr_eq(&last.system, &s.empty.system) {
+                        return !link.wake_tx.is_closed();
+                    }
+                }
                 let kept = link.publish(s.snapshot(base.clone()));
                 if !kept {
                     tracing::debug!(target: "tasklens::engine", id = s.id.0, "client session gone");

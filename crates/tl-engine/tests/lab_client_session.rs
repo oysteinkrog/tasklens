@@ -1267,3 +1267,145 @@ fn refused_and_dropped_sessions_end_their_ports() {
     drop(clients);
     assert!(ports.iter().all(|p| p.is_ended()));
 }
+
+fn fleet() -> Demand {
+    Demand {
+        fleet: Some(Default::default()),
+        ..Demand::default()
+    }
+}
+
+#[test]
+fn fleet_collects_at_one_hz_without_a_process_sweep() {
+    use tl_engine::workers::{cpu, disk, gpu_drm, gpu_nvidia, memory, net, processes, sensors};
+    let d = combine(&[&fleet()]);
+    let s = tl_model::settings::EngineSettings::default();
+    assert!(!d.any_surface_visible && !d.cpu_fast && d.cpu == CpuDemand::Total);
+    assert!(d.memory && d.gpus && d.sensors && d.disks && d.nets);
+    for period in [
+        cpu::cpu_period,
+        disk::disk_period,
+        gpu_drm::gpu_period,
+        memory::memory_period,
+        net::net_period,
+        sensors::sensors_period,
+    ] {
+        assert_eq!(period(&d, &s), Some(Duration::from_secs(1)));
+    }
+    assert_eq!(gpu_nvidia::wanted(&d), (true, false));
+    assert!(!gpu_drm::wants_processes(&d));
+    assert_eq!(processes::processes_period(&d, &s), None);
+    let recording = combine(&[
+        &fleet(),
+        &Demand {
+            recording: true,
+            ..Default::default()
+        },
+    ]);
+    assert!(processes::processes_period(&recording, &s).is_some());
+}
+
+#[test]
+fn fleet_gates_and_one_sample_per_tick() {
+    let mut rig = Rig::new();
+    let (remote, _wake) = link();
+    let (page, _page_wake) = link();
+    let id = ClientSessionId(8);
+    let mut msgs = vec![
+        open(REMOTE, &remote),
+        open(id, &page),
+        demand(id, every_table()),
+        demand(REMOTE, fleet()),
+    ];
+    msgs.extend(data());
+    rig.run(msgs);
+    assert_eq!(pids(&page.latest.load()), [10, 11, 20]);
+    assert!(page.latest.load().fleet.is_none());
+    let first = remote.latest.load_full();
+    assert!(first.fleet.is_some());
+    assert_eq!(
+        *first,
+        Snapshot {
+            sequence: first.sequence,
+            published_ns: first.published_ns,
+            fleet: first.fleet.clone(),
+            ..Snapshot::empty(BOOT, 1)
+        }
+    );
+    rig.run(data());
+    assert!(Arc::ptr_eq(&first, &remote.latest.load_full()));
+    for _ in 0..3 {
+        let old = remote.latest.load_full();
+        rig.run(vec![EngineMsg::Tick]);
+        let new = remote.latest.load_full();
+        let a = old.fleet.as_ref().unwrap();
+        let b = new.fleet.as_ref().unwrap();
+        assert!(b.header.version > a.header.version && b.sample_ns > a.sample_ns);
+        assert!(new.processes.records.is_empty());
+    }
+    let tray = TrayDemand {
+        icons_shown: true,
+        cpu: true,
+        ..Default::default()
+    };
+    for (name, request, window, graphs) in [
+        (
+            "visible fleet",
+            Demand {
+                any_surface_visible: true,
+                ..fleet()
+            },
+            false,
+            false,
+        ),
+        (
+            "tray",
+            Demand {
+                any_surface_visible: true,
+                tray,
+                ..fleet()
+            },
+            false,
+            true,
+        ),
+        (
+            "recording",
+            Demand {
+                recording: true,
+                ..fleet()
+            },
+            false,
+            false,
+        ),
+        (
+            "page",
+            Demand {
+                fleet: fleet().fleet,
+                ..every_table()
+            },
+            true,
+            true,
+        ),
+        ("hidden", Demand::default(), false, false),
+        (
+            "legacy",
+            Demand {
+                any_surface_visible: true,
+                ..hidden_host()
+            },
+            true,
+            true,
+        ),
+    ] {
+        let wants_fleet = request.fleet.is_some();
+        let local = rig.run(vec![demand(REMOTE, request)]);
+        let got = remote.latest.load_full();
+        assert_eq!(got.fleet.is_some(), wants_fleet, "{name}");
+        assert_eq!(
+            Arc::ptr_eq(&got.processes, &local.processes),
+            window,
+            "{name}"
+        );
+        assert_eq!(Arc::ptr_eq(&got.series, &local.series), graphs, "{name}");
+    }
+}

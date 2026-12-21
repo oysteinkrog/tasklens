@@ -15,7 +15,7 @@
 
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -154,7 +154,9 @@ fn run(signals: &libc::sigset_t) -> Result<ExitCode, String> {
             applier.install_host_settings(current.clone());
         }),
     ));
-    let identity = Arc::new(host_identity(&engine));
+    let identity = Arc::new(tl_engine::reducer::fleet::host_identity(
+        engine.latest().boot_id,
+    ));
     spawn_accept(listener, uid, engine.clone(), identity, host)
         .map_err(|e| format!("accept thread: {e}"))?;
 
@@ -232,41 +234,6 @@ fn lock_engine(dir: &Path) -> io::Result<Option<File>> {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
-    }
-}
-
-/// Who this engine is, for every `Welcome` (ADR-018 Identity and reconnects).
-fn host_identity(engine: &EngineHandle) -> HostIdentity {
-    let line = |path: &str| {
-        std::fs::read_to_string(path)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    };
-    let mut host_name = line("/proc/sys/kernel/hostname");
-    if host_name.is_empty() {
-        host_name = "localhost".to_owned();
-    }
-    HostIdentity {
-        host_name: Arc::from(host_name),
-        machine_id: Arc::from(line("/etc/machine-id")),
-        boot_id: engine.latest().boot_id,
-        engine_instance: engine_instance(),
-    }
-}
-
-/// 128 random bits from the kernel.
-fn engine_instance() -> u128 {
-    let mut bytes = [0u8; 16];
-    match File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)) {
-        Ok(()) => u128::from_le_bytes(bytes),
-        Err(e) => {
-            // Still differs between two engine processes: the pid and the start time do.
-            warn!(target: "tasklens::engine", "/dev/urandom: {e}; engine instance from pid and time");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            nanos ^ (u128::from(std::process::id()) << 96)
-        }
     }
 }
 

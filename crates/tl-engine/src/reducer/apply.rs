@@ -458,7 +458,7 @@ fn uuid_owner(uuid: &[u8; 16]) -> SourceId {
 }
 
 /// The GPU worker that owns `identity`, or `None` for a device that is not a GPU.
-fn gpu_owner(identity: &DeviceIdentity) -> Option<SourceId> {
+pub(super) fn gpu_owner(identity: &DeviceIdentity) -> Option<SourceId> {
     match identity {
         DeviceIdentity::Gpu { uuid, .. } => Some(uuid_owner(uuid)),
         _ => None,
@@ -508,6 +508,7 @@ impl Reducer {
                 Ok(())
             }
             EngineMsg::Tick => {
+                self.fleet.tick = true;
                 self.tick(settings);
                 Ok(())
             }
@@ -589,6 +590,7 @@ impl Reducer {
                 }
                 self.mark(ComponentMask::DEVICES);
             }
+            SourceUpdate::GpuInventory(count) => self.fleet.installed = count,
             SourceUpdate::Gpu(s) => {
                 self.record_system(s.t_ns, |r| r.apply_gpu(s, source, settings))?;
             }

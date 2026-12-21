@@ -122,6 +122,8 @@ pub enum SourceUpdate {
     Devices(DeviceList),
     /// E13 `GpuNvidia`, E12 `GpuDrm`.
     Gpu(GpuSample),
+    /// Number of cards across all vendors, or unknown after an incomplete scan.
+    GpuInventory(Option<u32>),
     /// Static per-device GPU info.
     GpuInfo(GpuInfoUpdate),
     /// E13, once at start.
@@ -496,6 +498,7 @@ pub fn source_of(update: &SourceUpdate) -> Option<SourceId> {
         SourceUpdate::Nets(_) => Some(SourceId::Net),
         SourceUpdate::Sensors(_) => Some(SourceId::Sensors),
         SourceUpdate::Devices(list) => devices_source(list.kinds),
+        SourceUpdate::GpuInventory(_) => Some(SourceId::GpuDrm),
         SourceUpdate::Gpu(sample) => gpu_source(sample.devices.iter().map(|(id, _)| id)),
         SourceUpdate::GpuInfo(info) => gpu_source(info.devices.iter().map(|d| &d.identity)),
         // The one-shot API versions probe is not a supervised source.
@@ -725,6 +728,7 @@ mod tests {
             (devices(DeviceKinds::CPUS | DeviceKinds::DISKS), None),
             (devices(DeviceKinds::empty()), None),
             (gpu_info([7; 16]), Some(SourceId::GpuNvidia)),
+            (SourceUpdate::GpuInventory(None), Some(SourceId::GpuDrm)),
             (gpu_info([0; 16]), Some(SourceId::GpuDrm)),
             (
                 SourceUpdate::Gpu(GpuSample {
@@ -847,6 +851,7 @@ mod tests {
                 | SourceUpdate::Nets(_)
                 | SourceUpdate::Sensors(_)
                 | SourceUpdate::Devices(_)
+                | SourceUpdate::GpuInventory(_)
                 | SourceUpdate::Gpu(_)
                 | SourceUpdate::GpuInfo(_)
                 | SourceUpdate::GpuApiVersions(_)

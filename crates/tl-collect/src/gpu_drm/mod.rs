@@ -38,19 +38,33 @@ pub struct DrmCard {
 /// `cardN` directories only (names "card" + digits), vendors NVIDIA, AMD and Intel, sorted by N.
 /// Unreadable cards are skipped.
 pub fn discover_cards(sys: &Path) -> Vec<DrmCard> {
+    scan_cards(sys).0
+}
+
+/// Return readable cards and whether the scan accounted for every card.
+/// An unreadable directory cannot establish that the host has zero GPUs.
+pub fn scan_cards(sys: &Path) -> (Vec<DrmCard>, bool) {
     let Ok(entries) = fs::read_dir(sys.join("class/drm")) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let mut cards: Vec<DrmCard> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let card = card_number(name.to_str()?)?;
-            read_card(&e.path(), card)
-        })
-        .collect();
+    let mut complete = true;
+    let mut cards = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Some(card) = entry.file_name().to_str().and_then(card_number) else {
+            continue;
+        };
+        if let Some(info) = read_card(&entry.path(), card) {
+            cards.push(info);
+        } else {
+            complete = false;
+        }
+    }
     cards.sort_by_key(|c| c.card);
-    cards
+    (cards, complete)
 }
 
 /// `card` followed by decimal digits only, so connectors like `card1-DP-2` give `None`.

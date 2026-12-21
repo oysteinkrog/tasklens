@@ -779,6 +779,8 @@ impl Engine {
         let rt = crate::runtime::build_traced_runtime(Arc::clone(&trace))
             .map_err(|e| EngineError::Runtime(e.to_string().into()))?;
         let boot_id = read_boot_id(&config.sys_root);
+        // Read identity before the reducer starts. Its publish path must never block on I/O.
+        crate::reducer::fleet::host_identity(boot_id);
         let desktop = config.desktop.clone();
         let remote_admin = config.remote_admin.clone();
 

@@ -399,7 +399,8 @@ pub async fn run_with<L: ProbeLink>(
 /// Device history alone gets totals here and process rows every 10th sample through
 /// `HistoryRows` (tasklens-g00wx.1).
 pub fn wanted(d: &Demand) -> (bool, bool) {
-    let totals = (d.any_surface_visible && d.gpus) || d.recording || d.device_history;
+    let totals =
+        d.fleet.is_some() || (d.any_surface_visible && d.gpus) || d.recording || d.device_history;
     let processes = (d.any_surface_visible && d.gpu_process) || d.recording;
     (totals, processes)
 }
