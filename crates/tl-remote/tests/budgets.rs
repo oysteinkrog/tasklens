@@ -1,4 +1,4 @@
-//! ADR-018 Budgets: bytes on the wire for a host with 1500 processes at a 1 s refresh.
+//! ADR-018 budgets at a 1 s refresh.
 //!
 //! - A session on the Processes tab sends at most 64 KiB/s. Measured: 44,342 B/s (43.3 KiB/s),
 //!   2026-10-31.
@@ -9,7 +9,8 @@
 //! client's `Ack` frame after it. The Processes test covers 60 s from the start, so the first frame
 //! counts. The client side applies every frame, so the stream is one a client can follow.
 //!
-//! The host is a seeded synthetic one, `Host` below (leader decision, Q1 C): no recording of a
+//! The hidden budget runs the engine on collector fixtures with device history off and on.
+//! The Processes and resync tests use a seeded synthetic host, `Host` below (leader decision, Q1 C): no recording of a
 //! real machine, so no real process names or paths. Its shape and churn come from one
 //! measurement on the office desktop (`measured`).
 //!
@@ -23,7 +24,18 @@
 #![allow(clippy::print_stdout)]
 
 use std::collections::VecDeque;
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tl_collect::SysRoot;
+use tl_collect::apps::AppPaths;
+use tl_engine::client_session::ClientSessionId;
+use tl_engine::{Engine, EngineConfig, EngineHooks, EngineMode};
+use tl_model::demand::{CpuDemand, Demand};
+use tl_model::remote_proto::HostSettings;
 
 use tl_model::actions::CgroupRef;
 use tl_model::devices::{AggregateKind, DeviceCatalog, DeviceEntry, DeviceIdentity, NetKind};
@@ -1666,26 +1678,12 @@ fn part_sizes(frame: &SnapshotFrame) -> Vec<(&'static str, usize)> {
     out
 }
 
-/// `sync_hosts` sets `any_surface_visible` and asks for total CPU. With no tray icons,
-/// `ClientSession::snapshot` opens the window gates. The fixture has no detail or history
-/// requests. Only the table and services differ from its Processes view.
-fn hidden(shared: &Snapshot, empty: &Snapshot) -> Snapshot {
-    Snapshot {
-        table: empty.table.clone(),
-        services: empty.services.clone(),
-        ..shared.clone()
-    }
-}
-
-/// Sample the Processes view while `shown(second)` and the hidden host otherwise.
-/// Start at zero and count bytes only in `measure`. Check and acknowledge every frame.
-fn run_session_with(
+/// Feed the same encoder and client from either the seeded host or a real session.
+fn measure_session(
     measure: std::ops::Range<u64>,
-    shown: impl Fn(u64) -> bool,
+    mut sample: impl FnMut(u64) -> Snapshot,
     mut check: impl FnMut(u64, &SnapshotFrame),
 ) -> Wire {
-    let mut host = Host::new(0x7a51_0e25);
-    let empty = Snapshot::empty(BOOT, 0);
     let mut encoder = DeltaEncoder::default();
     let mut writer = FrameWriter::new().unwrap();
     let mut wire = Wire {
@@ -1700,15 +1698,8 @@ fn run_session_with(
     };
     let mut installed = Snapshot::empty(BOOT, 0);
     let mut installed_frame = 0;
-    let mut shared = host.base.clone();
     for second in 0..measure.end {
-        let processes_tab = shown(second);
-        shared = host.snapshot(second, processes_tab);
-        let newest = if processes_tab {
-            shared.clone()
-        } else {
-            hidden(&shared, &empty)
-        };
+        let newest = sample(second);
         let built = encoder.next_frame(&newest, second * SEC).unwrap().unwrap();
         assert!(!built.trimmed);
         let frame = built.frame;
@@ -1758,14 +1749,32 @@ fn run_session_with(
 
         encoder.on_ack(frame.frame).unwrap();
     }
-    // Starts and exits balance, so the host keeps its size.
-    assert_eq!(shared.processes.records.len(), m::PROCESSES);
     wire
+}
+
+/// The resync test needs a populated table that disappears and comes back.
+fn run_session_with(shown: impl Fn(u64) -> bool, check: impl FnMut(u64, &SnapshotFrame)) -> Wire {
+    let mut host = Host::new(0x7a51_0e25);
+    let empty = Snapshot::empty(BOOT, 0);
+    measure_session(
+        0..SECONDS,
+        |second| {
+            let visible = shown(second);
+            let mut sample = host.snapshot(second, visible);
+            assert_eq!(sample.processes.records.len(), m::PROCESSES);
+            if !visible {
+                sample.table = empty.table.clone();
+                sample.services = empty.services.clone();
+            }
+            sample
+        },
+        check,
+    )
 }
 
 #[test]
 fn processes_tab_session_with_1500_processes_sends_at_most_64_kib_per_second() {
-    let wire = run_session_with(0..SECONDS, |_| true, |_, _| {});
+    let wire = run_session_with(|_| true, |_, _| {});
     wire.print("Processes tab session");
     assert!(
         wire.per_second() <= PROCESSES_TAB_MAX,
@@ -1774,17 +1783,123 @@ fn processes_tab_session_with_1500_processes_sends_at_most_64_kib_per_second() {
     );
 }
 
-#[test]
-#[ignore = "sync_hosts opens the window gates, measured 26,032 B/s against 2,048 B/s"]
-fn hidden_host_sends_at_most_2_kib_per_second() {
-    let wire = run_session_with(1..126, |_| false, |_, _| {});
-    assert_eq!(wire.deltas, 123);
-    wire.print("hidden host");
-    assert!(
-        wire.per_second() <= HIDDEN_HOST_MAX,
-        "{:.0} B/s is over the budget of {HIDDEN_HOST_MAX} B/s",
-        wire.per_second()
+/// Match the live engine test's fixture overlay and advance the aggregate CPU counters.
+/// The collector holds proc/stat open. Update its first line in place at a fixed width.
+fn hidden_session(history: bool) -> Wire {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures");
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path();
+    for name in ["owner-desktop", "process-edge"] {
+        assert!(
+            std::process::Command::new("cp")
+                .arg("-a")
+                .arg(fixtures.join(name).join("."))
+                .arg(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let stat = root.join("proc/stat");
+    let text = fs::read_to_string(&stat).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut fields: Vec<_> = first.split_whitespace().map(str::to_owned).collect();
+    let mut tick = || {
+        for i in [1, 4] {
+            fields[i] = format!("{:016}", fields[i].parse::<u64>().unwrap() + 100);
+        }
+        fields.join(" ")
+    };
+    fs::write(&stat, format!("{}\n{rest}", tick())).unwrap();
+
+    let apps = AppPaths {
+        home: fixtures.join("apps-icons/home"),
+        xdg_data_home: None,
+        xdg_data_dirs: Some(
+            std::env::join_paths(
+                ["apps-desktop", "apps-icons"].map(|name| fixtures.join(name).join("usr/share")),
+            )
+            .unwrap(),
+        ),
+        xdg_config_home: None,
+        icon_cache: root.join("cache/icons.toml"),
+    };
+    let config = EngineConfig::new(EngineMode::Full, root.join("state"))
+        .with_sys_root(SysRoot::at(root))
+        .with_history_dir(root.join("history"))
+        .with_app_paths(apps);
+    let engine = Engine::start(
+        config,
+        EngineHooks {
+            helper: None,
+            ..EngineHooks::default()
+        },
+    )
+    .unwrap();
+    let mut settings = HostSettings {
+        rev: 1,
+        ..HostSettings::default()
+    };
+    settings.values.history.device_metrics = history;
+    engine.install_host_settings(settings);
+    let port = engine.open_session(ClientSessionId(1)).unwrap();
+    // MainWindow::sync_hosts, with no other visible session.
+    port.set_demand(Demand {
+        any_surface_visible: true,
+        cpu: CpuDemand::Total,
+        ..Demand::default()
+    });
+    let start = Instant::now();
+    let advance = |second: u64, line: String| {
+        std::thread::sleep(Duration::from_secs(second).saturating_sub(start.elapsed()));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&stat)
+            .unwrap()
+            .write_all(line.as_bytes())
+            .unwrap();
+    };
+    for second in 1..8 {
+        advance(second, tick());
+    }
+    let mut valid_cpu = false;
+    let wire = measure_session(
+        1..126,
+        |second| {
+            advance(8 + second, tick());
+            let snap = port.latest();
+            assert_eq!(snap.host_settings.rev, 1);
+            assert_eq!(snap.host_settings.values.history.device_metrics, history);
+            assert!(snap.table.rows.is_empty());
+            valid_cpu |= snap.system.cpu.util_pct.validity == Validity::Valid;
+            (*snap).clone()
+        },
+        |_, _| {},
     );
+    drop(port);
+    assert!(engine.shutdown().clean());
+    assert!(
+        valid_cpu,
+        "the hidden host must publish a usable title bar value"
+    );
+    assert_eq!(wire.deltas, 123);
+    wire
+}
+
+#[test]
+#[ignore = "sync_hosts measured 4,068 B/s with history on against 2,048 B/s"]
+fn hidden_host_sends_at_most_2_kib_per_second() {
+    let off = hidden_session(false);
+    off.print("hidden host with device history off");
+    let on = hidden_session(true);
+    on.print("hidden host with device history on");
+    for wire in [off, on] {
+        assert!(
+            wire.per_second() <= HIDDEN_HOST_MAX,
+            "{:.0} B/s is over the budget of {HIDDEN_HOST_MAX} B/s",
+            wire.per_second()
+        );
+    }
 }
 
 /// Leader decision on tasklens-q4x76.15: when a session that was hidden shows its Processes
@@ -1796,7 +1911,6 @@ fn hiding_then_showing_the_processes_tab_resyncs_the_whole_table() {
     const HIDE: u64 = 10;
     const SHOW: u64 = 30;
     let wire = run_session_with(
-        0..SECONDS,
         |second| !(HIDE..SHOW).contains(&second),
         |second, frame| match second {
             HIDE => assert!(frame.table.is_some(), "hiding sends the empty table"),

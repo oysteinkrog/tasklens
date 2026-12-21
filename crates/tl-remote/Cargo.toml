@@ -12,6 +12,9 @@ tl-model.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+# Exercise the real session gates against the collector fixtures in the wire budget test.
+tl-collect.workspace = true
+tl-engine.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 # The crate's own tests always build with its test hooks.

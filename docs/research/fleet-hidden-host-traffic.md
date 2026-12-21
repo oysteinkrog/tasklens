@@ -17,13 +17,12 @@ what to collect. It then applies each session's gates in
 `ClientSession::snapshot`. A second window can put process records in the
 hidden tab's snapshot even though that tab gets no process table.
 
-## Seeded budget test
+## Seeded comparison at `56be95c4`
 
-Run `heavy-build cargo test -p tl-remote --test budgets hidden_host -- --ignored --nocapture`.
-The test still asserts 2 KiB/s. It uses the existing 1,500-process fixture
-with full rings, desktop window churn and a process sweep every 10 s for
-device history. It models the gates in Rust because tl-remote has no engine
-dependency. The engine runs below check the actual gates.
+The earlier test used a seeded 1,500-process host with full rings,
+desktop window churn and a process sweep every 10 s for device history.
+It modeled the open window gates by clearing the table and services.
+These numbers show how much a busy host can send under that model.
 
 | Traffic | Bytes |
 | --- | ---: |
@@ -38,6 +37,15 @@ compression. All 123 deltas carried series. Ten carried processes and 39
 carried device details. The other two process sweeps fell on full frames.
 The fixture simulates process churn even for memory-only sweeps. Use the
 engine measurements below for the collector behavior.
+
+## Hidden host budget test
+
+Run `heavy-build cargo test -p tl-remote --test budgets hidden_host -- --ignored --nocapture`.
+The test starts a fresh engine for each history setting. It applies the
+hidden demand through a session port and measures the snapshots the engine
+publishes. It checks both rates against 2 KiB/s after both runs finish.
+The test takes about 4 min 26 s. The measured 4,068 B/s with history on
+exceeds the limit, so the test stays ignored by default.
 
 ## Engine measurements
 

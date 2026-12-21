@@ -8133,6 +8133,8 @@ dependencies = [
  "proptest",
  "rustix",
  "tempfile",
+ "tl-collect",
+ "tl-engine",
  "tl-model",
  "tl-remote",
  "zstd",
