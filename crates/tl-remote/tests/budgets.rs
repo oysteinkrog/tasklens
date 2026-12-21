@@ -5,11 +5,12 @@
 //! - The hidden host budget is 2 KiB/s. Its test measures 125 s after the first frame and Ack.
 //!
 //! Bytes are counted as the session sends them (leader decision on tasklens-q4x76.15, Q2 A):
-//! each 1 s frame from `DeltaEncoder::next_frame` with its envelope from `FrameWriter`, and the
+//! each frame from `DeltaEncoder::next_frame` with its envelope from `FrameWriter`, and the
 //! client's `Ack` frame after it. The Processes test covers 60 s from the start, so the first frame
 //! counts. The client side applies every frame, so the stream is one a client can follow.
 //!
-//! The hidden budget runs the engine on collector fixtures with device history off and on.
+//! The fleet budget consumes every session wake for 125 s after bootstrap. A second session
+//! requests Processes and a 10 Hz CPU chart. Run with device history off and on.
 //! The Processes and resync tests use a seeded synthetic host, `Host` below (leader decision, Q1 C): no recording of a
 //! real machine, so no real process names or paths. Its shape and churn come from one
 //! measurement on the office desktop (`measured`).
@@ -1587,6 +1588,7 @@ impl Host {
 /// What one session sends in the measurement window, and what each part of the delta frames weighs.
 struct Wire {
     seconds: u64,
+    frames: usize,
     deltas: usize,
     /// Snapshot frames, with their envelope.
     server: usize,
@@ -1678,15 +1680,17 @@ fn part_sizes(frame: &SnapshotFrame, caps: Capabilities) -> Vec<(&'static str, u
 /// Feed the same encoder and client from either the seeded host or a real session.
 fn measure_session(
     caps: Capabilities,
-    measure: std::ops::Range<u64>,
-    mut sample: impl FnMut(u64) -> Snapshot,
+    seconds: u64,
+    bootstrap: bool,
+    samples: impl Iterator<Item = (u64, Snapshot)>,
     mut check: impl FnMut(u64, &SnapshotFrame),
 ) -> Wire {
     let mut encoder = DeltaEncoder::with_capabilities(tl_remote::delta::FRAME_LIMIT, caps);
     let mut writer = FrameWriter::new().unwrap();
     writer.capabilities = caps;
     let mut wire = Wire {
-        seconds: measure.end - measure.start,
+        seconds,
+        frames: 0,
         deltas: 0,
         server: 0,
         acks: 0,
@@ -1697,17 +1701,20 @@ fn measure_session(
     };
     let mut installed = Snapshot::empty(BOOT, 0);
     let mut installed_frame = 0;
-    for second in 0..measure.end {
-        let newest = sample(second);
-        let built = encoder.next_frame(&newest, second * SEC).unwrap().unwrap();
+    let mut last_full = None;
+    for (index, (elapsed_ns, newest)) in samples.enumerate() {
+        let built = encoder.next_frame(&newest, elapsed_ns).unwrap().unwrap();
         assert!(!built.trimmed);
         let frame = built.frame;
+        let due = last_full.is_none_or(|t| elapsed_ns - t >= 60 * SEC);
         assert_eq!(
             frame.base == 0,
-            second.is_multiple_of(60),
-            "complete frames at startup and every minute"
+            due,
+            "full frame at startup and every minute"
         );
-
+        if due {
+            last_full = Some(elapsed_ns);
+        }
         let mut bytes = Vec::new();
         writer
             .encode_server(&ServerMsg::Snapshot(Box::new(frame.clone())), &mut bytes)
@@ -1716,9 +1723,10 @@ fn measure_session(
         writer
             .encode_client(&ClientMsg::Ack { frame: frame.frame }, &mut ack)
             .unwrap();
-        if !measure.contains(&second) {
+        if bootstrap && index == 0 {
             println!("Bootstrap {} B plus {} B Ack", bytes.len(), ack.len());
         } else {
+            wire.frames += 1;
             wire.server += bytes.len();
             wire.acks += ack.len();
             if frame.base == 0 {
@@ -1739,8 +1747,8 @@ fn measure_session(
                 }
             }
         }
-        check(second, &frame);
-        installed = apply(&installed, installed_frame, &frame, second + 1).unwrap();
+        check(index as u64, &frame);
+        installed = apply(&installed, installed_frame, &frame, index as u64 + 1).unwrap();
         installed_frame = frame.frame;
         assert!(*installed.processes == *newest.processes);
         assert!(*installed.table == *newest.table);
@@ -1757,8 +1765,9 @@ fn run_session_with(shown: impl Fn(u64) -> bool, check: impl FnMut(u64, &Snapsho
     let empty = Snapshot::empty(BOOT, 0);
     measure_session(
         Capabilities::default(),
-        0..SECONDS,
-        |second| {
+        SECONDS,
+        false,
+        (0..SECONDS).map(|second| {
             let visible = shown(second);
             let mut sample = host.snapshot(second, visible);
             assert_eq!(sample.processes.records.len(), m::PROCESSES);
@@ -1766,8 +1775,8 @@ fn run_session_with(shown: impl Fn(u64) -> bool, check: impl FnMut(u64, &Snapsho
                 sample.table = empty.table.clone();
                 sample.services = empty.services.clone();
             }
-            sample
-        },
+            (second * SEC, sample)
+        }),
         check,
     )
 }
@@ -1848,6 +1857,8 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         processes.set_demand(Demand {
             any_surface_visible: true,
             process_table: true,
+            cpu: CpuDemand::Total,
+            cpu_fast: true,
             ..Demand::default()
         });
         processes
@@ -1866,9 +1877,8 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         });
         Capabilities::default()
     };
-    let start = Instant::now();
-    let advance = |second: u64, line: String| {
-        std::thread::sleep(Duration::from_secs(second).saturating_sub(start.elapsed()));
+    const WINDOW: u64 = 125;
+    let write_stat = |line: String| {
         fs::OpenOptions::new()
             .write(true)
             .open(&stat)
@@ -1876,71 +1886,126 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
             .write_all(line.as_bytes())
             .unwrap();
     };
+    let start = Instant::now();
     for second in 1..8 {
-        advance(second, tick());
+        std::thread::sleep(Duration::from_secs(second).saturating_sub(start.elapsed()));
+        write_stat(tick());
     }
     let mut valid_cpu = false;
-    let mut last = 0;
-    let wire = measure_session(
-        caps,
-        1..126,
-        |second| {
-            advance(8 + second, tick());
-            let mut snap = port.latest();
-            if let Some(processes) = &other {
-                let shown = processes.latest();
-                assert!(!shown.processes.records.is_empty());
-                assert_eq!(shown.host_settings.values.history.device_metrics, history);
-                if second == 0 {
-                    // Switching from a page clears the installed page without sending empty parts.
-                    let frame = tl_remote::delta::encode(Some((1, &shown)), &snap, 2);
-                    assert_eq!(frame.base, 0);
-                    assert!(frame.processes.is_none() && frame.system.is_none());
-                    let reset = apply(&shown, 1, &frame, snap.sequence).unwrap();
-                    assert_eq!(reset, *snap);
-                }
-                // The engine tick and the fixture clock can straddle the same deadline.
-                while snap
-                    .fleet
-                    .as_ref()
-                    .is_some_and(|f| f.header.version == last)
-                {
+    let wire = if let Some(processes) = &other {
+        let wake = port.wake();
+        // Discard the coalesced warmup token. Start timing on the next publication.
+        while wake.try_recv().is_ok() {}
+        let mut first = None;
+        let mut last_version = 0;
+        let mut next_stat = Instant::now();
+        let cpu_version = || {
+            let shown = processes.latest();
+            assert!(!shown.processes.records.is_empty());
+            assert_eq!(shown.host_settings.values.history.device_metrics, history);
+            shown
+                .series
+                .series
+                .iter()
+                .find(|view| view.id.metric == MetricId::CPU_TOTAL)
+                .unwrap()
+                .version
+        };
+        let initial_cpu = cpu_version();
+        let samples = std::iter::from_fn(|| {
+            loop {
+                let now = Instant::now();
+                if let Some(origin) = first {
+                    if now.duration_since(origin) >= Duration::from_secs(WINDOW) {
+                        return None;
+                    }
+                } else {
                     assert!(
-                        start.elapsed() < Duration::from_secs(11 + second),
-                        "missing tick {second}"
+                        start.elapsed() < Duration::from_secs(12),
+                        "no bootstrap wake"
                     );
-                    std::thread::sleep(Duration::from_millis(10));
-                    snap = port.latest();
                 }
-                let summary = snap.fleet.as_ref().unwrap();
-                assert!(summary.header.version > last);
-                last = summary.header.version;
-                valid_cpu |= summary.cpu_pct.is_some();
-                assert!(summary.ram_total_bytes.is_some());
-                assert!(summary.health.is_none() && summary.units.is_none());
-            } else {
+                if now >= next_stat {
+                    write_stat(tick());
+                    next_stat += Duration::from_millis(100);
+                }
+                match wake.try_recv() {
+                    Ok(()) => {
+                        let snap = port.latest();
+                        let summary = snap.fleet.as_ref().unwrap();
+                        assert!(
+                            summary.header.version > last_version,
+                            "duplicate fleet wake"
+                        );
+                        last_version = summary.header.version;
+                        valid_cpu |= summary.cpu_pct.is_some();
+                        assert!(summary.ram_total_bytes.is_some());
+                        assert!(summary.health.is_none() && summary.units.is_none());
+                        if first.is_none() {
+                            // Switching to fleet must clear installed page data.
+                            let shown = processes.latest();
+                            let frame = tl_remote::delta::encode(Some((1, &shown)), &snap, 2);
+                            assert_eq!(frame.base, 0);
+                            assert!(frame.processes.is_none() && frame.system.is_none());
+                            assert_eq!(apply(&shown, 1, &frame, snap.sequence).unwrap(), *snap);
+                        }
+                        let elapsed = now.duration_since(*first.get_or_insert(now));
+                        return Some((elapsed.as_nanos() as u64, (*snap).clone()));
+                    }
+                    Err(async_channel::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(async_channel::TryRecvError::Closed) => panic!("fleet session closed"),
+                }
+            }
+        });
+        let wire = measure_session(caps, WINDOW, true, samples, |_, frame| {
+            let mut expected = SnapshotFrame::unchanged(
+                frame.frame,
+                frame.base,
+                frame.epoch,
+                frame.boot_id,
+                frame.published_ns,
+            );
+            assert!(matches!(frame.fleet, Some(Some(_))));
+            expected.fleet = frame.fleet.clone();
+            assert_eq!(frame, &expected);
+        });
+        let fast_samples = cpu_version() - initial_cpu;
+        assert!(
+            fast_samples >= 8 * WINDOW,
+            "fast chart only got {fast_samples} samples"
+        );
+        // The last tick can fall just outside the measurement window.
+        assert!(
+            (124..=125).contains(&wire.frames),
+            "{} fleet frames in {WINDOW} s",
+            wire.frames
+        );
+        assert_eq!(wire.frames - wire.deltas, 2, "two periodic full frames");
+        println!(
+            "{} fleet frames in {WINDOW} s alongside {fast_samples} CPU samples",
+            wire.frames
+        );
+        wire
+    } else {
+        measure_session(
+            caps,
+            WINDOW,
+            true,
+            (0..=WINDOW).map(|second| {
+                std::thread::sleep(Duration::from_secs(8 + second).saturating_sub(start.elapsed()));
+                write_stat(tick());
+                let snap = port.latest();
                 assert_eq!(snap.host_settings.rev, 1);
                 assert_eq!(snap.host_settings.values.history.device_metrics, history);
                 valid_cpu |= snap.system.cpu.util_pct.validity == Validity::Valid;
-            }
-            assert!(snap.table.rows.is_empty());
-            (*snap).clone()
-        },
-        |_, frame| {
-            if fleet {
-                let mut expected = SnapshotFrame::unchanged(
-                    frame.frame,
-                    frame.base,
-                    frame.epoch,
-                    frame.boot_id,
-                    frame.published_ns,
-                );
-                assert!(matches!(frame.fleet, Some(Some(_))));
-                expected.fleet = frame.fleet.clone();
-                assert_eq!(frame, &expected);
-            }
-        },
-    );
+                assert!(snap.table.rows.is_empty());
+                (second * SEC, (*snap).clone())
+            }),
+            |_, _| {},
+        )
+    };
     drop(other);
     drop(port);
     assert!(engine.shutdown().clean());
@@ -1948,7 +2013,9 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         valid_cpu,
         "the hidden host must publish a usable title bar value"
     );
-    assert_eq!(wire.deltas, 123);
+    if !fleet {
+        assert_eq!(wire.deltas, 123);
+    }
     wire
 }
 
@@ -1968,7 +2035,7 @@ fn hidden_host_sends_at_most_2_kib_per_second() {
     on.print("fleet with device history on");
     for wire in [off, on] {
         assert!(
-            wire.per_second() <= HIDDEN_HOST_MAX,
+            (wire.server + wire.acks) as f64 <= HIDDEN_HOST_MAX * wire.seconds as f64,
             "{:.0} B/s is over the budget of {HIDDEN_HOST_MAX} B/s",
             wire.per_second()
         );
