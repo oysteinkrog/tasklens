@@ -1506,20 +1506,28 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
         rig.vcx
             .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).draws)
     };
+    let drawn = |rig: &mut Rig| {
+        rig.vcx
+            .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).drawn_rows(cx))
+    };
     let before = count(&mut rig);
     assert!(before > 0);
+    let initial = drawn(&mut rig);
+    assert_eq!(initial.len(), engines.len());
     for value in 1..=60 {
-        for engine in &engines {
-            engine.publish_with(|s| fleet_cpu(s, value as f32));
-        }
+        engines[1].publish_with(|s| fleet_cpu(s, value as f32));
         rig.draw();
+        let rows = drawn(&mut rig);
+        assert_eq!(rows[0], initial[0]);
+        assert_eq!(rows[2], initial[2]);
+        assert_eq!(rows[1].0, initial[1].0 + value);
+        assert_eq!(rows[1].1.as_ref(), format!("{value}%"));
     }
+    let previous = drawn(&mut rig);
+    engines[1].publish_with(|s| fleet_cpu(s, 60.2));
+    rig.draw();
+    assert_eq!(drawn(&mut rig), previous);
     assert_eq!(count(&mut rig), before);
-    rig.vcx.read_entity(&rig.main, |m, cx| {
-        for row in m.fleet_page.read(cx).rows(cx) {
-            assert_eq!(row.state.read(cx).cpu_pct, Some(60.));
-        }
-    });
     rig.hide(&engines[0]);
     for engine in &engines {
         assert!(engine.demands().last().unwrap().fleet.is_none());

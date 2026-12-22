@@ -2008,7 +2008,7 @@ impl MainWindow {
             .unwrap_or(0);
         self.hosts = hosts;
         self.host = self.hosts[self.shown].host.clone();
-        self.fleet_page.update(cx, |_, cx| cx.notify());
+        self.fleet_page.update(cx, FleetPage::sync_rows);
         if showing_all(cx) && self.hosts.len() == 1 {
             self.select_host(0, window, cx);
         } else if !showing_all(cx) {
@@ -3622,10 +3622,10 @@ impl Render for MainWindow {
             .children(titlebar)
             .when(all, |el| {
                 el.child(
-                    div().flex_1().min_h_0().child(
-                        AnyView::from(self.fleet_page.clone())
-                            .cached(StyleRefinement::default().size_full()),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(FleetPage::layout(&self.fleet_page, cx)),
                 )
             })
             .children(summary.map(|view| {
