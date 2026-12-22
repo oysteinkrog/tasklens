@@ -1584,3 +1584,128 @@ fn all_keeps_offline_rows_and_renamed_host_identity(cx: &mut TestAppContext) {
         }
     });
 }
+
+#[gpui_kit::test]
+fn all_six_host_table(cx: &mut TestAppContext) {
+    use tl_model::fleet::{FleetDemand, FleetGpu, FleetUnit, FleetUnits, MemoryKind};
+    use tl_model::ids::DeviceIdx;
+    use tl_model::remote_proto::BootPrefix;
+    let mut rig = boot(cx, &["offline", "legacy", "old", "pair", "cpu"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    for host in ["pair", "cpu"] {
+        reconnect_fleet(&rig.remotes[host]);
+    }
+    rig.draw();
+    {
+        let mut statuses = rig.statuses.lock().unwrap();
+        statuses.insert("offline".into(), HostLinkStatus::Failed("timeout".into()));
+        statuses.insert(
+            "old".into(),
+            HostLinkStatus::Incompatible {
+                engine: BootPrefix {
+                    proto: 4,
+                    app_version: "1.6.8".into(),
+                    flags: 0,
+                },
+                needs: 5,
+            },
+        );
+    }
+    for host in ["offline", "legacy", "old"] {
+        rig.remotes[host].publish_with(|s| legacy_cpu(s, 23.));
+    }
+    let publish = |s: &mut Snapshot, value| {
+        fleet_cpu(s, value);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.ram_total_bytes = Some(16 << 30);
+        f.ram_used_bytes = Some(4 << 30);
+        f.ram_available_bytes = Some(9 << 30);
+        f.inventory_complete = true;
+        f.installed_count = Some(2);
+        let device = |index, label: &str, pct, used| FleetGpu {
+            key: label.into(),
+            index: DeviceIdx(index),
+            label: label.into(),
+            utilization_pct: Some(pct),
+            memory_kind: MemoryKind::Dedicated,
+            vram_used_bytes: Some(used),
+            vram_total_bytes: Some(8 << 30),
+        };
+        f.devices = Arc::from([
+            device(0, "Alpha", 95., 1 << 30),
+            device(1, "Beta", 10., 6 << 30),
+        ]);
+        f.units = Some(Arc::new(FleetUnits {
+            workload_units: FleetDemand::default().workload_units,
+            sample_ns: f.sample_ns,
+            total_matches: Some(1),
+            active: Arc::from([FleetUnit {
+                name: "job-1.service".into(),
+                slice: "builds.slice".into(),
+                active_since_ns: 0,
+                cpu_time_ns: None,
+            }]),
+        }));
+    };
+    rig.remotes["pair"].publish_with(|s| publish(s, 42.));
+    rig.remotes["cpu"].publish_with(|s| {
+        fleet_cpu(s, 0.);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.inventory_complete = true;
+        f.installed_count = Some(0);
+    });
+    rig.draw();
+    let labels = |rig: &Rig| {
+        rig.vcx
+            .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).row_labels(cx))
+    };
+    let counts = |rig: &Rig| {
+        rig.vcx
+            .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).drawn_rows(cx))
+    };
+    let rows = labels(&rig);
+    assert_eq!(rows.len(), 6);
+    for (i, expected) in [
+        (1, "offline 0 s · timeout"),
+        (2, "update engine"),
+        (2, "CPU 23%"),
+        (2, "RAM unknown"),
+        (3, "engine 1.6.8, needs 5 (protocol 4)"),
+        (4, "RAM 25% · 4.0 GiB used · 9.0 GiB available"),
+        (4, "GPU 95% +1 · 0 Alpha"),
+        (
+            4,
+            "VRAM 1 Beta · 75% · 6.0 GiB used / 8.0 GiB total · 2.0 GiB free",
+        ),
+        (4, "Workload 1 · job-1.service"),
+        (5, "CPU 0%"),
+        (5, "GPU –"),
+        (5, "VRAM –"),
+        (5, "Workload unknown"),
+    ] {
+        assert!(
+            rows[i].contains(expected),
+            "{expected} missing from {}",
+            rows[i]
+        );
+    }
+    assert!(!rows[3].contains("CPU"));
+    let mut expected = counts(&rig);
+    rig.remotes["pair"].publish_with(|s| publish(s, 43.));
+    rig.draw();
+    expected[4].0 += 1;
+    expected[4].1 = "43%".into();
+    assert_eq!(counts(&rig), expected);
+    rig.remotes["pair"].publish_with(|s| {
+        publish(s, 43.);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.inventory_complete = false;
+        f.installed_count = Some(4);
+    });
+    rig.draw();
+    assert!(labels(&rig)[4].contains("+3 · +2 not listed"));
+    rig.vcx.executor().advance_clock(Duration::from_secs(180));
+    rig.draw();
+    assert!(labels(&rig)[1].contains("offline 3 min"));
+}
