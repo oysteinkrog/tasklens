@@ -30,6 +30,21 @@ pub(super) struct Expiry {
 }
 
 impl SnapshotHub {
+    /// Reject frames still in flight for the previous filters. A timestamp alone
+    /// cannot identify which filters the engine applied to a shared listing.
+    pub fn expect_unit_filters(
+        &mut self,
+        request: &tl_model::fleet::FleetDemand,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unit_filters != request.workload_units {
+            self.unit_filters = request.workload_units.clone();
+            if self.unit_expiry.take().is_some() {
+                cx.emit(UnitsExpired);
+            }
+        }
+    }
+
     pub fn unit_coverage(&self, cx: &App) -> UnitCoverage<'_> {
         if !self.session_current()
             || !self.client.capabilities().fleet_units_v1()
@@ -65,7 +80,10 @@ impl SnapshotHub {
             self.unit_expiry = None;
             return;
         };
-        if units.total_matches.is_none() || !self.client.capabilities().fleet_units_v1() {
+        if units.workload_units != self.unit_filters
+            || units.total_matches.is_none()
+            || !self.client.capabilities().fleet_units_v1()
+        {
             self.unit_expiry = None;
             return;
         }
@@ -148,6 +166,7 @@ mod tests {
                 devices: Arc::default(),
                 health: None,
                 units: Some(Arc::new(FleetUnits {
+                    workload_units: tl_model::fleet::FleetDemand::default().workload_units,
                     sample_ns: stamp * SEC,
                     total_matches: total,
                     active,

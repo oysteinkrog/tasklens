@@ -107,6 +107,7 @@ impl Collection {
             count
         });
         FleetUnits {
+            workload_units: demand.workload_units.clone(),
             sample_ns: self.at.unwrap_or_default(),
             total_matches,
             active: active.into(),

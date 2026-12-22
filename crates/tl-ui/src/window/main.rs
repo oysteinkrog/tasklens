@@ -2001,6 +2001,9 @@ impl MainWindow {
         let fleet = TlSettings::settings(cx).fleet.demand();
         let source = self.host_tabs.entity_id();
         for slot in &self.hosts {
+            if let Some(hub) = slot.host.hub() {
+                hub.update(cx, |hub, cx| hub.expect_unit_filters(&fleet, cx));
+            }
             let Some(demand) = slot.host.demand() else {
                 continue;
             };

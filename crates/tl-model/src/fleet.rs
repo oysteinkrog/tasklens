@@ -236,8 +236,23 @@ pub struct FleetHealth {
     pub gpu_max_pct: Arc<[(Arc<str>, Option<f32>)]>,
 }
 
+#[derive(Deserialize)]
+struct UnitFilter(
+    #[serde(deserialize_with = "text::<_, MAX_NAME_BYTES>")] Arc<str>,
+    #[serde(deserialize_with = "text::<_, MAX_NAME_BYTES>")] Arc<str>,
+);
+
+impl From<UnitFilter> for (Arc<str>, Arc<str>) {
+    fn from(UnitFilter(slice, glob): UnitFilter) -> Self {
+        (slice, glob)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetUnits {
+    /// The filters used for this result. A new demand can reuse the same collection.
+    #[serde(deserialize_with = "list::<_, UnitFilter, _, MAX_PAIRS>")]
+    pub workload_units: Arc<[(Arc<str>, Arc<str>)]>,
     pub sample_ns: TimeNs,
     /// None means the user manager could not list units.
     pub total_matches: Option<u32>,

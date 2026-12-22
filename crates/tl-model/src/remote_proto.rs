@@ -1166,6 +1166,10 @@ impl Capabilities {
             })
             || f.units.as_ref().is_some_and(|u| {
                 !self.fleet_units_v1()
+                    || u.workload_units.len() > crate::fleet::MAX_PAIRS
+                    || u.workload_units.iter().any(|(slice, glob)| {
+                        slice.len() > MAX_NAME_BYTES || glob.len() > MAX_NAME_BYTES
+                    })
                     || u.active.len() > MAX_UNITS
                     || u.active
                         .iter()

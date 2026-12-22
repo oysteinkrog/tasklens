@@ -254,6 +254,7 @@ pub struct SnapshotHub {
     client: Arc<dyn EngineClient>,
     current: Arc<Snapshot>,
     unit_expiry: Option<units::Expiry>,
+    unit_filters: Arc<[(Arc<str>, Arc<str>)]>,
     /// `EngineClient::generation` of `current`.
     generation: u64,
     /// Set when a `SnapshotChanged` is emitted and no render has been noted since.
@@ -327,6 +328,7 @@ impl SnapshotHub {
         let mut hub = Self {
             current: current.clone(),
             unit_expiry: None,
+            unit_filters: tl_model::fleet::FleetDemand::default().workload_units,
             generation,
             live,
             client,

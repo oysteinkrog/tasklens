@@ -1132,6 +1132,35 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
         ..Default::default()
     };
     assert_eq!(last(&home).fleet, Some(fleet.clone()));
+    let hub = rig.vcx.update(|_, cx| {
+        tl_ui_base::host::HostRegistry::tabs(cx)[1]
+            .host
+            .hub()
+            .unwrap()
+            .clone()
+    });
+    let send_zero = |request: &tl_model::fleet::FleetDemand| {
+        home.publish_with(|s| {
+            fleet_cpu(s, 10.0);
+            s.published_ns = tl_model::time::now_boot_ns();
+            let summary = Arc::make_mut(s.fleet.as_mut().unwrap());
+            summary.sample_ns = s.published_ns;
+            summary.units = Some(Arc::new(tl_model::fleet::FleetUnits {
+                workload_units: request.workload_units.clone(),
+                sample_ns: summary.sample_ns,
+                total_matches: Some(0),
+                active: Arc::default(),
+            }));
+        });
+    };
+    let idle = |rig: &Rig| {
+        rig.vcx
+            .read_entity(&hub, |hub, cx| hub.unit_coverage(cx).no_running_workload())
+    };
+    let previous = fleet.clone();
+    send_zero(&previous);
+    rig.draw();
+    assert!(idle(&rig));
     rig.vcx.update(|_, cx| {
         TlSettings::update(cx, |d| {
             d.settings.fleet.workload_units =
@@ -1139,7 +1168,14 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
         })
     });
     rig.settle();
+    assert!(!idle(&rig));
+    send_zero(&previous);
+    rig.draw();
+    assert!(!idle(&rig), "old filters in flight");
     fleet.workload_units = Arc::from([("jobs.slice".into(), "run-*".into())]);
+    send_zero(&fleet);
+    rig.draw();
+    assert!(idle(&rig));
     let fleet_only = Demand {
         fleet: Some(fleet.clone()),
         ..background.clone()

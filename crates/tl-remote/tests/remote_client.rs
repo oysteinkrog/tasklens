@@ -1368,6 +1368,7 @@ fn fleet_sample() -> tl_model::fleet::FleetSnapshot {
             gpu_max_pct: Arc::from([(Arc::from("pci:1"), None)]),
         })),
         units: Some(Arc::new(FleetUnits {
+            workload_units: FleetDemand::default().workload_units,
             sample_ns: 100,
             total_matches: Some(1),
             active: Arc::from([FleetUnit {
@@ -1553,6 +1554,14 @@ fn fleet_limits_apply_during_deserialization_and_before_transmission() {
     rejected(|f| {
         let units = Arc::make_mut(f.units.as_mut().unwrap());
         units.active = vec![units.active[0].clone(); MAX_UNITS + 1].into();
+    });
+    rejected(|f| {
+        let units = Arc::make_mut(f.units.as_mut().unwrap());
+        units.workload_units = vec![units.workload_units[0].clone(); MAX_PAIRS + 1].into();
+    });
+    rejected(|f| {
+        let units = Arc::make_mut(f.units.as_mut().unwrap());
+        Arc::make_mut(&mut units.workload_units)[0].1 = "x".repeat(MAX_NAME_BYTES + 1).into();
     });
     let long: Arc<str> = "x".repeat(MAX_DEVICE_BYTES + 1).into();
     rejected(|f| f.machine_id = "x".repeat(MAX_MACHINE_ID_BYTES + 1).into());
