@@ -6,14 +6,15 @@ use gpui_kit::{
 use std::time::{Duration, Instant};
 use tl_ui_base::{
     i18n::tr_args,
-    queue::QueueState,
+    queue::{QueueState, Receipt},
     theme::{current, metrics},
 };
 
 pub(super) struct QueueStatus {
-    queues: Entity<QueueState>,
+    failures: Vec<(String, Option<Receipt>)>,
     _subscription: Subscription,
     timer: Option<Task<()>>,
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub(super) drawn: Vec<SharedString>,
 }
 
@@ -22,17 +23,22 @@ impl QueueStatus {
         Self {
             _subscription: cx.observe(&queues, |status: &mut Self, queues, cx| {
                 let state = queues.read(cx);
-                // A redraw while hiding would signal a visible frame to the hub.
+                // Reading the entity in render would redraw the window on hide,
+                // which the hub would count as a visible frame.
+                let was_empty = status.failures.is_empty();
+                status.failures = state
+                    .unavailable(Instant::now())
+                    .map(|(id, receipt)| (id.to_owned(), receipt))
+                    .collect();
                 if !state.is_visible() {
                     status.timer = None;
-                } else if !status.drawn.is_empty()
-                    || state.unavailable(Instant::now()).next().is_some()
-                {
+                } else if !was_empty || !status.failures.is_empty() {
                     cx.notify();
                 }
             }),
-            queues,
+            failures: Vec::new(),
             timer: None,
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: Vec::new(),
         }
     }
@@ -62,12 +68,11 @@ impl Render for QueueStatus {
         let now = Instant::now();
         let mut ticking = false;
         let lines: Vec<_> = self
-            .queues
-            .read(cx)
-            .unavailable(now)
-            .map(|(id, age)| {
-                ticking |= age.is_some();
-                message(id, age, cx)
+            .failures
+            .iter()
+            .map(|(id, receipt)| {
+                ticking |= receipt.is_some();
+                message(id, receipt.map(|r| r.age(now)), cx)
             })
             .collect();
         if ticking && self.timer.is_none() {
@@ -83,11 +88,14 @@ impl Render for QueueStatus {
         if !ticking {
             self.timer = None;
         }
-        self.drawn = lines;
+        #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+        {
+            self.drawn.clone_from(&lines);
+        }
         div()
             .flex_none()
             .text_color(current(cx).text_primary)
             .text_size(metrics(cx).text.sm)
-            .children(self.drawn.iter().cloned().map(|line| div().child(line)))
+            .children(lines.into_iter().map(|line| div().child(line)))
     }
 }

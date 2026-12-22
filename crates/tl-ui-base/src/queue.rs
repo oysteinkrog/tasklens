@@ -34,16 +34,11 @@ impl QueueState {
     }
 
     /// Omit sources awaiting their first response and queues with fresh data.
-    pub fn unavailable(&self, now: Instant) -> impl Iterator<Item = (&str, Option<Duration>)> {
+    pub fn unavailable(&self, now: Instant) -> impl Iterator<Item = (&str, Option<Receipt>)> {
         self.sources
             .iter()
             .filter(move |p| self.visible && !p.pending && p.queue.fresh(now).is_none())
-            .map(move |p| {
-                (
-                    p.config.id.as_str(),
-                    p.queue.last_good().map(|r| r.age(now)),
-                )
-            })
+            .map(|p| (p.config.id.as_str(), p.queue.last_good()))
     }
 
     pub fn worker(&self, host: &str, now: Instant) -> Option<(&Worker, Receipt)> {
