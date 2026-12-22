@@ -1316,3 +1316,171 @@ fn tab_demand_leaves_tray_and_recording_alone(cx: &mut TestAppContext) {
         }
     );
 }
+
+impl Rig {
+    fn press(&mut self, keys: &str) {
+        self.vcx.simulate_keystrokes(keys);
+        self.draw();
+    }
+
+    fn assert_all(&mut self, count: usize) {
+        self.vcx.update(|window, cx| {
+            let main = self.main.read(cx);
+            let page = main.fleet_page.read(cx);
+            assert!(page.focus.is_focused(window));
+            assert_eq!(page.rows(cx).len(), count);
+            assert_eq!(
+                main.host_tabs_view().read(cx).selected(),
+                &tl_ui::window::host_tabs::WindowSelection::All
+            );
+            assert!(!main.is_compact());
+            assert!(TlSettings::state(cx).tabs.show_all_hosts);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn all_keys_focus_and_compact(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["home", "office"]);
+    let local_focus = rig.vcx.update(|window, cx| window.focused(cx).unwrap());
+    for (index, key) in ["ctrl-1", "ctrl-2", "ctrl-3"].into_iter().enumerate() {
+        rig.press("ctrl-shift-a");
+        rig.assert_all(3);
+        rig.press("f11");
+        rig.assert_all(3);
+        assert!(rig.drawn_tabs().iter().all(|(_, selected, _)| !selected));
+        rig.press(key);
+        assert_eq!(rig.shown(), index);
+        assert!(rig.drawn_tabs()[index].1);
+        if index == 0 {
+            rig.vcx
+                .update(|window, _| assert!(local_focus.is_focused(window)));
+        }
+    }
+    rig.press("f11");
+    assert!(rig.vcx.read_entity(&rig.main, |m, _| m.is_compact()));
+    assert_eq!(rig.active_tab(), Tab::Performance);
+    rig.press("ctrl-shift-a");
+    rig.assert_all(3);
+    rig.press("ctrl-1");
+    assert_eq!(rig.active_tab(), Tab::Processes);
+    rig.press("ctrl-3");
+    assert_eq!(rig.active_tab(), Tab::Performance);
+}
+
+#[gpui_kit::test]
+fn all_restore_and_membership(cx: &mut TestAppContext) {
+    let mut state = UiState::default();
+    state.tabs.show_all_hosts = true;
+    state.tabs.last_host = "home".into();
+    let mut rig = boot_with(cx, &["home", "office"], StartTab::LastUsed, state);
+    rig.assert_all(3);
+    assert_eq!(rig.shown(), 1);
+    let enable = |rig: &mut Rig, i: usize, enabled: bool| {
+        rig.vcx
+            .update(|_, cx| TlSettings::update(cx, |d| d.settings.hosts[i].enabled = enabled));
+        rig.draw();
+    };
+    enable(&mut rig, 1, false);
+    rig.assert_all(2);
+    enable(&mut rig, 1, true);
+    rig.assert_all(3);
+    enable(&mut rig, 0, false);
+    rig.assert_all(2);
+    enable(&mut rig, 1, false);
+    assert_eq!(rig.shown(), 0);
+    rig.press("ctrl-shift-a");
+    rig.vcx.update(|window, cx| {
+        assert!(!TlSettings::state(cx).tabs.show_all_hosts);
+        assert!(
+            !rig.main
+                .read(cx)
+                .fleet_page
+                .read(cx)
+                .focus
+                .is_focused(window)
+        );
+    });
+    rig.settle();
+    assert!(rig.local.demands().last().unwrap().process_table);
+}
+
+#[gpui_kit::test]
+fn all_disables_host_actions_and_context_menu(cx: &mut TestAppContext) {
+    use tl_ui_kit::actions::{DisconnectHost, RemoveHost};
+    let mut rig = boot(cx, &["home"]);
+    rig.type_filter("abc");
+    rig.press("ctrl-shift-a");
+    rig.press("alt-2 ctrl-tab ctrl-f f5 escape");
+    rig.vcx.update(|window, cx| {
+        window.dispatch_action(Box::new(DisconnectHost("home".into())), cx);
+        window.dispatch_action(Box::new(RemoveHost("home".into())), cx);
+        let tabs = rig.main.read(cx).host_tabs_view().clone();
+        tabs.update(cx, |t, cx| {
+            t.open_menu(&"home".into(), point(px(10.), px(10.)), window, cx)
+        });
+        assert!(!tl_ui_kit::components::menu::context_menu_open(window, cx));
+    });
+    rig.draw();
+    rig.assert_all(2);
+    rig.press("ctrl-1");
+    assert_eq!(rig.active_tab(), Tab::Processes);
+    assert_eq!(rig.filter_text(Tab::Processes), "abc");
+}
+
+#[gpui_kit::test]
+fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContext) {
+    use tl_model::demand::Demand;
+    let mut rig = boot(cx, &["home", "office"]);
+    let engines = [
+        rig.local.clone(),
+        rig.remotes["home"].clone(),
+        rig.remotes["office"].clone(),
+    ];
+    for engine in &engines {
+        reconnect_fleet(engine);
+    }
+    rig.draw();
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    let check = || {
+        for engine in &engines {
+            assert_eq!(
+                engine.demands().pop().unwrap(),
+                Demand {
+                    device_history: true,
+                    fleet: Some(Default::default()),
+                    ..Default::default()
+                }
+            );
+        }
+    };
+    check();
+    rig.press("f11");
+    rig.settle();
+    check();
+    let count = |rig: &mut Rig| {
+        rig.vcx
+            .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).draws)
+    };
+    let before = count(&mut rig);
+    assert!(before > 0);
+    for value in 1..=60 {
+        for engine in &engines {
+            engine.publish_with(|s| fleet_cpu(s, value as f32));
+        }
+        rig.draw();
+    }
+    assert_eq!(count(&mut rig), before);
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        for row in m.fleet_page.read(cx).rows(cx) {
+            assert_eq!(row.state.read(cx).cpu_pct, Some(60.));
+        }
+    });
+    rig.hide(&engines[0]);
+    for engine in &engines {
+        assert!(engine.demands().last().unwrap().fleet.is_none());
+    }
+    rig.show();
+    check();
+}
