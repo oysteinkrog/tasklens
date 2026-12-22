@@ -304,12 +304,17 @@ impl Rig {
         self.draw();
     }
 
+    fn tab_views(&self) -> Vec<tl_ui::window::host_tabs::DrawnHostTab> {
+        self.vcx
+            .read_entity(&self.main, |m, cx| m.host_tabs_view().read(cx).drawn(cx))
+    }
+
     /// The host tabs as last drawn: (label, selected, tooltip).
     fn drawn_tabs(&mut self) -> Vec<(String, bool, Option<String>)> {
         self.vcx.update(|_, cx| {
             let tabs = self.main.read(cx).host_tabs_view().clone();
             tabs.read(cx)
-                .drawn()
+                .drawn(cx)
                 .iter()
                 .map(|t| {
                     (
@@ -493,7 +498,7 @@ fn host_tabs_missing_last_host_opens_on_this_pc(cx: &mut TestAppContext) {
     assert_eq!(rig.shown(), 0);
 }
 
-/// A failed host shows the reason as its tab tooltip; a connected one has none.
+/// The tooltip keeps the last failure during retries.
 #[gpui_kit::test]
 fn host_tab_failed_tooltip(cx: &mut TestAppContext) {
     let mut rig = boot(cx, &["home", "office"]);
@@ -504,12 +509,32 @@ fn host_tab_failed_tooltip(cx: &mut TestAppContext) {
     rig.vcx.executor().advance_clock(Duration::from_millis(600));
     rig.draw();
     let tabs = rig.drawn_tabs();
-    assert_eq!(tabs[1].2, None, "{tabs:?}");
-    assert_eq!(
-        tabs[2].2.as_deref(),
-        Some("Can't connect: ssh needs a key for office"),
-        "{tabs:?}"
+    assert!(tabs[1].2.as_ref().unwrap().contains("CPU"));
+    assert!(
+        tabs[2]
+            .2
+            .as_ref()
+            .unwrap()
+            .contains("ssh needs a key for office")
     );
+    assert_eq!(rig.tab_views()[2].glyph, Some("×"));
+    rig.statuses
+        .lock()
+        .unwrap()
+        .insert("office".into(), HostLinkStatus::Connecting);
+    rig.tick();
+    let retry = rig.tab_views();
+    let text = retry[2].tooltip.as_ref().unwrap();
+    assert!(text.contains("connecting") && text.contains("ssh needs a key for office"));
+    rig.tick();
+    assert_eq!(rig.tab_views(), retry);
+    rig.vcx.update(|_, cx| cx.set_reduce_motion(false));
+    rig.draw();
+    let before = rig.tab_views();
+    rig.tick();
+    let after = rig.tab_views();
+    assert_eq!(before[..2], after[..2]);
+    assert_ne!(before[2].pulse_low, after[2].pulse_low);
 }
 
 /// The same ProcessKey on the local host and on home opens two Properties windows, one per
@@ -1101,9 +1126,10 @@ fn tab_cpu_follows_each_session_on_both_sides_of_a_switch(cx: &mut TestAppContex
             fleet_cpu(s, home_cpu as f32 - 0.2);
         });
         rig.draw();
-        let tabs = rig.drawn_tabs();
-        assert!(tabs[0].0.ends_with(&format!("{local_cpu}%")), "{tabs:?}");
-        assert!(tabs[1].0.ends_with(&format!("{home_cpu}%")), "{tabs:?}");
+        let tabs = rig.tab_views();
+        assert_eq!(tabs[1].label.as_ref(), "home");
+        assert_eq!(tabs[0].bars[0], Some(local_cpu));
+        assert_eq!(tabs[1].bars[0], Some(home_cpu));
     }
 }
 
@@ -1521,20 +1547,27 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     let before = count(&mut rig);
     assert!(before > 0);
     let initial = drawn(&mut rig);
+    let tabs = rig.tab_views();
     assert_eq!(initial.len(), engines.len());
     for value in 1..=60 {
         engines[1].publish_with(|s| fleet_cpu(s, value as f32));
         rig.draw();
         let rows = drawn(&mut rig);
+        let current = rig.tab_views();
+        assert_eq!(tabs[0], current[0]);
+        assert_eq!(tabs[2], current[2]);
+        assert_eq!(current[1].draws, tabs[1].draws + value);
         assert_eq!(rows[0], initial[0]);
         assert_eq!(rows[2], initial[2]);
         assert_eq!(rows[1].0, initial[1].0 + value);
         assert_eq!(rows[1].1.as_ref(), format!("{value}%"));
     }
     let previous = drawn(&mut rig);
+    let prior_tabs = rig.tab_views();
     engines[1].publish_with(|s| fleet_cpu(s, 60.2));
     rig.draw();
     assert_eq!(drawn(&mut rig), previous);
+    assert_eq!(rig.tab_views(), prior_tabs);
     assert_eq!(count(&mut rig), before);
     rig.hide(&engines[0]);
     for engine in &engines {
@@ -1667,6 +1700,13 @@ fn all_six_host_table(cx: &mut TestAppContext) {
             .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).drawn_rows(cx))
     };
     let rows = labels(&rig);
+    let tabs = rig.tab_views();
+    assert_eq!(tabs[3].glyph, Some("≠"));
+    assert!(tabs[3].bars.is_empty());
+    assert_eq!(tabs[4].bars, [Some(42), Some(25), Some(95), Some(75)]);
+    let tip = tabs[4].tooltip.as_ref().unwrap();
+    assert!(tip.contains("GPU Alpha 95%") && tip.contains("VRAM Beta 75%"));
+    assert_eq!(tabs[5].bars, [Some(0), None]);
     assert_eq!(rows.len(), 6);
     for (i, expected) in [
         (1, "offline 0 s · timeout"),
@@ -1823,4 +1863,63 @@ fn fleet_connecting_pulse_survives_frequent_updates(cx: &mut TestAppContext) {
             assert_eq!(count, reconnecting.1, "pulse at tick {tick}");
         }
     }
+}
+
+#[gpui_kit::test]
+fn shared_gpu_tab_keeps_unknown_load(cx: &mut TestAppContext) {
+    use tl_model::fleet::{FleetGpu, MemoryKind};
+    let mut rig = boot(cx, &["home"]);
+    reconnect_fleet(&rig.remotes["home"]);
+    rig.draw();
+    rig.remotes["home"].publish_with(|s| {
+        fleet_cpu(s, 42.);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.inventory_complete = true;
+        f.installed_count = Some(1);
+        f.devices = Arc::from([FleetGpu {
+            key: "shared".into(),
+            label: "Integrated".into(),
+            index: tl_model::ids::DeviceIdx(0),
+            memory_kind: MemoryKind::Shared,
+            utilization_pct: None,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+        }]);
+    });
+    rig.draw();
+    assert_eq!(rig.tab_views()[1].bars, [Some(42), None, None]);
+}
+
+#[gpui_kit::test]
+fn host_overflow_keeps_all_and_the_selected_host(cx: &mut TestAppContext) {
+    let mut rig = boot(
+        cx,
+        &[
+            "long-host-name-number-one",
+            "long-host-name-number-two",
+            "long-host-name-number-three",
+            "long-host-name-number-four",
+            "long-host-name-number-five",
+            "long-host-name-number-six",
+            "long-host-name-number-seven",
+        ],
+    );
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            d.settings.local.name = "long-local-host-name".into()
+        })
+    });
+    rig.settle();
+    rig.press("ctrl-8");
+    rig.settle();
+    let tabs = rig.tab_views();
+    assert!(tabs.len() < 8);
+    let last = tabs.last().unwrap();
+    assert!(last.selected);
+    assert_eq!(last.label.as_ref(), "long-host-name-number-seven");
+    let all = rig.vcx.debug_bounds("HostTabAll").unwrap();
+    let more = rig.vcx.debug_bounds("HostTabOverflow").unwrap();
+    let active = rig.vcx.debug_bounds("HostTab7").unwrap();
+    assert!(all.left() >= px(0.) && all.right() <= active.left());
+    assert!(active.right() <= more.left() && more.right() <= px(1280.));
 }
