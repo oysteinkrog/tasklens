@@ -1693,6 +1693,43 @@ fn all_six_host_table(cx: &mut TestAppContext) {
         );
     }
     assert!(!rows[3].contains("CPU"));
+    let tree: serde_json::Value = rig.vcx.update(|window, cx| {
+        window.activate_test_accessibility();
+        window.draw(cx).clear(cx);
+        serde_json::from_str(
+            &window
+                .debug_a11y_tree_json()
+                .expect("active AccessKit tree"),
+        )
+        .unwrap()
+    });
+    let nodes = tree["nodes"].as_object().unwrap();
+    let pair = nodes
+        .values()
+        .find(|node| node["aria"]["role"] == "Row" && node["aria"]["label"] == rows[4].as_ref())
+        .expect("accessible host row");
+    let meters: Vec<_> = pair["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| &nodes[id.as_str().unwrap()]["aria"])
+        .filter(|aria| aria["role"] == "Meter")
+        .collect();
+    assert_eq!(meters.len(), 4);
+    for (meter, (label, value)) in meters.iter().zip([
+        ("CPU 42%", 42.),
+        ("RAM 25% · 4.0 GiB used · 9.0 GiB available", 25.),
+        ("GPU 95% +1 · 0 Alpha", 95.),
+        (
+            "VRAM 1 Beta · 75% · 6.0 GiB used / 8.0 GiB total · 2.0 GiB free",
+            75.,
+        ),
+    ]) {
+        assert_eq!(meter["label"], label);
+        assert_eq!(meter["numeric_value"], value);
+        assert_eq!(meter["min_numeric_value"], 0.);
+        assert_eq!(meter["max_numeric_value"], 100.);
+    }
     let mut expected = counts(&rig);
     rig.remotes["pair"].publish_with(|s| publish(s, 43.));
     rig.draw();
