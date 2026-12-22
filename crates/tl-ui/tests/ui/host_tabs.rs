@@ -1127,10 +1127,19 @@ fn tab_demand_tracks_pages_visibility_and_removal(cx: &mut TestAppContext) {
         .update(|_, cx| TlSettings::update(cx, |d| d.settings.fleet.low_activity.for_minutes = 42));
     rig.draw();
     rig.settle();
-    let fleet = tl_model::fleet::FleetDemand {
+    let mut fleet = tl_model::fleet::FleetDemand {
         for_minutes: 42,
         ..Default::default()
     };
+    assert_eq!(last(&home).fleet, Some(fleet.clone()));
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            d.settings.fleet.workload_units =
+                serde_json::from_str(r#"[{"slice":"jobs.slice","unit_glob":"run-*"}]"#).unwrap();
+        })
+    });
+    rig.settle();
+    fleet.workload_units = Arc::from([("jobs.slice".into(), "run-*".into())]);
     let fleet_only = Demand {
         fleet: Some(fleet.clone()),
         ..background.clone()

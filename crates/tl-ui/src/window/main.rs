@@ -1596,14 +1596,14 @@ impl MainWindow {
                 }
             }));
         }
-        let mut low_activity = TlSettings::settings(cx).fleet.low_activity;
+        let mut fleet = TlSettings::settings(cx).fleet.demand();
         // `[[hosts]]` changes add and remove host tabs (UI-SHL-008).
         subs.push(cx.observe_global_in::<TlSettings>(
             window,
             move |this: &mut Self, window, cx| {
-                let next = TlSettings::settings(cx).fleet.low_activity;
-                let changed = low_activity != next;
-                low_activity = next;
+                let next = TlSettings::settings(cx).fleet.demand();
+                let changed = fleet != next;
+                fleet = next;
                 if HostRegistry::sync(cx) {
                     this.rebuild_hosts(window, cx);
                 } else if changed {
@@ -1996,10 +1996,9 @@ impl MainWindow {
 
     fn set_tab_demand(&self, hidden: bool, cx: &mut Context<Self>) {
         use tl_model::demand::{CpuDemand, Demand};
-        use tl_model::fleet::FleetDemand;
 
         let visible = self.hosts.len() > 1 && !hidden;
-        let low = TlSettings::settings(cx).fleet.low_activity;
+        let fleet = TlSettings::settings(cx).fleet.demand();
         let source = self.host_tabs.entity_id();
         for slot in &self.hosts {
             let Some(demand) = slot.host.demand() else {
@@ -2011,15 +2010,12 @@ impl MainWindow {
                     return;
                 }
                 let part = if slot.fleet_summary {
+                    let mut request = fleet.clone();
+                    if !slot.host.capabilities().fleet_units_v1() {
+                        request.workload_units = Arc::default();
+                    }
                     Demand {
-                        fleet: Some(FleetDemand {
-                            for_minutes: if low.is_valid() {
-                                low.for_minutes
-                            } else {
-                                FleetDemand::default().for_minutes
-                            },
-                            ..Default::default()
-                        }),
+                        fleet: Some(request),
                         ..Default::default()
                     }
                 } else {
