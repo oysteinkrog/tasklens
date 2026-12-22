@@ -615,6 +615,7 @@ pub fn table_name(table: TableId, cx: &App) -> SharedString {
         TableId::Services => "table-picker-name-services",
         TableId::Startup => "table-picker-name-startup",
         TableId::Connections => "table-picker-name-connections",
+        TableId::Fleet => "table-picker-name-fleet",
     };
     tr(cx, key)
 }

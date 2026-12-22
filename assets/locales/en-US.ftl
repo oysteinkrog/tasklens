@@ -1600,6 +1600,7 @@ table-picker-name-history = History table
 table-picker-name-services = Services table
 table-picker-name-startup = Startup Apps table
 table-picker-name-connections = Connections table
+table-picker-name-fleet = All machines table
 
 # Low-memory rescue window (UI-PWN-032, E32-009)
 lowmem-window-title = tasklens - Low memory

@@ -33,6 +33,7 @@ pub enum TableId {
     Services,
     Startup,
     Connections,
+    Fleet,
 }
 
 impl TableId {
@@ -44,6 +45,7 @@ impl TableId {
             Self::Services => "services",
             Self::Startup => "startup",
             Self::Connections => "connections",
+            Self::Fleet => "fleet",
         }
     }
 }
@@ -73,7 +75,7 @@ impl TableColumn for ColumnId {
     fn parse(table: TableId, key: &str) -> Option<Self> {
         match table {
             TableId::Processes | TableId::History => ColumnId::from_str(key),
-            TableId::Services | TableId::Startup | TableId::Connections => None,
+            TableId::Services | TableId::Startup | TableId::Connections | TableId::Fleet => None,
         }
     }
 
@@ -92,7 +94,7 @@ impl TableColumn for SysColumnId {
             TableId::Services => SysTable::Services,
             TableId::Startup => SysTable::Startup,
             TableId::Connections => SysTable::Connections,
-            TableId::Processes | TableId::History => return None,
+            TableId::Processes | TableId::History | TableId::Fleet => return None,
         };
         SysColumnId::from_str(sys, key)
     }
