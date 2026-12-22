@@ -129,3 +129,61 @@ impl Provider {
         provider
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{AppContext, TestAppContext};
+    use std::time::UNIX_EPOCH;
+
+    #[gpui_kit::test]
+    fn visible_table_shares_one_provider_and_hiding_clears_workers(cx: &mut TestAppContext) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let reply = include_str!("../../tl-queue/tests/fixtures/jobd-snapshot-fixture.json")
+            .replace("1797842000", &now.to_string());
+        let settings = FleetSettings {
+            workload_sources: vec![WorkloadSource {
+                id: "office".into(),
+                command: vec!["/usr/bin/printf".into(), "%s".into(), reply],
+                refresh_seconds: 30,
+                timeout_seconds: 2,
+            }],
+            worker_map: serde_json::from_str(
+                r#"[{"source_id":"office","worker_id":"home","host_id":"local"}]"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let entity = cx.new(|_| QueueState::default());
+        let visible = |cx: &mut TestAppContext, show| {
+            entity.update(cx, |state, cx| state.sync(&settings, show, cx));
+        };
+        visible(cx, false);
+        visible(cx, true);
+        visible(cx, true);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if entity.read_with(cx, |state, _| {
+                state.worker("local", Instant::now()).is_some()
+            }) {
+                break;
+            }
+            assert!(Instant::now() < end, "no queue response");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        entity.read_with(cx, |state, _| {
+            assert_eq!(state.queues().count(), 1);
+            assert_eq!(state.worker("local", Instant::now()).unwrap().0.id, "home");
+            assert!(state.worker("home", Instant::now()).is_none());
+        });
+        visible(cx, false);
+        entity.read_with(cx, |state, _| {
+            assert!(state.worker("local", Instant::now()).is_none());
+            assert!(state.queues().next().unwrap().1.last_good().is_some());
+        });
+    }
+}
