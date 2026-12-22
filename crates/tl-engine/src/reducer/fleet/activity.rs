@@ -6,7 +6,7 @@ use tl_model::fleet::{FleetDemand, FleetSnapshot, MAX_GPUS, MAX_MINUTES};
 use tl_status::GAP_NS;
 
 const MINUTE: u64 = 60_000_000_000;
-const SLOTS: usize = MAX_MINUTES as usize * 60 + 1;
+const HORIZON: u64 = MAX_MINUTES as u64 * MINUTE;
 type Load = (Arc<str>, Option<f32>);
 
 struct Slot {
@@ -28,8 +28,12 @@ impl Activity {
         {
             self.0.clear();
         }
-        if self.0.len() == SLOTS {
-            self.0.pop_front();
+        // A 1 Hz timer can fire early. Keep the last sample at or before the
+        // boundary to prove coverage, even when the hour spans more than 3,601 ticks.
+        if let Some(start) = f.sample_ns.checked_sub(HORIZON) {
+            while self.0.get(1).is_some_and(|next| next.at <= start) {
+                self.0.pop_front();
+            }
         }
         self.0.push_back(Slot {
             at: f.sample_ns,
@@ -147,6 +151,32 @@ mod tests {
     }
 
     #[test]
+    fn uneven_ticks_keep_the_boundary_but_exclude_its_load() {
+        let mut ring = Activity::default();
+        let mut f = fixture();
+        for t in 0..=3602 {
+            f.cpu_pct = Some(match t {
+                0 => 99.,
+                1 => 85.,
+                _ => 12.,
+            });
+            f.sample_ns = t * SEC;
+            if t > 3600 {
+                f.sample_ns -= SEC / 4;
+            }
+            ring.push(&f);
+            if t >= 3600 {
+                let mut out = f.clone();
+                ring.maxima(f.sample_ns - HORIZON, &mut out);
+                let h = out.health.unwrap();
+                assert!(h.window_complete);
+                assert_eq!(h.cpu_max_pct, Some(if t == 3602 { 12. } else { 85. }));
+                assert_eq!(ring.0.front().unwrap().at, if t == 3602 { SEC } else { 0 });
+            }
+        }
+    }
+
+    #[test]
     fn exact_endpoints_session_warmup_and_gap() {
         let mut ring = Activity::default();
         let mut f = fixture();
@@ -242,7 +272,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ring.0.len(), SLOTS);
+        assert_eq!(ring.0.len(), 3601);
         tick(&mut ring, &mut f, 3606);
         ring.maxima(f.sample_ns - MINUTE, &mut f);
         assert!(!f.health.unwrap().window_complete);
