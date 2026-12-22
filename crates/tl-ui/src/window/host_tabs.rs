@@ -77,29 +77,11 @@ pub fn cpu_percent(snap: &tl_model::snapshot::Snapshot, fleet_summary: bool) -> 
     let value = if fleet_summary {
         snap.fleet.as_ref()?.cpu_pct?
     } else {
-        legacy_cpu(snap)?
+        tl_ui_base::fleet::legacy_cpu(snap)?
     };
     value
         .is_finite()
         .then(|| value.clamp(0., 100.).round() as u8)
-}
-
-fn legacy_cpu(snap: &tl_model::snapshot::Snapshot) -> Option<f32> {
-    use tl_model::devices::DeviceIdentity;
-    use tl_model::ids::{MetricId, SeriesId};
-    let device = snap.devices.find(&DeviceIdentity::CpuPackage)?.idx;
-    let value = snap
-        .series
-        .get(SeriesId {
-            device,
-            metric: MetricId::CPU_TOTAL,
-        })?
-        .samples
-        .iter()
-        .rev()
-        .find(|s| s.is_valid())?
-        .value;
-    Some(value)
 }
 
 impl HostTabs {

@@ -7,6 +7,7 @@ pub mod anim;
 pub mod app_env;
 pub mod demand;
 pub mod engine_link;
+pub mod fleet;
 pub mod focus;
 pub mod host;
 pub mod host_settings;

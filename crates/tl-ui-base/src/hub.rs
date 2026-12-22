@@ -276,6 +276,10 @@ impl EventEmitter<SnapshotChanged> for SnapshotHub {}
 impl EventEmitter<HiddenChanged> for SnapshotHub {}
 impl EventEmitter<LinkChanged> for SnapshotHub {}
 
+/// A failed retry can change the reason without changing the generation.
+pub(crate) struct LinkCheck;
+impl EventEmitter<LinkCheck> for SnapshotHub {}
+
 impl SnapshotHub {
     /// Installs `client.latest()` and spawns the receive task and the 500 ms timer that checks
     /// the hidden state and the link.
@@ -310,6 +314,7 @@ impl SnapshotHub {
                     .update(cx, |hub, cx| {
                         // A lost connection sends no wake, so the link is checked here.
                         hub.check_link(cx);
+                        cx.emit(LinkCheck);
                         hub.check_hidden(tick, cx);
                     })
                     .is_err()

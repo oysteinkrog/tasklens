@@ -30,6 +30,7 @@ use tracing::{info, warn};
 use crate::action_tracker::{ActionTracker, GlobalActionTracker};
 use crate::app_env::{AppEnv, EngineGlobal};
 use crate::demand::{DemandAggregator, GlobalDemand};
+use crate::fleet::FleetList;
 use crate::hosts_api::HostLinkStatus;
 use crate::hub::{GlobalHub, HostClock, SnapshotHub};
 use crate::i18n::tr_args;
@@ -231,6 +232,7 @@ fn same_client(a: &Arc<dyn EngineClient>, b: &Arc<dyn EngineClient>) -> bool {
 /// One host tab: the host's name and its context (UI-SHL-008).
 #[derive(Clone)]
 pub struct HostTab {
+    pub id: Arc<str>,
     pub name: Arc<str>,
     pub host: HostContext,
 }
@@ -245,6 +247,7 @@ const fn first_action_id(n: u64) -> u64 {
 /// `AppEnv::hosts`; without it (the rescue window, most tests) there is only the local host.
 #[derive(Default)]
 pub struct HostRegistry {
+    fleet: Option<Entity<FleetList>>,
     remote: Vec<HostTab>,
     /// The enabled entries of the last sync.
     synced: Option<Vec<HostEntry>>,
@@ -291,6 +294,7 @@ impl HostRegistry {
     pub fn tabs(cx: &mut App) -> Vec<HostTab> {
         let name = Self::local_name(cx);
         let mut tabs = vec![HostTab {
+            id: Arc::from("local"),
             name,
             host: HostContext::local(cx),
         }];
@@ -330,7 +334,32 @@ impl HostRegistry {
         let reg = cx.default_global::<HostRegistry>();
         let local_changed = reg.synced_local.as_ref().is_some_and(|old| *old != local);
         reg.synced_local = Some(local);
-        Self::sync_remote(cx) || local_changed
+        let changed = Self::sync_remote(cx) || local_changed;
+        if changed || cx.global::<Self>().fleet.is_none() {
+            Self::sync_fleet(cx);
+        }
+        changed
+    }
+
+    pub fn fleet(cx: &mut App) -> Entity<FleetList> {
+        if cx.default_global::<Self>().fleet.is_none() {
+            Self::sync(cx);
+        }
+        cx.global::<Self>()
+            .fleet
+            .clone()
+            .expect("sync installed fleet")
+    }
+
+    fn sync_fleet(cx: &mut App) {
+        let list = cx
+            .global::<Self>()
+            .fleet
+            .clone()
+            .unwrap_or_else(|| cx.new(|_| FleetList::default()));
+        cx.global_mut::<Self>().fleet = Some(list.clone());
+        let tabs = Self::tabs(cx);
+        list.update(cx, |list, cx| list.sync(tabs, cx));
     }
 
     /// The remote part of [`Self::sync`].
@@ -365,7 +394,8 @@ impl HostRegistry {
                     }
                 };
                 let kept = old.iter().find(|t| {
-                    *t.name == *entry.name
+                    *t.id == *entry.id
+                        && *t.name == *entry.name
                         && t.host.client().is_some_and(|c| same_client(c, &client))
                 });
                 let tab = match kept {
@@ -380,7 +410,11 @@ impl HostRegistry {
                             first_action_id(made),
                             cx,
                         );
-                        HostTab { name, host }
+                        HostTab {
+                            id: Arc::from(entry.id.as_str()),
+                            name,
+                            host,
+                        }
                     }
                 };
                 remote.push(tab);
@@ -398,7 +432,7 @@ impl HostRegistry {
             || old
                 .iter()
                 .zip(&remote)
-                .any(|(a, b)| a.name != b.name || !a.host.same_host(&b.host));
+                .any(|(a, b)| a.id != b.id || a.name != b.name || !a.host.same_host(&b.host));
         let reg = cx.global_mut::<HostRegistry>();
         reg.remote = remote;
         reg.synced = Some(wanted);
@@ -437,7 +471,8 @@ impl HostRegistry {
         let made = reg.made;
         let name: Arc<str> = Arc::clone(&reg.remote[ix].name);
         let host = HostContext::remote(Arc::clone(&name), client, first_action_id(made), cx);
-        cx.global_mut::<HostRegistry>().remote[ix] = HostTab { name, host };
+        cx.global_mut::<HostRegistry>().remote[ix].host = host;
+        Self::sync_fleet(cx);
         true
     }
 }
