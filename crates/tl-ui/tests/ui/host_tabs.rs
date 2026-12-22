@@ -304,6 +304,15 @@ impl Rig {
         self.draw();
     }
 
+    fn bar_draws(&self) -> (u64, u64) {
+        self.vcx.read_entity(&self.main, |m, cx| {
+            (
+                m.titlebar_view().read(cx).draws,
+                m.host_tabs_view().read(cx).draws,
+            )
+        })
+    }
+
     fn tab_views(&self) -> Vec<tl_ui::window::host_tabs::DrawnHostTab> {
         self.vcx
             .read_entity(&self.main, |m, cx| m.host_tabs_view().read(cx).drawn(cx))
@@ -534,7 +543,9 @@ fn host_tab_failed_tooltip(cx: &mut TestAppContext) {
     rig.vcx.update(|_, cx| cx.set_reduce_motion(false));
     rig.draw();
     let before = rig.tab_views();
+    let bars = rig.bar_draws();
     rig.tick();
+    assert_eq!(rig.bar_draws(), bars);
     let after = rig.tab_views();
     assert_eq!(before[..2], after[..2]);
     assert_ne!(before[2].pulse_low, after[2].pulse_low);
@@ -1554,6 +1565,8 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     assert!(before > 0);
     let initial = drawn(&mut rig);
     let tabs = rig.tab_views();
+    let bars = rig.bar_draws();
+    assert!(bars.0 > 0 && bars.1 > 0);
     assert_eq!(initial.len(), engines.len());
     for value in 1..=60 {
         engines[1].publish_with(|s| fleet_cpu(s, value as f32));
@@ -1575,6 +1588,7 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     assert_eq!(drawn(&mut rig), previous);
     assert_eq!(rig.tab_views(), prior_tabs);
     assert_eq!(count(&mut rig), before);
+    assert_eq!(rig.bar_draws(), bars);
     rig.hide(&engines[0]);
     for engine in &engines {
         assert!(engine.demands().last().unwrap().fleet.is_none());
@@ -1923,6 +1937,11 @@ fn host_overflow_keeps_all_and_the_selected_host(cx: &mut TestAppContext) {
             "long-host-name-number-seven",
         ],
     );
+    rig.vcx.simulate_resize(gpui_kit::size(px(1280.), px(800.)));
+    assert_eq!(
+        rig.vcx.update(|window, _| window.viewport_size().width),
+        px(1280.)
+    );
     rig.vcx.update(|_, cx| {
         TlSettings::update(cx, |d| {
             d.settings.local.name = "long-local-host-name".into()
@@ -1939,6 +1958,18 @@ fn host_overflow_keeps_all_and_the_selected_host(cx: &mut TestAppContext) {
     let all = rig.vcx.debug_bounds("HostTabAll").unwrap();
     let more = rig.vcx.debug_bounds("HostTabOverflow").unwrap();
     let active = rig.vcx.debug_bounds("HostTab7").unwrap();
-    assert!(all.left() >= px(0.) && all.right() <= active.left());
-    assert!(active.right() <= more.left() && more.right() <= px(1280.));
+    let spacer = rig
+        .vcx
+        .debug_bounds("TitleBarDrag")
+        .or_else(|| rig.vcx.debug_bounds("TitleBarSpacer"))
+        .unwrap();
+    let pin = rig.vcx.debug_bounds("TitleBarPin").unwrap();
+    let strip = rig.vcx.debug_bounds("HostTabs").unwrap();
+    assert!(spacer.right() <= strip.left() && strip.right() <= pin.left());
+    for control in [all, active, more] {
+        assert!(control.size.width > px(0.) && control.size.height > px(0.));
+        assert!(control.left() >= strip.left() && control.right() <= strip.right());
+        assert!(control.top() >= strip.top() && control.bottom() <= strip.bottom());
+    }
+    assert!(all.right() <= active.left() && active.right() <= more.left());
 }

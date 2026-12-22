@@ -326,6 +326,8 @@ pub struct TitleBarView {
     settings_versions: (u64, u64),
     _subs: SmallVec<[Subscription; 4]>,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub draws: u64,
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn: Vec<DrawnCaption>,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn_pin: Option<DrawnPin>,
@@ -406,6 +408,8 @@ impl TitleBarView {
             keep_above: keep_above_supported(cx),
             settings_versions: settings_versions(cx),
             _subs: subs,
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+            draws: 0,
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: Vec::new(),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
@@ -811,6 +815,7 @@ impl Render for TitleBarView {
         let theme = current(cx).clone();
         #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
         {
+            self.draws += 1;
             self.drawn.clear();
             self.drawn_pin = None;
         }

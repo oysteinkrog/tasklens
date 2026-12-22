@@ -3536,17 +3536,20 @@ impl Render for MainWindow {
         // Compact view under server decorations: KWin's title bar only, no menu row. A menu
         // opened from its keys brings the row back until the menu closes.
         let titlebar = (client || !compact || self.menu_open).then(|| {
-            // Refreshing a cached parent forces GPUI to redraw every cached tab.
-            let bar = AnyView::from(self.titlebar.clone());
+            let height = bar_height_of(client, s);
+            let bar = AnyView::from(self.titlebar.clone())
+                .cached(StyleRefinement::default().w_full().h(height));
             if self.hosts.len() > 1 {
-                bar.into_any_element()
+                div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(height)
+                    .child(bar)
+                    .child(HostTabs::live_tabs(self.host_tabs.clone()))
+                    .into_any_element()
             } else {
-                bar.cached(
-                    StyleRefinement::default()
-                        .w_full()
-                        .h(bar_height_of(client, s)),
-                )
-                .into_any_element()
+                bar.into_any_element()
             }
         });
         if let Some(status) = &self.machine_status {

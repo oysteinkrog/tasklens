@@ -1,6 +1,7 @@
 //! Host tabs (UI-SHL-008 and UI-FLT-020). Each tab observes its own fleet state.
 use gpui_kit::{AppContext as _, Entity, StyleRefinement, Subscription, WeakEntity};
-use std::sync::Arc;
+use gpui_kit::{Bounds, Pixels, canvas};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 use tl_model::fleet::{MemoryKind, RuleSource};
 use tl_ui_base::{
     fleet::{FleetDisplay, FleetHostState, Tone},
@@ -85,6 +86,11 @@ pub struct DrawnHostTab {
     pub pulse_low: bool,
 }
 
+struct TabSlot {
+    view: Entity<HostTabView>,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
 /// The host tab row. The main window sets its content.
 #[derive(Default)]
 pub struct HostTabs {
@@ -92,6 +98,9 @@ pub struct HostTabs {
     selected: WindowSelection,
     focus: Option<FocusHandle>,
     views: Vec<Entity<HostTabView>>,
+    slots: Vec<TabSlot>,
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub draws: u64,
     available: Option<gpui_kit::Pixels>,
     hidden: Vec<usize>,
     window_hidden: bool,
@@ -168,6 +177,7 @@ impl HostTabs {
                 }
             })
             .collect();
+        self.slots.clear();
         self.tabs = tabs;
         self.selected = selected;
         cx.notify();
@@ -203,6 +213,35 @@ impl HostTabs {
                 });
             }
         }
+    }
+
+    /// Paint the tabs as siblings of the cached title bar. A notification from
+    /// one tab then leaves the title bar and the other tab caches intact.
+    pub(super) fn live_tabs(strip: Entity<Self>) -> impl IntoElement {
+        canvas(
+            move |_, window, cx| {
+                let slots = &strip.read(cx).slots;
+                let mut tabs = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    let bounds = slot.bounds.get();
+                    let style = StyleRefinement::default().size_full();
+                    tabs.push((bounds, slot.view.clone().cached(style).into_any_element()));
+                }
+                for (bounds, tab) in &mut tabs {
+                    tab.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                }
+                tabs
+            },
+            |_, tabs, window, cx| {
+                for (_, mut tab) in tabs {
+                    tab.paint(window, cx);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     pub fn tabs(&self) -> &[HostTabInfo] {
@@ -441,6 +480,10 @@ impl HostTabView {
 
 impl Render for HostTabs {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+        {
+            self.draws += 1;
+        }
         let m = *metrics(cx);
         let s = m.ui_scale;
         let theme = current(cx).clone();
@@ -508,12 +551,21 @@ impl Render for HostTabs {
             }
             visible.push(active);
         }
-        let style = StyleRefinement::default()
-            .flex_none()
-            .w(slot - px(TAB_GAP * s))
-            .h(px(TAB_H * s));
+        // The title bar owns layout. Its cached frames keep these rectangles
+        // until a resize, selection or host list change lays them out again.
+        self.slots.clear();
         for i in visible {
-            row = row.child(self.views[i].clone().cached(style.clone()));
+            let bounds = Rc::new(Cell::new(Bounds::default()));
+            self.slots.push(TabSlot {
+                view: self.views[i].clone(),
+                bounds: bounds.clone(),
+            });
+            row = row.child(
+                canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
+                    .flex_none()
+                    .w(slot - px(TAB_GAP * s))
+                    .h(px(TAB_H * s)),
+            );
         }
         if !self.hidden.is_empty() {
             let strip = view.clone();
