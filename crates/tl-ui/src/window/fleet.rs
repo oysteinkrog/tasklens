@@ -108,6 +108,7 @@ struct HostRow {
     language: u64,
     pulse_low: bool,
     timer: Option<Task<()>>,
+    pulse: Option<Task<()>>,
     _subscription: Subscription,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn: (u64, SharedString),
@@ -127,6 +128,7 @@ impl HostRow {
             columns,
             pulse_low: false,
             timer: None,
+            pulse: None,
             _subscription: cx.observe(&state, |row, _, cx| row.refresh(cx)),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: (0, SharedString::default()),
@@ -147,31 +149,42 @@ impl HostRow {
 
     fn schedule(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let wait = if let Some(since) = state
+        if self.values.connecting && animations_on(cx) {
+            self.timer = None;
+            if self.pulse.is_none() {
+                let timer = cx.background_executor().timer(Duration::from_millis(500));
+                self.pulse = Some(cx.spawn(async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |row, cx| {
+                        row.pulse = None;
+                        row.pulse_low = !row.pulse_low;
+                        row.schedule(cx);
+                        cx.notify();
+                    });
+                }));
+            }
+            return;
+        }
+        self.pulse = None;
+        self.pulse_low = false;
+        let Some(since) = state
             .failure
             .as_ref()
             .map(|(_, since)| *since)
             .or(state.legacy_since)
-        {
-            let age = cx
-                .background_executor()
-                .now()
-                .saturating_duration_since(since);
-            Duration::from_secs((age.as_secs() / 10 + 1) * 10) - age
-        } else if self.values.connecting && animations_on(cx) {
-            Duration::from_millis(500)
-        } else {
+        else {
             self.timer = None;
             return;
         };
+        let age = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(since);
+        let wait = Duration::from_secs((age.as_secs() / 10 + 1) * 10) - age;
         let timer = cx.background_executor().timer(wait);
         self.timer = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |row, cx| {
-                if row.values.connecting {
-                    row.pulse_low = !row.pulse_low;
-                    cx.notify();
-                }
                 row.refresh(cx);
             });
         }));

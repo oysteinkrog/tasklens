@@ -1715,3 +1715,75 @@ fn all_six_host_table(cx: &mut TestAppContext) {
     rig.draw();
     assert!(labels(&rig)[1].contains("offline 3 min"));
 }
+
+#[gpui_kit::test]
+fn fleet_connecting_pulse_survives_frequent_updates(cx: &mut TestAppContext) {
+    use gpui_kit::Background;
+    use tl_ui_base::theme::current;
+
+    let mut rig = boot(cx, &["home"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    rig.remotes["home"].publish_with(|s| legacy_cpu(s, 42.));
+    rig.draw();
+    let state = rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.fleet_page.read(cx).rows(cx)[1].state.clone()
+    });
+    let top = rig
+        .vcx
+        .debug_bounds("FleetPage")
+        .expect("fleet page")
+        .origin
+        .y;
+    let painted = |rig: &mut Rig| {
+        rig.vcx.update(|window, cx| {
+            let theme = current(cx);
+            let quads = window.painted_quads();
+            let count = |color| {
+                quads
+                    .iter()
+                    .filter(|q| {
+                        q.bounds.origin.y.0 >= f32::from(top) * window.scale_factor()
+                            && q.background == Background::from(color)
+                    })
+                    .count()
+            };
+            (
+                count(theme.accent.opacity(0.6)),
+                count(theme.status.warning.opacity(0.35)),
+            )
+        })
+    };
+    let connected = painted(&mut rig);
+    rig.vcx.update(|_, cx| cx.set_reduce_motion(false));
+    rig.statuses
+        .lock()
+        .unwrap()
+        .insert("home".into(), HostLinkStatus::Connecting);
+    rig.remotes["home"].publish_with(|s| legacy_cpu(s, 77.));
+    rig.draw();
+    let reconnecting = painted(&mut rig);
+    assert_eq!(
+        reconnecting.0,
+        connected.0 + 1,
+        "the retained meter dims to 60%"
+    );
+    for tick in 1..=10 {
+        rig.vcx.executor().advance_clock(Duration::from_millis(100));
+        rig.remotes["home"].publish_with(|s| legacy_cpu(s, 77.));
+        // Identical retained readings normally suppress the notification.
+        rig.vcx
+            .update(|_, cx| state.update(cx, |_, cx| cx.notify()));
+        rig.draw();
+        rig.vcx.read_entity(&rig.main, |m, cx| {
+            let page = m.fleet_page.read(cx);
+            assert_eq!(page.drawn_rows(cx)[1].1.as_ref(), "42%");
+        });
+        let count = painted(&mut rig).1;
+        if (5..10).contains(&tick) {
+            assert!(count > reconnecting.1, "pulse at tick {tick}");
+        } else {
+            assert_eq!(count, reconnecting.1, "pulse at tick {tick}");
+        }
+    }
+}
