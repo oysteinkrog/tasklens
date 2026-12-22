@@ -3,8 +3,9 @@ use crate::{
     host::{HostContext, HostRegistry, HostTab},
     hosts_api::HostLinkStatus,
     hub::{ComponentMask, LinkChanged, LinkCheck, SnapshotChanged, UnitCoverage, UnitsExpired},
+    settings_global::TlSettings,
 };
-use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription};
+use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -76,6 +77,7 @@ impl FleetList {
             // A row can outlive its entry until the next render.
             entry.state.update(cx, |s, _| {
                 s.subscriptions.clear();
+                s.expiry = None;
                 s.host = HostContext::default();
             });
             cx.emit(FleetChange::Removed(entry.id));
@@ -185,7 +187,9 @@ pub struct FleetHostState {
     pub link_since: Instant,
     pub failure: Option<(HostLinkStatus, Instant)>,
     pub legacy_since: Option<Instant>,
+    /// Local receipt time while the last fleet sample is fresh.
     pub received_at: Option<Instant>,
+    expiry: Option<Task<()>>,
     pub low_since: Option<Instant>,
     display: Option<FleetDisplay>,
 }
@@ -204,6 +208,7 @@ impl FleetHostState {
             failure: None,
             legacy_since: None,
             received_at: None,
+            expiry: None,
             low_since: None,
             display: None,
         };
@@ -251,6 +256,7 @@ impl FleetHostState {
         }
         self.low_since = None;
         self.received_at = None;
+        self.expiry = None;
         self.refresh(true, cx);
     }
 
@@ -301,6 +307,26 @@ impl FleetHostState {
         }
     }
 
+    // ADR-022 §7 uses one full requested window without a fresh sample.
+    fn watch_sample(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let low = cx
+            .try_global::<TlSettings>()
+            .map(|_| TlSettings::settings(cx).fleet.low_activity)
+            .filter(|low| low.is_valid())
+            .unwrap_or_default();
+        let duration = Duration::from_secs(u64::from(low.for_minutes) * 60);
+        let timer = cx.background_executor().timer(duration);
+        self.received_at = Some(now);
+        self.expiry = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |state, cx| {
+                state.received_at = None;
+                state.low_since = None;
+                cx.emit(FleetEvent::Freshness);
+            });
+        }));
+    }
+
     fn refresh(&mut self, sample: bool, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let link = self.status(cx);
@@ -341,17 +367,16 @@ impl FleetHostState {
             } else {
                 None
             };
-            if self
-                .sample
-                .as_ref()
-                .zip(next.as_ref())
-                .is_some_and(|(a, b)| {
-                    (a.engine_instance, &a.machine_id, a.boot_id)
-                        != (b.engine_instance, &b.machine_id, b.boot_id)
-                })
-            {
+            let previous = self.sample.as_ref().zip(next.as_ref());
+            let same_engine = previous.is_some_and(|(a, b)| {
+                (a.engine_instance, &a.machine_id, a.boot_id)
+                    == (b.engine_instance, &b.machine_id, b.boot_id)
+            });
+            if !same_engine {
                 self.low_since = None;
             }
+            // Replaying the same engine timestamp cannot extend freshness.
+            let repeated = same_engine && previous.is_some_and(|(a, b)| b.sample_ns <= a.sample_ns);
             self.cpu_pct = if caps.fleet_summary_v1() {
                 next.as_ref().and_then(|f| f.cpu_pct)
             } else {
@@ -360,13 +385,19 @@ impl FleetHostState {
             self.gpu = next
                 .as_ref()
                 .map(|f| multigpu(&f.devices, f.installed_count, f.inventory_complete));
-            self.received_at = next.as_ref().map(|_| now);
             self.sample = next;
             self.unit_count = match hub.unit_coverage(cx) {
                 UnitCoverage::Known { total, .. } => Some(total),
                 UnitCoverage::Unknown => None,
             };
+            if self.sample.is_none() {
+                self.received_at = None;
+                self.expiry = None;
+            } else if !repeated {
+                self.watch_sample(now, cx);
+            }
         } else if !live {
+            self.expiry = None;
             self.unit_count = None;
             self.legacy_since = None;
             self.received_at = None;

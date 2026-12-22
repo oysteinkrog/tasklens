@@ -217,6 +217,50 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn silent_connected_host_expires_once_without_unit_coverage(cx: &mut TestAppContext) {
+        let fleet = FakeFleet::new(2);
+        let list = fleet.install(cx);
+        let state = list.read_with(cx, |l, _| l.entries[1].state.clone());
+        cx.update(|cx| TlSettings::update(cx, |d| d.settings.fleet.low_activity.for_minutes = 1));
+        let send = |stamp| fleet.publish(1, stamp, |f| f.cpu_pct = Some(12.));
+        send(100 * SEC);
+        cx.run_until_parked();
+        let expired = Rc::new(Cell::new(0));
+        let count = expired.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&state, move |_, event: &FleetEvent, _| {
+                if *event == FleetEvent::Freshness {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        advance(cx, 30_000);
+        send(130 * SEC);
+        cx.run_until_parked();
+        advance(cx, 30_000);
+        send(130 * SEC);
+        cx.run_until_parked();
+        advance(cx, 29_999);
+        assert_eq!(expired.get(), 0);
+        state.read_with(cx, |s, _| {
+            assert!(s.received_at.is_some());
+            assert!(s.unit_count.is_none());
+        });
+        advance(cx, 1);
+        assert_eq!(expired.get(), 1);
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.link, HostLinkStatus::Connected);
+            assert!(s.received_at.is_none());
+            assert_eq!(s.display().cpu, Some(12));
+        });
+        advance(cx, 60_000);
+        assert_eq!(expired.get(), 1);
+        send(220 * SEC);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert!(s.received_at.is_some()));
+    }
+
+    #[gpui_kit::test]
     fn registry_changes_rebind_and_release_subscriptions(cx: &mut TestAppContext) {
         let fleet = FakeFleet::new(3);
         let list = fleet.install(cx);
