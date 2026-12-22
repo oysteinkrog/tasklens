@@ -26,3 +26,6 @@ pub mod render;
 // The selector tags exist in debug builds only (`tl_ui_base::selector`).
 #[cfg(all(any(test, feature = "test-support"), debug_assertions))]
 pub mod selectors;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod fleet;
