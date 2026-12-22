@@ -1,5 +1,7 @@
 //! Cached host rows and a shared header for All machines.
+mod queue_status;
 mod values;
+use queue_status::QueueStatus;
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
@@ -304,6 +306,7 @@ impl VisibleList {
 }
 
 pub struct FleetPage {
+    queue_status: Entity<QueueStatus>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
     hosts: Entity<FleetList>,
@@ -315,8 +318,10 @@ pub struct FleetPage {
 
 impl FleetPage {
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
+        let queues = cx.new(|_| tl_ui_base::queue::QueueState::default());
         let mut page = Self {
-            queues: cx.new(|_| tl_ui_base::queue::QueueState::default()),
+            queue_status: cx.new(|cx| QueueStatus::new(queues.clone(), cx)),
+            queues,
             focus: cx.focus_handle(),
             hosts,
             columns: Rc::new(columns(cx)),
@@ -326,6 +331,11 @@ impl FleetPage {
         };
         page.sync_rows(cx);
         page
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub fn queue_messages<'a>(&self, cx: &'a App) -> &'a [SharedString] {
+        &self.queue_status.read(cx).drawn
     }
 
     pub fn rows<'a>(&self, cx: &'a App) -> &'a [FleetEntry] {
@@ -407,6 +417,7 @@ impl FleetPage {
                     .flex_col()
                     .h_full()
                     .w(this.columns.total_width() * m.ui_scale)
+                    .child(this.queue_status.clone())
                     .child(page.clone().cached(style))
                     .child(
                         div()

@@ -1981,3 +1981,95 @@ fn host_overflow_keeps_all_and_the_selected_host(cx: &mut TestAppContext) {
     assert_eq!(rig.shown(), 0);
     assert!(rig.tab_views()[0].selected);
 }
+
+#[gpui_kit::test]
+fn capacity_table_without_workloads_polls_and_shows_failures(cx: &mut TestAppContext) {
+    use std::{fs, time::Instant};
+    use tl_ui_settings::fleet::WorkloadSource;
+
+    let mut rig = boot(cx, &["home"]);
+    rig.select_tab(Tab::Information);
+    let information = rig
+        .page::<tl_ui::pages::information::InformationPage>(Tab::Information)
+        .unwrap();
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let fixture = dir.path().join("snapshot");
+    fs::write(
+        &fixture,
+        include_str!("../../../tl-queue/tests/fixtures/jobd-snapshot-fixture.json"),
+    )
+    .unwrap();
+    let command = vec![
+        "/usr/bin/python3".into(),
+        "-c".into(),
+        r#"import json, pathlib, sys, time
+directory = pathlib.Path(sys.argv[1])
+with (directory / 'calls').open('a') as calls:
+    calls.write('poll\n')
+if (directory / 'down').exists():
+    print('{"schema_version":1,"jobd_up":false,"error":"down"}')
+    sys.exit(3)
+snapshot = json.loads((directory / 'snapshot').read_text())
+snapshot['observed_at'] = int(time.time())
+print(json.dumps(snapshot))"#
+            .into(),
+        dir.path().display().to_string(),
+    ];
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |data| {
+            data.settings.fleet.workload_sources.push(WorkloadSource {
+                id: "office".into(),
+                command,
+                refresh_seconds: 1,
+                timeout_seconds: 2,
+            });
+        })
+    });
+    rig.draw();
+    assert!(!calls.exists());
+
+    // Capacity with the panel hidden uses only the All table's Low activity data.
+    rig.press("ctrl-shift-a");
+    rig.assert_all(2);
+    let wait = |rig: &mut Rig, fresh: bool| {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            rig.vcx.run_until_parked();
+            if rig.vcx.read_entity(&rig.main, |main, cx| {
+                let page = main.fleet_page.read(cx);
+                let state = page.queues.read(cx);
+                state.queues().any(|(_, q)| {
+                    q.last_good().is_some() && q.fresh(Instant::now()).is_some() == fresh
+                })
+            }) {
+                break;
+            }
+            assert!(Instant::now() < until, "queue did not change availability");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rig.draw();
+        rig.vcx.read_entity(&rig.main, |main, cx| {
+            main.fleet_page.read(cx).queue_messages(cx).to_vec()
+        })
+    };
+    assert!(wait(&mut rig, true).is_empty());
+    let diagnostics = rig
+        .vcx
+        .read_entity(&information, |page, _| page.copy_all_text());
+    assert!(!diagnostics.is_empty());
+    assert!(!diagnostics.contains("FAKE_CREDENTIAL_FOR_TESTS"));
+    assert!(!diagnostics.contains("/home/fixture/private"));
+    fs::write(dir.path().join("down"), "").unwrap();
+    let messages = wait(&mut rig, false);
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].starts_with("office · Queue unavailable · Last updated "));
+    assert!(messages[0].ends_with(" s ago"));
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    assert!(count() >= 2);
+    rig.press("ctrl-1");
+    let stopped = count();
+    std::thread::sleep(Duration::from_millis(1250));
+    assert_eq!(count(), stopped);
+}

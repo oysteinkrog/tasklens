@@ -16,6 +16,7 @@ pub struct QueueState {
 struct Provider {
     config: WorkloadSource,
     queue: Queue,
+    pending: bool,
     runner: Option<Runner<Snapshot>>,
     _reader: Option<Task<()>>,
     expiry: Option<Task<()>>,
@@ -26,6 +27,19 @@ impl QueueState {
         self.sources
             .iter()
             .map(|p| (p.config.id.as_str(), &p.queue))
+    }
+
+    /// Omit sources awaiting their first response and queues with fresh data.
+    pub fn unavailable(&self, now: Instant) -> impl Iterator<Item = (&str, Option<Duration>)> {
+        self.sources
+            .iter()
+            .filter(move |p| self.visible && !p.pending && p.queue.fresh(now).is_none())
+            .map(move |p| {
+                (
+                    p.config.id.as_str(),
+                    p.queue.last_good().map(|r| r.age(now)),
+                )
+            })
     }
 
     pub fn worker(&self, host: &str, now: Instant) -> Option<(&Worker, Receipt)> {
@@ -45,6 +59,7 @@ impl QueueState {
         cx: &mut Context<Self>,
     ) {
         let source = &mut self.sources[index];
+        source.pending = false;
         let now = Instant::now();
         let refresh = Duration::from_secs(source.config.refresh_seconds.into());
         let deadline = source
@@ -81,8 +96,12 @@ impl QueueState {
             }
         }
         self.map.clone_from(&settings.worker_map);
+        let starting = visible && (!self.visible || changed);
         self.visible = visible;
         for provider in &mut self.sources {
+            if starting {
+                provider.pending = provider.runner.is_some();
+            }
             if let Some(runner) = &provider.runner {
                 runner.set_visible(visible);
             }
@@ -100,6 +119,7 @@ impl Provider {
         let mut provider = Self {
             config: config.clone(),
             queue: Queue::default(),
+            pending: true,
             runner: None,
             _reader: None,
             expiry: None,
@@ -171,6 +191,7 @@ mod tests {
                 config: settings.workload_sources[0].clone(),
                 runner: None,
                 queue: Queue::default(),
+                pending: true,
                 _reader: None,
                 expiry: None,
             }],
