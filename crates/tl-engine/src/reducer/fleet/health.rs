@@ -1,5 +1,7 @@
 //! Fleet uses every qualifying rule, before Overview picks its winner.
 
+use rustc_hash::FxHashSet;
+use std::cmp::Reverse;
 use std::sync::Arc;
 use tl_model::demand::{CpuDemand, Demand};
 use tl_model::devices::DeviceCatalog;
@@ -51,7 +53,7 @@ fn owner(source: Source, devices: &DeviceCatalog) -> Option<SourceId> {
     })
 }
 
-fn inputs(s: &Snapshot, paused: impl Fn(Source) -> bool) -> (Reading, Vec<Coverage>) {
+fn inputs(s: &Snapshot, paused: impl Fn(Source) -> bool) -> (Reading, Vec<(Source, Coverage)>) {
     let mut r = Reading::from_system(s.published_ns, &s.system, &s.devices);
     let mut coverage = Vec::new();
     let mut covered = |source, valid| {
@@ -60,9 +62,7 @@ fn inputs(s: &Snapshot, paused: impl Fn(Source) -> bool) -> (Reading, Vec<Covera
             && owner(source, &s.devices).is_some_and(|id| super::fresh(s, id))
             && let Some(entry) = wire(source, &s.devices)
         {
-            if coverage.len() < MAX_HEALTH_ENTRIES {
-                coverage.push(entry);
-            }
+            coverage.push((source, entry));
             true
         } else {
             false
@@ -140,6 +140,45 @@ fn priority(source: Source) -> u8 {
     }
 }
 
+// Keep evaluating every valid input so a late device can report trouble.
+// Reserve coverage for the rules we send before filling space with quiet inputs.
+fn limit_health(
+    active: &mut smallvec::SmallVec<[Reason; 16]>,
+    coverage: &mut Vec<(Source, Coverage)>,
+    devices: &DeviceCatalog,
+) {
+    if active.len() <= MAX_HEALTH_ENTRIES && coverage.len() <= MAX_HEALTH_ENTRIES {
+        return;
+    }
+    if active.len() > MAX_HEALTH_ENTRIES {
+        active.sort_by_cached_key(|r| {
+            let source = r.rule.source;
+            let order = match source {
+                Source::MemStall | Source::CpuTemp => 0,
+                Source::MemPressure | Source::GpuTemp(_) => 1,
+                Source::SwapIn | Source::CpuThrottle => 2,
+                Source::GpuThrottle(_) => 3,
+                _ => 4,
+            };
+            (
+                Reverse(priority(source)),
+                Reverse(r.for_ns),
+                order,
+                wire(source, devices).and_then(|(_, key)| key),
+            )
+        });
+        active.truncate(MAX_HEALTH_ENTRIES);
+        // CPU can have two active rules. Leave the extra coverage slot empty
+        // rather than claim coverage for a rule that did not fit.
+        let kept: FxHashSet<_> = active.iter().map(|r| r.rule.source).collect();
+        coverage.retain(|(source, _)| kept.contains(source));
+    } else {
+        let live: FxHashSet<_> = active.iter().map(|r| r.rule.source).collect();
+        coverage.sort_by_key(|(source, _)| !live.contains(source));
+    }
+    coverage.truncate(MAX_HEALTH_ENTRIES);
+}
+
 fn rule(reason: &Reason, s: &Snapshot) -> Option<FleetRule> {
     let (source, device_key) = wire(reason.rule.source, &s.devices)?;
     let value = match source {
@@ -199,8 +238,9 @@ impl Health {
                 || owner(source, &s.devices)
                     .is_some_and(|id| s.health.get(id).state == SourceState::Off)
         };
-        let (reading, coverage) = inputs(s, paused);
-        let active = self.rules.step_with_pauses(&reading, paused).active;
+        let (reading, mut coverage) = inputs(s, paused);
+        let mut active = self.rules.step_with_pauses(&reading, paused).active;
+        limit_health(&mut active, &mut coverage, &s.devices);
         let elapsed = now.saturating_sub(self.last.replace(now).unwrap_or(now));
         let winner = active
             .iter()
@@ -235,12 +275,8 @@ impl Health {
             Arc::new(FleetHealth {
                 tone: current,
                 since_ns: if idle && !same { now } else { since },
-                rules: active
-                    .iter()
-                    .filter_map(|r| rule(r, s))
-                    .take(MAX_HEALTH_ENTRIES)
-                    .collect(),
-                coverage: coverage.into(),
+                rules: active.iter().filter_map(|r| rule(r, s)).collect(),
+                coverage: coverage.into_iter().map(|(_, entry)| entry).collect(),
                 window_complete: false,
                 cpu_max_pct: None,
                 gpu_max_pct: Arc::from([]),
@@ -262,6 +298,77 @@ mod tests {
             Arc::make_mut(&mut s.health).sources[id.index()].state = SourceState::Running;
         }
         s
+    }
+
+    #[test]
+    fn oversized_inventory_keeps_late_trouble_and_its_coverage() {
+        use tl_model::{
+            devices::{DeviceEntry, DeviceIdentity},
+            ids::DeviceIdx,
+        };
+        let mut s = running();
+        let mut h = Health::default();
+        Arc::make_mut(&mut s.health).sources[SourceId::GpuDrm.index()].state = SourceState::Running;
+        let last = MAX_HEALTH_ENTRIES as u16;
+        Arc::make_mut(&mut s.devices).entries = (0..=last)
+            .map(|i| {
+                let key: Arc<str> = format!("gpu:{i}").into();
+                DeviceEntry {
+                    idx: DeviceIdx(i),
+                    identity: DeviceIdentity::Gpu {
+                        uuid: [0; 16],
+                        pci_bus_id: key.clone(),
+                    },
+                    generation: 0,
+                    display_name: key.clone(),
+                    present: true,
+                    parent: None,
+                    persistent_key: key,
+                    net_kind: None,
+                    hot_c: None,
+                }
+            })
+            .collect();
+        let sys = Arc::make_mut(&mut s.system);
+        sys.cpu.util_pct = Metric::valid(96.);
+        sys.gpus = (0..=last)
+            .map(|i| {
+                let mut g = crate::workers::gpu_drm::amd_totals(&Default::default(), &[]);
+                g.device = DeviceIdx(i);
+                g.util_pct = Metric::valid(90.);
+                g.throttling = Metric::valid(i == last);
+                (g.device, g)
+            })
+            .collect();
+        let key = s
+            .devices
+            .get(DeviceIdx(last))
+            .unwrap()
+            .persistent_key
+            .clone();
+        for t in 0..=60 {
+            s.published_ns = t * SEC;
+            let f = h.step(&s, None).unwrap();
+            assert_eq!(f.tone, FleetTone::Hot);
+            assert!(f.coverage.len() <= MAX_HEALTH_ENTRIES);
+            assert!(f.rules.iter().any(
+                |r| r.source == RuleSource::GpuThrottle && r.device_key.as_ref() == Some(&key)
+            ));
+            assert!(
+                f.rules
+                    .iter()
+                    .all(|r| f.coverage.contains(&(r.source, r.device_key.clone())))
+            );
+            if t >= 30 {
+                assert_eq!(f.rules.len(), MAX_HEALTH_ENTRIES);
+            }
+        }
+        Arc::make_mut(&mut s.system).memory.psi_full_pct = Metric::valid(3.);
+        s.published_ns += SEC;
+        let f = h.step(&s, None).unwrap();
+        assert_eq!(f.tone, FleetTone::Pressure);
+        assert_eq!(f.rules[0].source, RuleSource::MemStall);
+        assert!(f.coverage.contains(&(RuleSource::MemStall, None)));
     }
 
     #[test]
