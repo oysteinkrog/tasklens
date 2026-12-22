@@ -18,6 +18,9 @@ use tl_model::validity::Validity;
 
 pub use tl_model::snapshot::ComponentMask;
 
+mod units;
+pub use units::{UnitCoverage, UnitsExpired};
+
 /// Calls `window.refresh()` every 1 s while hidden. Stays false until phase 0 settles U-3 (does
 /// KWin cause a render when a minimized window is restored). A separate bead flips it if not.
 pub const REFRESH_WHILE_HIDDEN: bool = false;
@@ -250,6 +253,7 @@ fn note_live_sensors(live: &mut FxHashSet<DeviceIdx>, snap: &Snapshot) {
 pub struct SnapshotHub {
     client: Arc<dyn EngineClient>,
     current: Arc<Snapshot>,
+    unit_expiry: Option<units::Expiry>,
     /// `EngineClient::generation` of `current`.
     generation: u64,
     /// Set when a `SnapshotChanged` is emitted and no render has been noted since.
@@ -315,8 +319,9 @@ impl SnapshotHub {
         let mut live_sensors = FxHashSet::default();
         note_live_sensors(&mut live_sensors, &current);
         let live = client.generation() <= generation;
-        Self {
-            current,
+        let mut hub = Self {
+            current: current.clone(),
+            unit_expiry: None,
             generation,
             live,
             client,
@@ -326,7 +331,9 @@ impl SnapshotHub {
             refresh_while_hidden: REFRESH_WHILE_HIDDEN,
             live_sensors,
             clock: HostClock::local(),
-        }
+        };
+        hub.schedule_units(&current, true, cx);
+        hub
     }
 
     /// A hub for a remote host: like [`SnapshotHub::new`], but its clock is the host's, learned
@@ -400,6 +407,7 @@ impl SnapshotHub {
         } else {
             snap.changed_since(&self.current, &mut changed_series)
         };
+        self.schedule_units(&snap, new_generation, cx);
         self.current = snap;
         if new_generation {
             self.check_link(cx);
