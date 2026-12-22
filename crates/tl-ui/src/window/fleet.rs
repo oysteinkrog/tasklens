@@ -1,69 +1,297 @@
-//! All reads the registry's shared host states. Only list changes invalidate the page.
-use std::sync::Arc;
+//! Cached host rows and a shared header for All machines.
+mod values;
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, Window, div, px,
+    Subscription, Task, Window, accesskit::Role, div, px, relative,
 };
+use std::{rc::Rc, sync::Arc, time::Duration};
 use tl_ui_base::fleet::{FleetEntry, FleetHostState, FleetList};
-use tl_ui_base::i18n::tr;
+use tl_ui_base::i18n::{Strings, tr};
 use tl_ui_base::selector::TlSelector;
-use tl_ui_base::theme::metrics;
+use tl_ui_base::settings_global::animations_on;
+use tl_ui_base::text::style::numeric_style;
+use tl_ui_base::theme::{UiMetrics, current, metrics};
+use tl_ui_kit::components::tooltip::{DELAY_CONTROL, HoverTooltip, TlTooltip};
+use tl_ui_table::table::{
+    columns::{
+        Availability, ColumnAlign, ColumnKind, ColumnLayout, ColumnSpec, TableColumn, TableId,
+    },
+    header::{HeaderCell, HeaderState, TlTreeTableHeader},
+    tree_table::{HeaderLines, TableSort},
+};
+use values::Values;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Column {
+    Host,
+    State,
+    Cpu,
+    Ram,
+    Gpu,
+    Vram,
+    Workload,
+}
+const COLUMNS: [Column; 7] = [
+    Column::Host,
+    Column::State,
+    Column::Cpu,
+    Column::Ram,
+    Column::Gpu,
+    Column::Vram,
+    Column::Workload,
+];
+
+impl TableColumn for Column {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Host => "shell-fleet-host",
+            Self::State => "shell-fleet-state",
+            Self::Cpu => "shell-fleet-cpu",
+            Self::Ram => "shell-fleet-ram",
+            Self::Gpu => "shell-fleet-gpu",
+            Self::Vram => "shell-fleet-vram",
+            Self::Workload => "shell-fleet-workload",
+        }
+    }
+    fn parse(table: TableId, key: &str) -> Option<Self> {
+        COLUMNS
+            .into_iter()
+            .find(|c| table == TableId::Fleet && c.key() == key)
+    }
+    fn pinned_first(self) -> bool {
+        self == Self::Host
+    }
+}
+
+fn columns(cx: &App) -> ColumnLayout<Column> {
+    let specs: Vec<_> = COLUMNS
+        .into_iter()
+        .zip([136., 260., 96., 310., 230., 272., 200.])
+        .map(|(id, width)| {
+            let label = tr(cx, id.key());
+            ColumnSpec {
+                id,
+                label: label.clone(),
+                full_name: label,
+                group: SharedString::default(),
+                align: ColumnAlign::Left,
+                kind: ColumnKind::Text,
+                sortable: true,
+                template: None,
+                default_width: px(width),
+                tooltip: None,
+                availability: Availability::Available,
+                hideable: !id.pinned_first(),
+            }
+        })
+        .collect();
+    ColumnLayout::defaults(TableId::Fleet, &specs, &COLUMNS, &COLUMNS)
+}
+
+struct Sort(Column, bool);
+impl TableSort<Column> for Sort {
+    fn column(&self) -> Column {
+        self.0
+    }
+    fn ascending(&self) -> bool {
+        self.1
+    }
+}
 
 struct HostRow {
     state: Entity<FleetHostState>,
     name: Arc<str>,
-    cpu: Option<u8>,
+    columns: Rc<ColumnLayout<Column>>,
+    values: Values,
+    language: u64,
+    pulse_low: bool,
+    timer: Option<Task<()>>,
     _subscription: Subscription,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn: (u64, SharedString),
 }
 
 impl HostRow {
-    fn new(name: Arc<str>, state: Entity<FleetHostState>, cx: &mut Context<Self>) -> Self {
-        Self {
+    fn new(
+        name: Arc<str>,
+        state: Entity<FleetHostState>,
+        columns: Rc<ColumnLayout<Column>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut row = Self {
+            values: Values::new(&name, state.read(cx), cx),
+            language: cx.global::<Strings>().strings_version,
             name,
-            cpu: state.read(cx).display().cpu,
-            _subscription: cx.observe(&state, |row, state, cx| {
-                let cpu = state.read(cx).display().cpu;
-                if row.cpu != cpu {
-                    row.cpu = cpu;
-                    cx.notify();
-                }
-            }),
+            columns,
+            pulse_low: false,
+            timer: None,
+            _subscription: cx.observe(&state, |row, _, cx| row.refresh(cx)),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: (0, SharedString::default()),
             state,
+        };
+        row.schedule(cx);
+        row
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let next = Values::new(&self.name, self.state.read(cx), cx);
+        if next != self.values {
+            self.values = next;
+            cx.notify();
         }
+        self.schedule(cx);
+    }
+
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let wait = if let Some(since) = state
+            .failure
+            .as_ref()
+            .map(|(_, since)| *since)
+            .or(state.legacy_since)
+        {
+            let age = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(since);
+            Duration::from_secs((age.as_secs() / 10 + 1) * 10) - age
+        } else if self.values.connecting && animations_on(cx) {
+            Duration::from_millis(500)
+        } else {
+            self.timer = None;
+            return;
+        };
+        let timer = cx.background_executor().timer(wait);
+        self.timer = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |row, cx| {
+                if row.values.connecting {
+                    row.pulse_low = !row.pulse_low;
+                    cx.notify();
+                }
+                row.refresh(cx);
+            });
+        }));
     }
 }
 
 impl Render for HostRow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = metrics(cx).ui_scale;
-        let value: SharedString = self
-            .cpu
-            .map_or_else(|| "–".into(), |pct| format!("{pct}%").into());
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = cx.global::<Strings>().strings_version;
+        if self.language != language {
+            self.language = language;
+            self.values = Values::new(&self.name, self.state.read(cx), cx);
+        }
         #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
         {
-            self.drawn = (self.drawn.0 + 1, value.clone());
+            self.drawn = (
+                self.drawn.0 + 1,
+                self.values.cells[Column::Cpu as usize].text.clone(),
+            );
         }
-        div()
+        let m = *metrics(cx);
+        let theme = current(cx).clone();
+        let mut row = div()
+            .id(("FleetRow", self.state.entity_id()))
+            .role(Role::Row)
+            .aria_label(self.values.label.clone())
             .size_full()
             .flex()
             .items_center()
-            .justify_between()
-            .px(px(8. * scale))
-            .child(self.name.to_string())
-            .child(value)
+            .text_color(theme.text_primary);
+        *row.text_style() = numeric_style(&m, m.text.sm);
+        for &col in self.columns.visible_columns().iter() {
+            let cell = &self.values.cells[col as usize];
+            let mut element = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h_full()
+                .w(self.columns.width(col) * m.ui_scale)
+                .px(m.sp[4])
+                .gap(m.sp[2])
+                .overflow_hidden();
+            if col == Column::State && self.values.connecting {
+                element = element.child(
+                    div()
+                        .flex_none()
+                        .size(m.sp[3])
+                        .rounded_full()
+                        .bg(theme.status.warning)
+                        .opacity(if self.pulse_low { 0.35 } else { 1. }),
+                );
+            } else if self.values.dim && !matches!(col, Column::Host | Column::State) {
+                element = element.opacity(0.6);
+            }
+            if let Some(pct) = cell.percent {
+                element = element.child(
+                    div()
+                        .id(col.key())
+                        .role(Role::Meter)
+                        .aria_label(cell.detail.clone())
+                        .flex_none()
+                        .w(m.sp[8])
+                        .h(m.sp[3])
+                        .rounded(m.radius_small)
+                        .overflow_hidden()
+                        .bg(theme.divider)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(f32::from(pct) / 100.))
+                                .bg(theme.accent),
+                        ),
+                );
+            }
+            element = element.child(div().min_w_0().truncate().child(cell.text.clone()));
+            let tip = HoverTooltip::state((col.key(), self.state.entity_id()), window, cx);
+            row = row.child(HoverTooltip::attach(
+                &tip,
+                element,
+                DELAY_CONTROL,
+                TlTooltip::text(cell.detail.clone()).build(),
+                window,
+                cx,
+            ));
+        }
+        row
+    }
+}
+
+/// Keep membership separate from entity lifetime. A change to a reading never sorts the list.
+struct HostBlock {
+    id: Arc<str>,
+    view: Entity<HostRow>,
+    _group: Option<Arc<str>>,
+    member: bool,
+    folded: bool,
+    revealed: bool,
+    children: Vec<Entity<HostRow>>,
+}
+
+#[derive(Default)]
+struct VisibleList {
+    sort: Option<Sort>,
+    blocks: Vec<HostBlock>,
+}
+
+impl VisibleList {
+    fn rows(&self) -> impl Iterator<Item = &Entity<HostRow>> {
+        self.blocks
+            .iter()
+            .filter(|b| b.revealed || b.member && !b.folded)
+            .flat_map(|b| std::iter::once(&b.view).chain(&b.children))
     }
 }
 
 pub struct FleetPage {
     pub focus: FocusHandle,
     hosts: Entity<FleetList>,
-    views: Vec<Entity<HostRow>>,
+    columns: Rc<ColumnLayout<Column>>,
+    list: VisibleList,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub draws: u64,
 }
@@ -73,7 +301,8 @@ impl FleetPage {
         let mut page = Self {
             focus: cx.focus_handle(),
             hosts,
-            views: Vec::new(),
+            columns: Rc::new(columns(cx)),
+            list: VisibleList::default(),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             draws: 0,
         };
@@ -86,79 +315,132 @@ impl FleetPage {
     }
 
     pub(super) fn sync_rows(&mut self, cx: &mut Context<Self>) {
-        let mut old = std::mem::take(&mut self.views);
+        self.list.blocks.retain(|b| {
+            self.hosts
+                .read(cx)
+                .entries
+                .iter()
+                .any(|e| e.id == b.id && e.state == b.view.read(cx).state)
+        });
         for i in 0..self.rows(cx).len() {
             let entry = &self.rows(cx)[i];
-            let view = if let Some(ix) = old.iter().position(|v| v.read(cx).state == entry.state) {
-                let view = old.swap_remove(ix);
-                if view.read(cx).name != entry.name {
-                    let name = entry.name.clone();
-                    view.update(cx, |row, cx| {
+            let name = entry.name.clone();
+            if let Some(block) = self.list.blocks.iter().find(|b| b.id == entry.id) {
+                if block.view.read(cx).name != name {
+                    block.view.update(cx, |row, cx| {
                         row.name = name;
-                        cx.notify();
+                        row.refresh(cx);
                     });
                 }
-                view
             } else {
                 let state = entry.state.clone();
-                let name = entry.name.clone();
-                cx.new(|cx| HostRow::new(name, state, cx))
-            };
-            self.views.push(view);
+                let id = entry.id.clone();
+                let view = cx.new(|cx| HostRow::new(name, state, self.columns.clone(), cx));
+                self.list.blocks.push(HostBlock {
+                    id,
+                    view,
+                    _group: None,
+                    member: true,
+                    folded: false,
+                    revealed: false,
+                    children: Vec::new(),
+                });
+            }
         }
         cx.notify();
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub fn drawn_rows(&self, cx: &App) -> Vec<(u64, SharedString)> {
-        self.views
-            .iter()
+        self.list
+            .rows()
             .map(|view| view.read(cx).drawn.clone())
             .collect()
     }
 
-    /// GPUI invalidates the ancestors of a dirty row. Mount the row caches beside
-    /// the page cache so a sample leaves the header and the other rows alone.
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub fn row_labels(&self, cx: &App) -> Vec<SharedString> {
+        self.list
+            .rows()
+            .map(|view| view.read(cx).values.label.clone())
+            .collect()
+    }
+
+    /// Sibling caches keep a row notification out of the header and other rows.
     pub(super) fn layout(page: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
-        let height = px(28. * metrics(cx).ui_scale);
-        let style = StyleRefinement::default().w_full().h(height);
+        let m = metrics(cx);
+        let height = TlTreeTableHeader::<Column>::height(HeaderLines::One, m);
+        let style = StyleRefinement::default().w_full().h(height).flex_none();
         let this = page.read(cx);
         let rows = this
-            .views
-            .iter()
+            .list
+            .rows()
             .map(|v| v.clone().cached(style.clone()))
             .collect::<Vec<_>>();
         div()
+            .id("FleetTable")
             .tl_selector(|| "FleetPage".into())
             .track_focus(&this.focus)
             .size_full()
-            .flex()
-            .flex_col()
-            .child(page.clone().cached(style))
+            .overflow_x_scroll()
             .child(
                 div()
-                    .id("FleetRows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows),
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .w(this.columns.total_width() * m.ui_scale)
+                    .child(page.clone().cached(style))
+                    .child(
+                        div()
+                            .id("FleetRows")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(rows),
+                    ),
             )
     }
 }
 
 impl Render for FleetPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
         {
             self.draws += 1;
         }
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(8. * metrics(cx).ui_scale))
-            .child(tr(cx, "shell-fleet-host"))
-            .child(tr(cx, "shell-fleet-cpu"))
+        let m = *metrics(cx);
+        let theme = current(cx).clone();
+        let mut layout = (*self.columns).clone();
+        layout.rebuild(m.ui_scale);
+        let mut state = HeaderState::default();
+        for (&id, &x) in layout.visible_columns().iter().zip(layout.offsets().iter()) {
+            let sort = self
+                .list
+                .sort
+                .as_ref()
+                .filter(|s| s.column() == id)
+                .map(TableSort::ascending);
+            state.cells.push(HeaderCell {
+                id,
+                label: tr(cx, id.key()),
+                align: ColumnAlign::Left,
+                x,
+                w: layout.width(id),
+                sort,
+                total: None,
+                fill: None,
+            });
+        }
+        TlTreeTableHeader {
+            layout: &layout,
+            lines: HeaderLines::One,
+            x_offset: px(0.),
+            m: &m,
+            theme: &theme,
+            hairline: UiMetrics::hairline(window),
+            state: &state,
+            listener: Rc::new(|_, _, _| {}),
+        }
+        .render(None, window, cx)
     }
 }
