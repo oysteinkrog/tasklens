@@ -481,7 +481,9 @@ impl Render for HostTabs {
             .position(|&i| self.views[i].read(cx).selected)
         {
             let active = self.hidden.remove(pos);
-            self.hidden.insert(0, visible.pop().unwrap());
+            if let Some(replaced) = visible.pop() {
+                self.hidden.insert(0, replaced);
+            }
             visible.push(active);
         }
         let style = StyleRefinement::default()
