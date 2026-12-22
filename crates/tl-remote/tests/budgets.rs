@@ -1941,6 +1941,8 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         while wake.try_recv().is_ok() {}
         let mut first = None;
         let mut last_version = 0;
+        let mut unit_samples = 0;
+        let mut last_units = None;
         let mut next_stat = Instant::now();
         let cpu_version = || {
             let shown = processes.latest();
@@ -1983,7 +1985,12 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                         last_version = summary.header.version;
                         valid_cpu |= summary.cpu_pct.is_some();
                         assert!(summary.ram_total_bytes.is_some());
-                        assert!(summary.health.is_some() && summary.units.is_none());
+                        assert!(summary.health.is_some());
+                        let stamp = summary.units.as_ref().unwrap().sample_ns;
+                        if last_units != Some(stamp) {
+                            unit_samples += 1;
+                            last_units = Some(stamp);
+                        }
                         if first.is_none() {
                             // Switching to fleet must clear installed page data.
                             let shown = processes.latest();
@@ -1993,7 +2000,21 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                             assert_eq!(apply(&shown, 1, &frame, snap.sequence).unwrap(), *snap);
                         }
                         let elapsed = now.duration_since(*first.get_or_insert(now));
-                        return Some((elapsed.as_nanos() as u64, (*snap).clone()));
+                        // The fixture has no user manager. Fill each real collection
+                        // with eight changing jobs before encoding the frame.
+                        let mut sample = (*snap).clone();
+                        let fleet = Arc::make_mut(sample.fleet.as_mut().unwrap());
+                        let units = Arc::make_mut(fleet.units.as_mut().unwrap());
+                        units.total_matches = Some(8);
+                        units.active = (0..8)
+                            .map(|i| tl_model::fleet::FleetUnit {
+                                name: format!("job-{stamp}-{i}.service").into(),
+                                slice: "builds.slice".into(),
+                                active_since_ns: stamp.saturating_sub(i * SEC),
+                                cpu_time_ns: None,
+                            })
+                            .collect();
+                        return Some((elapsed.as_nanos() as u64, sample));
                     }
                     Err(async_channel::TryRecvError::Empty) => {
                         std::thread::sleep(Duration::from_millis(2))
@@ -2010,10 +2031,16 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                 frame.boot_id,
                 frame.published_ns,
             );
-            assert!(matches!(&frame.fleet, Some(Some(f)) if f.health.is_some()));
+            assert!(
+                matches!(&frame.fleet, Some(Some(f)) if f.health.is_some() && f.units.as_ref().is_some_and(|u| u.active.len() == 8))
+            );
             expected.fleet = frame.fleet.clone();
             assert_eq!(frame, &expected);
         });
+        assert!(
+            (20..=26).contains(&unit_samples),
+            "{unit_samples} unit samples"
+        );
         let fast_samples = cpu_version() - initial_cpu;
         assert!(
             fast_samples >= 8 * WINDOW,
