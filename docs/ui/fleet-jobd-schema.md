@@ -8,6 +8,33 @@ the command and uses the result. Reject versions other than 1.
 All timestamps are integer seconds since the Unix epoch. Counts are integers.
 Resource amounts are JSON numbers and can include fractions.
 
+## Local worker map
+
+On the office desktop, add these entries to `settings.toml`. Use the absolute
+path from `command -v job`. For a remote worker, copy the stable `id` from its
+`[[hosts]]` entry into `host_id` in place of the example value.
+
+```toml
+[[fleet.workload_sources]]
+id = "office"
+command = ["/home/oystein/.local/bin/job", "snapshot", "--json"]
+refresh_seconds = 5
+timeout_seconds = 2
+
+[[fleet.worker_map]]
+source_id = "office"
+worker_id = "local"
+host_id = "local"
+
+[[fleet.worker_map]]
+source_id = "office"
+worker_id = "home"
+host_id = "0123456789abcdef0123456789abcdef"
+```
+
+Each source and worker pair can appear once. Each host can have only one worker
+across all sources. Workers without a match stay unmapped.
+
 ## Reply and exit status
 
 On success the command exits 0 and returns these fields.

@@ -1,5 +1,6 @@
 //! One shared background poller per local queue source (ADR-022 section 12).
 mod command;
+pub mod jobd;
 
 use std::{
     path::Path,
@@ -52,6 +53,15 @@ impl Source {
         self,
         parse: impl Fn(&[u8]) -> Result<T, Failure> + Send + 'static,
     ) -> std::io::Result<Runner<T>> {
+        self.start_notifying(parse, || {})
+    }
+
+    /// Wake the owner after publishing a result. The wakeup must not block.
+    pub fn start_notifying<T: Send + Sync + 'static>(
+        self,
+        parse: impl Fn(&[u8]) -> Result<T, Failure> + Send + 'static,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Runner<T>> {
         let shared = Arc::new(Shared {
             changed: Condvar::new(),
             state: Mutex::new(State {
@@ -66,7 +76,7 @@ impl Source {
         thread::Builder::new()
             .name("queue-provider".into())
             .spawn(move || {
-                worker.poll(self, parse);
+                worker.poll(self, parse, wake);
             })?;
         Ok(Runner(shared))
     }
@@ -158,7 +168,7 @@ impl<T> Shared<T> {
         self.changed.notify_one();
     }
 
-    fn poll(&self, source: Source, parse: impl Fn(&[u8]) -> Result<T, Failure>) {
+    fn poll(&self, source: Source, parse: impl Fn(&[u8]) -> Result<T, Failure>, wake: impl Fn()) {
         let mut failures = 0;
         let mut state = self.state.lock().expect("queue state");
         loop {
@@ -181,6 +191,9 @@ impl<T> Shared<T> {
             }
             let interval = delay(source.refresh, &mut failures, result.is_ok());
             state.latest = Some(Arc::new(Update { received, result }));
+            drop(state);
+            wake();
+            state = self.state.lock().expect("queue state");
             // Keep the original retry deadline across visibility and subscription
             // changes. The next loop still requires an active subscriber.
             let backing_off = failures >= BACKOFF_AFTER;

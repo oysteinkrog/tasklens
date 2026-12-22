@@ -1619,14 +1619,16 @@ impl MainWindow {
                 }
             }));
         }
-        let mut fleet = TlSettings::settings(cx).fleet.demand();
+        let mut fleet = TlSettings::settings(cx).fleet.clone();
         // `[[hosts]]` changes add and remove host tabs (UI-SHL-008).
         subs.push(cx.observe_global_in::<TlSettings>(
             window,
             move |this: &mut Self, window, cx| {
-                let next = TlSettings::settings(cx).fleet.demand();
-                let changed = fleet != next;
-                fleet = next;
+                let next = &TlSettings::settings(cx).fleet;
+                let changed = &fleet != next;
+                if changed {
+                    fleet.clone_from(next);
+                }
                 if HostRegistry::sync(cx) {
                     this.rebuild_hosts(window, cx);
                 } else if changed {
@@ -2038,6 +2040,11 @@ impl MainWindow {
         use tl_model::demand::{CpuDemand, Demand};
 
         let visible = self.hosts.len() > 1 && !hidden;
+        // Every All table shows Low activity, even with the workloads panel hidden.
+        let needed = visible && showing_all(cx);
+        let queues = self.fleet_page.read(cx).queues.clone();
+        let settings = TlSettings::settings(cx).fleet.clone();
+        queues.update(cx, |state, cx| state.sync(&settings, needed, cx));
         self.host_tabs
             .update(cx, |tabs, cx| tabs.set_hidden(hidden, cx));
         let fleet = TlSettings::settings(cx).fleet.demand();

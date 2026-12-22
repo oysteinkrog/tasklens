@@ -16,6 +16,7 @@ pub mod hosts_edit;
 pub mod hub;
 pub mod i18n;
 pub mod motion;
+pub mod queue;
 pub mod registry;
 pub mod request_ends;
 pub mod selector;

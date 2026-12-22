@@ -8130,6 +8130,8 @@ name = "tl-queue"
 version = "1.5.2"
 dependencies = [
  "rustix",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -8230,6 +8232,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tl-model",
+ "tl-queue",
  "tl-ui-settings",
  "tl-ui-testkit",
  "tracing",

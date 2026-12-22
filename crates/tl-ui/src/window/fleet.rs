@@ -304,6 +304,7 @@ impl VisibleList {
 }
 
 pub struct FleetPage {
+    pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
     hosts: Entity<FleetList>,
     columns: Rc<ColumnLayout<Column>>,
@@ -315,6 +316,7 @@ pub struct FleetPage {
 impl FleetPage {
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
         let mut page = Self {
+            queues: cx.new(|_| tl_ui_base::queue::QueueState::default()),
             focus: cx.focus_handle(),
             hosts,
             columns: Rc::new(columns(cx)),

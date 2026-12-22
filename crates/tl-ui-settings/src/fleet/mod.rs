@@ -1,6 +1,8 @@
 //! Client settings for the fleet view (ADR-022).
 
 mod low_activity;
+mod worker_map;
+pub use worker_map::WorkerMap;
 mod workload_sources;
 mod workload_units;
 
@@ -14,6 +16,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FleetSettings {
+    #[serde(skip_serializing_if = "WorkerMap::is_empty")]
+    pub worker_map: WorkerMap,
     pub low_activity: LowActivity,
     pub workload_units: WorkloadUnits,
     #[serde(
