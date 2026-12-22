@@ -68,15 +68,35 @@ fn missing_coverage(d: &FleetDisplay) -> bool {
         })
 }
 
+// First release of each wire format. Compatibility still requires protocol equality.
+// Protocol 5 is the 1.7 example in tasklens-n1ppr.10.
+fn first_engine_version(protocol: u16) -> Option<&'static str> {
+    match protocol {
+        1 => Some("1.1"),
+        2 => Some("1.5.9"),
+        3 => Some("1.6"),
+        5 => Some("1.7"),
+        _ => None,
+    }
+}
+
 fn state_cell(d: &FleetDisplay, age: u64, cx: &App) -> Cell {
     let mut text = match &d.failure {
         Some(HostLinkStatus::Incompatible { engine, needs }) => tr_args(
             cx,
-            "fleet-incompatible",
+            if first_engine_version(*needs).is_some() {
+                "fleet-incompatible"
+            } else {
+                "fleet-incompatible-protocol"
+            },
             &[
                 ("version", engine.app_version.as_ref().into()),
                 ("protocol", engine.proto.into()),
-                ("needs", (*needs).into()),
+                (
+                    "needs",
+                    first_engine_version(*needs).unwrap_or_default().into(),
+                ),
+                ("required", (*needs).into()),
             ],
         )
         .to_string(),

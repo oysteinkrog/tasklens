@@ -1673,7 +1673,7 @@ fn all_six_host_table(cx: &mut TestAppContext) {
         (2, "update engine"),
         (2, "CPU 23%"),
         (2, "RAM unknown"),
-        (3, "engine 1.6.8, needs 5 (protocol 4)"),
+        (3, "engine 1.6.8, needs 1.7 (protocol 4, needs 5)"),
         (4, "RAM 25% · 4.0 GiB used · 9.0 GiB available"),
         (4, "GPU 95% +1 · 0 Alpha"),
         (
