@@ -71,7 +71,10 @@ fn hosts_api(
         }),
         sync: Arc::new(|_| Vec::new()),
         remove: Arc::new(move |name| {
-            disconnected.lock().unwrap().push(name.to_owned());
+            disconnected
+                .lock()
+                .expect("disconnect calls")
+                .push(name.to_owned());
             true
         }),
         reconnect: Arc::new(|name: &str| Err(format!("no reconnect for {name}"))),
@@ -1450,7 +1453,12 @@ fn all_disables_host_actions_and_context_menu(cx: &mut TestAppContext) {
         window.dispatch_action(Box::new(DisconnectHost("home".into())), cx);
     });
     rig.draw();
-    assert!(rig.disconnected.lock().unwrap().is_empty());
+    assert!(
+        rig.disconnected
+            .lock()
+            .expect("disconnect calls")
+            .is_empty()
+    );
     rig.vcx.update(|window, cx| {
         assert!(TlSettings::settings(cx).hosts[0].enabled);
         window.dispatch_action(Box::new(RemoveHost("home".into())), cx);
