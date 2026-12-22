@@ -237,6 +237,9 @@ pub fn build(
     let tab_switch = sliders.tab_switch.clone();
     let host = host.clone();
     TlMenu::build(window, cx, return_focus.clone(), move |menu, window, cx| {
+        if super::host_tabs::showing_all(cx) {
+            return menu.item(tr(cx, "shell-menu-settings-all"), Box::new(OpenSettings));
+        }
         let s = settings_now(cx);
         // The refresh interval and History are host settings, disabled until the engine gave
         // them (ADR-018 Settings).

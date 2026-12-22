@@ -1876,6 +1876,8 @@ pub struct TabsState {
     /// The machine tab shown last: a `[[hosts]]` name, or empty for this PC. Shown at start
     /// when `general.start_tab = "last_used"` and the machine is still in the list.
     pub last_host: String,
+    /// All keeps the last individual host for the next switch.
+    pub show_all_hosts: bool,
 }
 
 impl Default for TabsState {
@@ -1883,6 +1885,7 @@ impl Default for TabsState {
         Self {
             last_tab: Tab::Processes,
             last_host: String::new(),
+            show_all_hosts: false,
         }
     }
 }

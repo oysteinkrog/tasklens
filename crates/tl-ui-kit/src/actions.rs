@@ -30,6 +30,7 @@ use tl_ui_base::settings_global::{SettingKey, SettingValue, TlSettings};
 gpui_kit::actions!(
     tasklens,
     [
+        SelectAllHosts,
         NextTab,
         PrevTab,
         OpenRunDialog,
@@ -220,6 +221,7 @@ pub fn bind_keys_global(cx: &mut App) {
     }
     // After the SelectTab rows, so they win where the "Hosts" context is set.
     let hosts = Some(HOSTS_CONTEXT);
+    bindings.push(KeyBinding::new("ctrl-shift-a", SelectAllHosts, hosts));
     for i in 0..9 {
         bindings.push(KeyBinding::new(
             &format!("ctrl-{}", i + 1),

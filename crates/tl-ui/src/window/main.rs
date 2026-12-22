@@ -55,7 +55,8 @@ use tl_ui_settings::settings::{Decorations, StartTab, WindowState};
 use tracing::{debug, error, info, warn};
 
 use super::filter::{FilterBox, ReturnFocus, shown_on};
-use super::host_tabs::{HostTabInfo, HostTabs, cpu_percent};
+use super::fleet::FleetPage;
+use super::host_tabs::{HostTabInfo, HostTabs, WindowSelection, cpu_percent, showing_all};
 use super::menubar::menu_bar_for;
 use super::settings;
 use super::status::{CHIP_H, CHIP_RESERVE, StatusAction, StatusChanged, StatusChip};
@@ -90,9 +91,9 @@ use tl_ui_kit::actions::{
     CancelWindowPick, ClearFilter, CloseWindow, CycleViewMode, DisconnectHost, EditHost,
     EscapeChain, FocusFilter, GLOBAL_CONTEXT, MinimizeWindow, NextTab, PICKER_CONTEXT, PrevTab,
     Quit, ReconnectHost, RefreshCurrentTab, RemoveHost, SHELL_FILTER_CONTEXT, ScaleDown,
-    ScaleReset, ScaleUp, SelectHost, SelectTab, SetViewMode, ShowMainWindow, ShowSystemInformation,
-    StartWindowPick, ToggleCompactView, ToggleHideSystem, ToggleHistoryMode, ToggleMainWindow,
-    ZoomWindow,
+    ScaleReset, ScaleUp, SelectAllHosts, SelectHost, SelectTab, SetViewMode, ShowMainWindow,
+    ShowSystemInformation, StartWindowPick, ToggleCompactView, ToggleHideSystem, ToggleHistoryMode,
+    ToggleMainWindow, ZoomWindow,
 };
 use tl_ui_kit::components::banner::{TlBanner, TlBannerKind};
 use tl_ui_kit::components::dialog::CONTEXT as DIALOG_CONTEXT;
@@ -481,6 +482,9 @@ pub fn init(cx: &mut App) {
     // F11, View > Compact view, the exit button and the page menu entry (tasklens-qdn1r). The
     // main window and the Performance page follow the saved value.
     cx.on_action(|_: &ToggleCompactView, cx| {
+        if showing_all(cx) {
+            return;
+        }
         TlSettings::update(cx, |d| {
             let compact = &mut d.state.window.compact_view;
             *compact = !*compact;
@@ -826,6 +830,9 @@ fn activate_main(cx: &mut App) {
 /// The caption KWin finds the main window by: `None` (the window titled [`WINDOW_TITLE`])
 /// while the local host is shown, the full title while a remote host is.
 fn main_caption(cx: &App) -> Option<Arc<str>> {
+    if showing_all(cx) {
+        return Some(Arc::from(tr(cx, "shell-host-all-title").as_ref()));
+    }
     let shown = HostContext::shown(cx);
     shown
         .is_remote()
@@ -835,7 +842,7 @@ fn main_caption(cx: &App) -> Option<Arc<str>> {
 /// Sends `KWin(Activate)` for this process's main window, found by its title. Nothing when the
 /// windows snapshot has no such window.
 fn kwin_activate_main(cx: &mut App) {
-    let title = main_window_title(&HostContext::shown(cx));
+    let title = main_caption(cx).unwrap_or_else(|| WINDOW_TITLE.into());
     let Some(internal_id) = HostContext::local_hub(cx).and_then(|hub| {
         let windows = &hub.read(cx).current().windows;
         windows
@@ -1303,6 +1310,7 @@ struct ParkedHost {
 
 /// One host tab of the main window.
 struct HostSlot {
+    id: Arc<str>,
     /// The CPU source negotiated for the installed session.
     fleet_summary: bool,
     name: Arc<str>,
@@ -1321,7 +1329,9 @@ pub struct MainWindow {
     host: HostContext,
     /// Every host, the local host first (UI-SHL-008). `hosts[shown]` is `host`.
     hosts: Vec<HostSlot>,
+    /// Index of the last individual host, including while All is visible.
     shown: usize,
+    pub fleet_page: Entity<FleetPage>,
     /// The host tabs, in the title bar while there is more than one host.
     host_tabs: Entity<HostTabs>,
     /// Reads the link status and flips the connecting pulse while there are host tabs.
@@ -1465,6 +1475,9 @@ impl MainWindow {
             .into_iter()
             .map(|tab| Self::host_slot(tab, window, cx))
             .collect();
+        cx.set_global(WindowSelection::default());
+        let fleet = HostRegistry::fleet(cx);
+        let fleet_page = cx.new(|cx| FleetPage::new(fleet, cx));
         let host_tabs = cx.new(|_| HostTabs::new());
 
         let fps = cx.new(FpsOverlay::new);
@@ -1632,6 +1645,7 @@ impl MainWindow {
             host,
             hosts,
             shown: 0,
+            fleet_page,
             host_tabs,
             _host_tick: None,
             window_active: window.is_window_active(),
@@ -1715,7 +1729,7 @@ impl MainWindow {
 
     /// Selects `tab`. Nothing happens for the active tab or a tab that is not built.
     pub fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if tab == self.active || factory_for(tab, cx).is_none() {
+        if showing_all(cx) || tab == self.active || factory_for(tab, cx).is_none() {
             return;
         }
         self.begin_switch_animation(cx);
@@ -1830,6 +1844,7 @@ impl MainWindow {
             .unwrap_or_default();
         HostSlot {
             fleet_summary: tab.host.capabilities().fleet_summary_v1(),
+            id: tab.id,
             name: tab.name,
             host: tab.host,
             parked: None,
@@ -1867,6 +1882,10 @@ impl MainWindow {
                     this.sync_host_tabs(cx);
                 }
                 if this.host.hub() != Some(hub) {
+                    return;
+                }
+                if showing_all(cx) {
+                    this.note_next_frame(hub.clone(), window, cx);
                     return;
                 }
                 if ev.mask.contains(ComponentMask::HOST_SETTINGS) {
@@ -1925,6 +1944,9 @@ impl MainWindow {
     /// to <host>", or "Connecting to <host>" before the host's first session. `None` while it is
     /// live.
     fn reconnect_text(&self, cx: &App) -> Option<SharedString> {
+        if showing_all(cx) {
+            return None;
+        }
         let hub = self.host.hub()?.read(cx);
         if hub.is_live() {
             return None;
@@ -1943,7 +1965,12 @@ impl MainWindow {
     fn rebuild_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tabs = HostRegistry::tabs(cx);
         if !tabs.iter().any(|t| t.host.same_host(&self.host)) {
-            self.select_host(0, window, cx);
+            if showing_all(cx) {
+                self.swap_host(0, window, cx);
+                self.save_last_host(cx);
+            } else {
+                self.select_host(0, window, cx);
+            }
         }
         let mut old = mem::take(&mut self.hosts);
         let mut hosts = Vec::with_capacity(tabs.len());
@@ -1952,6 +1979,7 @@ impl MainWindow {
                 Some(ix) => {
                     let mut slot = old.swap_remove(ix);
                     slot.name = tab.name;
+                    slot.host = tab.host;
                     hosts.push(slot);
                 }
                 None => hosts.push(Self::host_slot(tab, window, cx)),
@@ -1969,6 +1997,14 @@ impl MainWindow {
             .position(|slot| slot.host.same_host(&self.host))
             .unwrap_or(0);
         self.hosts = hosts;
+        self.host = self.hosts[self.shown].host.clone();
+        self.fleet_page.update(cx, |_, cx| cx.notify());
+        if showing_all(cx) && self.hosts.len() == 1 {
+            self.select_host(0, window, cx);
+        } else if !showing_all(cx) {
+            cx.default_global::<ShellState>().shown_host = Some(self.host.clone());
+            window.set_window_title(&main_window_title(&self.host));
+        }
         self.sync_hosts(cx);
         // A renamed shown machine keeps its saved name in step. This PC is never saved here, so
         // a host list that fills in after the window opened does not clear `last_host`.
@@ -2094,6 +2130,7 @@ impl MainWindow {
             self.hosts
                 .iter()
                 .map(|slot| HostTabInfo {
+                    id: slot.id.clone(),
                     name: Arc::clone(&slot.name),
                     status: HostRegistry::status(&slot.host, cx),
                     cpu: slot
@@ -2105,7 +2142,7 @@ impl MainWindow {
         } else {
             Vec::new()
         };
-        let shown = self.shown;
+        let shown = cx.global::<WindowSelection>().clone();
         self.host_tabs.update(cx, |t, cx| t.set(tabs, shown, cx));
         let view = multi.then(|| AnyView::from(self.host_tabs.clone()));
         self.titlebar
@@ -2140,14 +2177,8 @@ impl MainWindow {
         }
     }
 
-    /// Shows the host tab at `index` (UI-SHL-008). The shown host's pages, filter, main tab and
-    /// status bar are kept for when it is shown again; the new host's are restored, or built
-    /// the first time. Windows opened from a host stay on it. Nothing for the shown host or an
-    /// index past the last tab.
-    pub fn select_host(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index == self.shown || index >= self.hosts.len() {
-            return;
-        }
+    fn deactivate_host(&mut self, cx: &mut Context<Self>) {
+        self.set_paused(false, cx);
         // Picking and a pending `--select-pid` belong to the host shown now.
         self.end_window_pick(cx);
         self.pending_pid = None;
@@ -2158,6 +2189,9 @@ impl MainWindow {
         if let Some(status) = &self.machine_status {
             status.update(cx, |b, cx| b.set_shown(Slot::Main, None, cx));
         }
+    }
+
+    fn swap_host(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let host = self.hosts[index].host.clone();
         let next = match self.hosts[index].parked.take() {
             Some(parked) => parked,
@@ -2171,8 +2205,60 @@ impl MainWindow {
         };
         self.hosts[self.shown].parked = Some(parked);
         self.pages = next.pages;
+        self.active = next.active;
         self.shown = index;
         self.host = host;
+    }
+
+    fn on_select_all(&mut self, _: &SelectAllHosts, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(window, cx);
+    }
+
+    pub fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hosts.len() < 2 || showing_all(cx) {
+            return;
+        }
+        tl_ui_kit::components::menu::close_context_menu(window, cx);
+        if let Some(bar) = menu_bar_for(window.window_handle().window_id(), cx) {
+            bar.update(cx, |bar, cx| bar.close(window, cx));
+        }
+        self.deactivate_host(cx);
+        cx.set_global(WindowSelection::All);
+        cx.default_global::<ShellState>().shown_host = None;
+        TlSettings::update(cx, |d| {
+            d.state.window.compact_view = false;
+            d.state.tabs.show_all_hosts = true;
+        });
+        if self.compact {
+            self.set_compact(false, window, cx);
+        }
+        self.titlebar.update(cx, |bar, cx| {
+            bar.set_menus_hidden(false, cx);
+            cx.notify();
+        });
+        window.set_window_title(&tr(cx, "shell-host-all-title"));
+        self.sync_tab_demand(cx);
+        self.sync_host_tabs(cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    /// The number keys always use registry order, including on All.
+    pub fn select_host(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.hosts.len() || (index == self.shown && !showing_all(cx)) {
+            return;
+        }
+        if !showing_all(cx) {
+            self.deactivate_host(cx);
+        }
+        if index != self.shown {
+            self.swap_host(index, window, cx);
+        }
+        cx.set_global(WindowSelection::Host(self.hosts[index].id.clone()));
+        if TlSettings::state(cx).tabs.show_all_hosts {
+            TlSettings::update(cx, |d| d.state.tabs.show_all_hosts = false);
+            self.titlebar.update(cx, |_, cx| cx.notify());
+        }
         cx.default_global::<ShellState>().shown_host = Some(self.host.clone());
         self.sync_hidden(cx);
         self.sync_tab_demand(cx);
@@ -2185,8 +2271,7 @@ impl MainWindow {
             .update(cx, |bar, cx| bar.set_menus_hidden(summary, cx));
         // `switch_to` with the restored tab already active builds a missing page and wires the
         // tab strip, filter slot, toolbar and status chip to this host.
-        self.active = next.active;
-        self.switch_to(next.active, false, window, cx);
+        self.switch_to(self.active, false, window, cx);
         window.set_window_title(&main_window_title(&self.host));
         self.sync_host_tabs(cx);
         self.save_last_host(cx);
@@ -2196,9 +2281,13 @@ impl MainWindow {
     /// Shows the host tab named `UiState.tabs.last_host`. Nothing when it is this PC or no
     /// longer in the list.
     pub fn show_last_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all = TlSettings::state(cx).tabs.show_all_hosts;
         let name = TlSettings::state(cx).tabs.last_host.clone();
         if let Some(ix) = host_index_named(self.hosts.iter().map(|s| &*s.name), &name) {
             self.select_host(ix, window, cx);
+        }
+        if all {
+            self.select_all(window, cx);
         }
     }
 
@@ -2267,6 +2356,10 @@ impl MainWindow {
 
     /// Focuses the active page's `primary_focus`.
     fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if showing_all(cx) {
+            self.fleet_page.read(cx).focus.clone().focus(window, cx);
+            return;
+        }
         if let Some(page) = &self.pages[self.active as usize] {
             page.handle.primary_focus(cx).focus(window, cx);
         }
@@ -3425,11 +3518,12 @@ impl Render for MainWindow {
                 .child(TlBanner::new(TlBannerKind::Warning, text))
         });
         // Graph summary mode: the summary view takes the place of the tab strip and the page.
-        let summary = (self.active == Tab::Performance)
+        let all = showing_all(cx);
+        let summary = (!all && self.active == Tab::Performance)
             .then(|| self.page_entity::<PerformancePage>(Tab::Performance))
             .flatten()
             .and_then(|p| p.read(cx).summary_view());
-        let shell = summary.is_none();
+        let shell = !all && summary.is_none();
         // The status bar under the tab strip on every tab (UI-PRF-054). Compact view has none.
         let compact = self.compact;
         let bar = self.machine_status.clone().filter(|_| {
@@ -3464,33 +3558,59 @@ impl Render for MainWindow {
                 GLOBAL_CONTEXT
             })
             .track_focus(&self.root_focus)
-            .on_action(cx.listener(Self::on_select_tab))
             .on_action(cx.listener(Self::on_select_host))
-            .on_action(cx.listener(Self::on_reconnect_host))
-            .on_action(cx.listener(Self::on_disconnect_host))
-            .on_action(cx.listener(Self::on_edit_host))
-            .on_action(cx.listener(Self::on_remove_host))
-            .on_action(cx.listener(Self::on_next_tab))
-            .on_action(cx.listener(Self::on_prev_tab))
-            .on_action(cx.listener(Self::on_refresh))
+            .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_minimize))
             .on_action(cx.listener(Self::on_zoom))
-            // Only the main window pauses; secondary windows have no such listener.
-            .on_modifiers_changed(cx.listener(Self::on_modifiers))
-            // window-level on_action handlers (chain edits)
-            .on_action(cx.listener(Self::on_toggle_history))
-            .on_action(cx.listener(Self::on_start_pick))
-            .on_action(cx.listener(Self::on_cancel_pick))
-            .on_action(cx.listener(Self::on_focus_filter))
-            .on_action(cx.listener(Self::on_clear_filter))
-            .on_action(cx.listener(Self::on_show_system_information))
-            .on_action(cx.listener(Self::on_copy_information_all))
-            .on_action(cx.listener(Self::on_go_to_service))
-            .on_action(cx.listener(Self::on_escape_chain))
-            // Bubble phase: sees only keys that no binding and no focused element used.
-            .on_key_down(cx.listener(Self::route_type_to_filter))
+            .when(!all, |el| {
+                el.on_action(cx.listener(Self::on_select_tab))
+                    .on_action(cx.listener(Self::on_reconnect_host))
+                    .on_action(cx.listener(Self::on_disconnect_host))
+                    .on_action(cx.listener(Self::on_edit_host))
+                    .on_action(cx.listener(Self::on_remove_host))
+                    .on_action(cx.listener(Self::on_next_tab))
+                    .on_action(cx.listener(Self::on_prev_tab))
+                    .on_action(cx.listener(Self::on_refresh))
+                    // Only the main window pauses; secondary windows have no such listener.
+                    .on_modifiers_changed(cx.listener(Self::on_modifiers))
+                    // window-level on_action handlers (chain edits)
+                    .on_action(cx.listener(Self::on_toggle_history))
+                    .on_action(cx.listener(Self::on_start_pick))
+                    .on_action(cx.listener(Self::on_cancel_pick))
+                    .on_action(cx.listener(Self::on_focus_filter))
+                    .on_action(cx.listener(Self::on_clear_filter))
+                    .on_action(cx.listener(Self::on_show_system_information))
+                    .on_action(cx.listener(Self::on_copy_information_all))
+                    .on_action(cx.listener(Self::on_go_to_service))
+                    .on_action(cx.listener(Self::on_escape_chain))
+                    // Bubble phase: sees only keys that no binding and no focused element used.
+                    .on_key_down(cx.listener(Self::route_type_to_filter))
+            })
+            .when(all, |el| {
+                use tl_ui_kit::actions::*;
+                // These commands also have app-level handlers.
+                el.on_action(|_: &OpenRunDialog, _, _| {})
+                    .on_action(|_: &OpenHandleSearch, _, _| {})
+                    .on_action(|_: &ToggleMiniWindow, _, _| {})
+                    .on_action(|_: &StartHelperSession, _, _| {})
+                    .on_action(|_: &EndHelperSession, _, _| {})
+                    .on_action(|_: &OpenCollectorHealth, _, _| {})
+                    .on_action(|_: &OpenAdditionalSetup, _, _| {})
+                    .on_action(|_: &GoToConnection, _, _| {})
+                    .on_action(|_: &ToggleHideSystem, _, _| {})
+                    .on_action(|_: &CycleViewMode, _, _| {})
+                    .on_action(|_: &SetViewMode, _, _| {})
+            })
             .children(titlebar)
+            .when(all, |el| {
+                el.child(
+                    div().flex_1().min_h_0().child(
+                        AnyView::from(self.fleet_page.clone())
+                            .cached(StyleRefinement::default().size_full()),
+                    ),
+                )
+            })
             .children(summary.map(|view| {
                 div()
                     .tl_selector(|| "MainWindowSummary".into())

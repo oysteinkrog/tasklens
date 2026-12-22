@@ -155,6 +155,7 @@ maximized = false
 [tabs]
 last_tab = "processes"
 last_host = ""
+show_all_hosts = false
 
 [processes]
 history_mode = false

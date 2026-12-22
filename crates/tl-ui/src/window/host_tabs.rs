@@ -23,7 +23,9 @@ use tl_ui_base::i18n::{tr, tr_args};
 use tl_ui_base::selector::TlSelector;
 use tl_ui_base::text::style::numeric_style;
 use tl_ui_base::theme::{current, metrics};
-use tl_ui_kit::actions::{DisconnectHost, EditHost, ReconnectHost, RemoveHost, SelectHost};
+use tl_ui_kit::actions::{
+    DisconnectHost, EditHost, ReconnectHost, RemoveHost, SelectAllHosts, SelectHost,
+};
 use tl_ui_kit::components::menu::{TlMenu, open_context_menu_at};
 use tl_ui_kit::components::tooltip::{DELAY_CONTROL, HoverTooltip, TlTooltip};
 
@@ -40,9 +42,32 @@ const DOT_GAP: f32 = 6.0;
 /// Opacity of a connecting dot in the off half of its pulse.
 const PULSE_LOW: f32 = 0.35;
 
+/// The main window has one selection across all host pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowSelection {
+    All,
+    Host(Arc<str>),
+}
+
+impl Default for WindowSelection {
+    fn default() -> Self {
+        Self::Host("local".into())
+    }
+}
+
+impl gpui_kit::Global for WindowSelection {}
+
+pub fn showing_all(cx: &App) -> bool {
+    matches!(
+        cx.try_global::<WindowSelection>(),
+        Some(WindowSelection::All)
+    )
+}
+
 /// What one tab shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostTabInfo {
+    pub id: Arc<str>,
     pub name: Arc<str>,
     pub status: HostLinkStatus,
     /// The host's CPU percent, rounded. `None` before the first value.
@@ -63,7 +88,7 @@ pub struct DrawnHostTab {
 #[derive(Default)]
 pub struct HostTabs {
     tabs: Vec<HostTabInfo>,
-    selected: usize,
+    selected: WindowSelection,
     /// The on half of the connecting dot's pulse.
     pulse_on: bool,
     /// Where the context menu sends its actions: the tab row, which sits inside the window.
@@ -89,8 +114,13 @@ impl HostTabs {
         Self::default()
     }
 
-    /// Sets the tabs and the selected index. Notifies only on a change.
-    pub fn set(&mut self, tabs: Vec<HostTabInfo>, selected: usize, cx: &mut Context<Self>) {
+    /// Sets the tabs and the window selection. Notifies only on a change.
+    pub fn set(
+        &mut self,
+        tabs: Vec<HostTabInfo>,
+        selected: WindowSelection,
+        cx: &mut Context<Self>,
+    ) {
         if tabs != self.tabs || selected != self.selected {
             self.tabs = tabs;
             self.selected = selected;
@@ -114,8 +144,8 @@ impl HostTabs {
         &self.tabs
     }
 
-    pub fn selected(&self) -> usize {
-        self.selected
+    pub fn selected(&self) -> &WindowSelection {
+        &self.selected
     }
 
     /// The tabs as last drawn.
@@ -133,6 +163,9 @@ impl HostTabs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selected == WindowSelection::All {
+            return;
+        }
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let name = name.to_string();
         let menu = TlMenu::build(window, cx, focus, move |menu, _, cx| {
@@ -205,8 +238,36 @@ impl Render for HostTabs {
             .items_center()
             .gap(px(TAB_GAP * s))
             .h_full();
+        let all = self.selected == WindowSelection::All;
+        if self.tabs.len() >= 2 {
+            let name = tr(cx, "shell-host-tab-all");
+            let hover = theme.tab_hover;
+            row = row.child(
+                div()
+                    .id("HostTabAll")
+                    .tl_selector(|| "HostTabAll".into())
+                    .role(Role::Tab)
+                    .aria_label(name.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(TAB_H * s))
+                    .px(px(TAB_PAD * s))
+                    .rounded(m.radius_small)
+                    .text_size(m.text.sm)
+                    .text_color(theme.text_primary)
+                    .when(all, |el| el.border_1().border_color(theme.accent))
+                    .hover(move |st| st.bg(hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.dispatch_action(Box::new(SelectAllHosts), cx);
+                    })
+                    .child(name),
+            );
+        }
         for (i, info) in self.tabs.iter().enumerate() {
-            let selected = i == self.selected;
+            let selected = matches!(&self.selected, WindowSelection::Host(id) if id == &info.id);
             let (name, cpu) = Self::label(info);
             let tooltip = Self::tooltip(info, cx);
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
@@ -255,7 +316,7 @@ impl Render for HostTabs {
                     cx.stop_propagation();
                     window.dispatch_action(Box::new(SelectHost(i)), cx);
                 })
-                .when(i > 0, |el| {
+                .when(i > 0 && !all, |el| {
                     let host = info.name.clone();
                     let view = view.clone();
                     el.on_mouse_down(MouseButton::Right, move |ev, window, cx| {

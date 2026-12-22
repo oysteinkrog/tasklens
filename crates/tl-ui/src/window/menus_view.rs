@@ -279,6 +279,17 @@ pub fn build(
     let sliders = sliders.clone();
     let host = host.clone();
     TlMenu::build(window, cx, return_focus.clone(), move |menu, window, cx| {
+        if super::host_tabs::showing_all(cx) {
+            return menu
+                .submenu(
+                    tr(cx, "shell-menu-view-appearance"),
+                    window,
+                    cx,
+                    move |menu, _, cx| appearance_submenu(menu, &sliders, cx),
+                )
+                .submenu(tr(cx, "shell-menu-view-theme"), window, cx, theme_submenu)
+                .item_disabled(tr(cx, "shell-menu-view-compact"), None);
+        }
         let columns = tr(cx, "shell-menu-view-columns");
         let menu = match table {
             Some(table) => menu.submenu(columns, window, cx, move |menu, window, cx| {

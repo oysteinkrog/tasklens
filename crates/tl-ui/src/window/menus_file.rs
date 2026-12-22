@@ -111,6 +111,13 @@ fn open_system_monitor(cx: &mut App) {
 /// Builds the File menu. Item actions go to `return_focus`.
 pub fn build(window: &mut Window, cx: &mut App, return_focus: &FocusHandle) -> Entity<TlMenuPopup> {
     TlMenu::build(window, cx, return_focus.clone(), |menu, _, cx| {
+        if super::host_tabs::showing_all(cx) {
+            return menu
+                .item_disabled(tr(cx, "shell-menu-file-run"), None)
+                .item_disabled(tr(cx, "shell-menu-file-handle-search"), None)
+                .separator()
+                .item(tr(cx, "shell-menu-file-exit"), Box::new(Quit));
+        }
         let menu = menu
             .item(tr(cx, "shell-menu-file-run"), Box::new(OpenRunDialog))
             .item(

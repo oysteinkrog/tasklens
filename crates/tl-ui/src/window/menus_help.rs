@@ -48,6 +48,15 @@ fn open_documentation(cx: &mut App) {
 /// Builds the Help menu. Item actions go to `return_focus`.
 pub fn build(window: &mut Window, cx: &mut App, return_focus: &FocusHandle) -> Entity<TlMenuPopup> {
     TlMenu::build(window, cx, return_focus.clone(), |menu, _, cx| {
+        if super::host_tabs::showing_all(cx) {
+            return menu
+                .item(tr(cx, "shell-menu-help-shortcuts"), Box::new(OpenShortcuts))
+                .item_disabled(tr(cx, "shell-menu-help-sysinfo"), None)
+                .item_disabled(tr(cx, "shell-menu-help-setup"), None)
+                .item(tr(cx, "shell-menu-help-docs"), Box::new(OpenDocumentation))
+                .separator()
+                .item(tr(cx, "shell-menu-help-about"), Box::new(OpenAbout));
+        }
         menu.item(tr(cx, "shell-menu-help-shortcuts"), Box::new(OpenShortcuts))
             .item(
                 tr(cx, "shell-menu-help-sysinfo"),

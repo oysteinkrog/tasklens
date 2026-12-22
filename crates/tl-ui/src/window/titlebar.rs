@@ -756,7 +756,7 @@ impl TitleBarView {
                     ))
                 },
             )
-            .child(toolbar)
+            .when(!super::host_tabs::showing_all(cx), |bar| bar.child(toolbar))
     }
 
     /// The menu row under server decorations (UI-SHL-006): the shared parts, a spacer, then the
