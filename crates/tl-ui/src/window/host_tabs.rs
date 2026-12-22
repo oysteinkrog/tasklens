@@ -169,7 +169,7 @@ impl HostTabs {
                         menu,
                         strip,
                         values: TabValues::new(state.read(cx).display()),
-                        _watch: cx.observe(&state, |v, state, cx| {
+                        _watch: cx.observe(&state, |v: &mut HostTabView, state, cx| {
                             let next = TabValues::new(state.read(cx).display());
                             if next != v.values {
                                 v.values = next;
@@ -418,7 +418,7 @@ struct HostTabView {
 }
 
 impl Render for HostTabs {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = *metrics(cx);
         let s = m.ui_scale;
         let theme = current(cx).clone();
