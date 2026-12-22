@@ -1332,6 +1332,9 @@ fn tab_demand_leaves_tray_and_recording_alone(cx: &mut TestAppContext) {
     };
     assert_eq!(last(), with_tab);
     let home = rig.remotes["home"].clone();
+    // Complete the initial connection before withholding frames from the window.
+    home.publish_with(|s| legacy_cpu(s, 12.));
+    rig.draw();
     rig.hide(&home);
     assert_eq!(last(), tray_only);
     rig.show();
@@ -1897,6 +1900,13 @@ fn shared_gpu_tab_keeps_unknown_load(cx: &mut TestAppContext) {
     });
     rig.draw();
     assert_eq!(rig.tab_views()[1].bars, [Some(42), None, None]);
+    assert!(
+        rig.tab_views()[1]
+            .tooltip
+            .as_ref()
+            .unwrap()
+            .contains("GPU Integrated unknown")
+    );
 }
 
 #[gpui_kit::test]

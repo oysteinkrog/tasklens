@@ -94,6 +94,7 @@ pub struct HostTabs {
     views: Vec<Entity<HostTabView>>,
     available: Option<gpui_kit::Pixels>,
     hidden: Vec<usize>,
+    window_hidden: bool,
 }
 
 impl HostTabs {
@@ -157,16 +158,8 @@ impl HostTabs {
                         menu,
                         strip,
                         values: TabValues::new(state.read(cx).display()),
-                        _watch: cx.observe(&state, |v: &mut HostTabView, state, cx| {
-                            let next = TabValues::new(state.read(cx).display());
-                            if next != v.values {
-                                v.values = next;
-                                if v.values.link != HostLinkStatus::Connecting {
-                                    v.low = false;
-                                }
-                                cx.notify();
-                            }
-                        }),
+                        _watch: cx.observe(&state, |v: &mut HostTabView, _, cx| v.refresh(cx)),
+                        window_hidden: self.window_hidden,
                         state,
                         low: false,
                         #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
@@ -180,7 +173,26 @@ impl HostTabs {
         cx.notify();
     }
 
+    // A parked host can reconnect even when the window has withdrawn demand.
+    pub(super) fn set_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.window_hidden == hidden {
+            return;
+        }
+        self.window_hidden = hidden;
+        for view in &self.views {
+            view.update(cx, |v, cx| {
+                v.window_hidden = hidden;
+                if !hidden {
+                    v.refresh(cx);
+                }
+            });
+        }
+    }
+
     pub fn flip_pulse(&mut self, cx: &mut Context<Self>) {
+        if self.window_hidden {
+            return;
+        }
         let animate = animations_on(cx);
         for view in &self.views {
             let tab = view.read(cx);
@@ -266,8 +278,13 @@ impl TabValues {
                 .iter()
                 .find(|g| Some(&g.device.key) == key.as_ref())
         };
-        let busy = winner(&d.busiest);
-        let full = winner(&d.fullest);
+        let only = d
+            .devices
+            .first()
+            .filter(|_| d.complete && d.installed == Some(1));
+        let busy = winner(&d.busiest).or(only);
+        let full =
+            winner(&d.fullest).or(only.filter(|g| g.device.memory_kind == MemoryKind::Dedicated));
         let mut bars = vec![d.cpu, d.ram_pct];
         if d.installed != Some(0) || !d.complete {
             bars.push(busy.and_then(|g| g.load));
@@ -401,8 +418,25 @@ struct HostTabView {
     _watch: Subscription,
     values: TabValues,
     low: bool,
+    window_hidden: bool,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn: Option<DrawnHostTab>,
+}
+
+impl HostTabView {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.window_hidden {
+            return;
+        }
+        let next = TabValues::new(self.state.read(cx).display());
+        if next != self.values {
+            self.values = next;
+            if self.values.link != HostLinkStatus::Connecting {
+                self.low = false;
+            }
+            cx.notify();
+        }
+    }
 }
 
 impl Render for HostTabs {

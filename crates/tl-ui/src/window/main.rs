@@ -141,7 +141,7 @@ const NO_TYPE_TO_FILTER: [&str; 7] = [
 /// [`tl_ui_kit::actions::HOSTS_CONTEXT`], where Ctrl+1 to Ctrl+9 select hosts (UI-SHL-008).
 const GLOBAL_WITH_HOSTS: &str = "Global Hosts";
 
-/// How often the host tabs read the link status and flip the connecting pulse (1 Hz pulse).
+/// Each half of the 1 Hz connecting pulse.
 const HOST_TICK: Duration = Duration::from_millis(500);
 /// How opaque the page looks while its host reconnects (UI-SHL-008): a cover of the window
 /// background at `1 - RECONNECT_OPACITY` alpha.
@@ -2038,6 +2038,8 @@ impl MainWindow {
         use tl_model::demand::{CpuDemand, Demand};
 
         let visible = self.hosts.len() > 1 && !hidden;
+        self.host_tabs
+            .update(cx, |tabs, cx| tabs.set_hidden(hidden, cx));
         let fleet = TlSettings::settings(cx).fleet.demand();
         let source = self.host_tabs.entity_id();
         for slot in &self.hosts {
