@@ -95,6 +95,7 @@ impl FakeFleet {
 
     pub fn api(&self) -> HostsApi {
         let names = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let targets = Mutex::new(HashMap::new());
         let connected = names.clone();
         let removed = names.clone();
         let reconnect = names.clone();
@@ -104,6 +105,15 @@ impl FakeFleet {
         HostsApi {
             connect: Arc::new(move |entry| {
                 let i = usize::from_str_radix(&entry.id, 16).map_err(|e| e.to_string())?;
+                if targets
+                    .lock()
+                    .expect("fake targets")
+                    .insert(i, entry.target.clone())
+                    .is_some_and(|old| old != entry.target)
+                {
+                    fleet.engines.lock().expect("fake fleet lock")[i] = engine();
+                    fleet.link(i, HostLinkStatus::Connecting);
+                }
                 connected
                     .lock()
                     .expect("fake fleet lock")
@@ -255,6 +265,49 @@ mod tests {
                 FleetChange::Added(id)
             ]
         );
+    }
+
+    #[gpui_kit::test]
+    fn changing_destination_clears_readings_before_first_frame(cx: &mut TestAppContext) {
+        let fleet = FakeFleet::new(2);
+        let list = fleet.install(cx);
+        let state = list.read_with(cx, |l, _| l.entries[1].state.clone());
+        fleet.publish(1, SEC, |f| {
+            f.cpu_pct = Some(82.);
+            f.health = Some(Arc::new(FleetHealth {
+                tone: FleetTone::Calm,
+                since_ns: 0,
+                window_complete: true,
+                coverage: Arc::default(),
+                rules: Arc::default(),
+                cpu_max_pct: Some(82.),
+                gpu_max_pct: Arc::default(),
+            }));
+        });
+        cx.run_until_parked();
+        fleet.link(1, HostLinkStatus::Failed("old target".into()));
+        advance(cx, 500);
+        cx.update(|cx| assert!(HostRegistry::reconnect("host-1", cx)));
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.display().tone, Tone::Offline);
+            assert_eq!(s.cpu_pct, Some(82.));
+            assert!(s.health().is_some() && s.gpu.is_some());
+        });
+        cx.update(|cx| {
+            TlSettings::update(cx, |d| d.settings.hosts[0].target = "other".into());
+            assert!(HostRegistry::sync(cx));
+        });
+        list.read_with(cx, |l, _| assert_eq!(l.entries[1].state, state));
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.display().tone, Tone::Connecting);
+            assert!(s.failure.is_none() && s.display().failure.is_none());
+            assert!(s.sample.is_none() && s.health().is_none() && s.gpu.is_none());
+            assert!(s.cpu_pct.is_none() && s.display().cpu.is_none());
+        });
+        fleet.link(1, HostLinkStatus::Connected);
+        fleet.publish(1, SEC, |f| f.cpu_pct = Some(7.));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(s.cpu_pct, Some(7.)));
     }
 
     #[gpui_kit::test]

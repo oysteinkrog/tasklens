@@ -213,6 +213,17 @@ impl FleetHostState {
 
     fn bind(&mut self, host: HostContext, cx: &mut Context<Self>) {
         self.subscriptions.clear();
+        // Keep dimmed readings across retries only for the same destination.
+        if self.host.target != host.target {
+            self.sample = None;
+            self.gpu = None;
+            self.cpu_pct = None;
+            self.unit_count = None;
+            self.failure = None;
+            self.legacy_since = None;
+            self.link = HostLinkStatus::Connecting;
+            self.link_since = cx.background_executor().now();
+        }
         self.host = host;
         if let Some(hub) = self.host.hub() {
             self.subscriptions

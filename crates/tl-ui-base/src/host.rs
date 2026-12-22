@@ -49,6 +49,7 @@ pub struct HostContext {
     events: Option<Entity<ShellEvents>>,
     /// The host's name when it is a remote host; `None` for the local host.
     remote: Option<Arc<str>>,
+    pub(crate) target: Option<Arc<str>>,
 }
 
 impl HostContext {
@@ -69,6 +70,7 @@ impl HostContext {
             tracker: cx.try_global::<GlobalActionTracker>().map(|g| g.0.clone()),
             events: cx.try_global::<GlobalShellEvents>().map(|g| g.0.clone()),
             remote: None,
+            target: None,
         }
     }
 
@@ -97,6 +99,7 @@ impl HostContext {
             tracker: Some(tracker),
             events: Some(events),
             remote: Some(name),
+            target: None,
         }
     }
 
@@ -135,6 +138,7 @@ impl HostContext {
             tracker,
             events,
             remote: None,
+            target: None,
         }
     }
 
@@ -412,12 +416,13 @@ impl HostRegistry {
                         made += 1;
                         let name: Arc<str> = Arc::from(entry.name.as_str());
                         info!(target: "tasklens::ui", host = %name, "host context built");
-                        let host = HostContext::remote(
+                        let mut host = HostContext::remote(
                             Arc::clone(&name),
                             client,
                             first_action_id(made),
                             cx,
                         );
+                        host.target = Some(Arc::from(entry.target.as_str()));
                         HostTab {
                             id: Arc::from(entry.id.as_str()),
                             name,
@@ -478,7 +483,8 @@ impl HostRegistry {
         reg.made += 1;
         let made = reg.made;
         let name: Arc<str> = Arc::clone(&reg.remote[ix].name);
-        let host = HostContext::remote(Arc::clone(&name), client, first_action_id(made), cx);
+        let mut host = HostContext::remote(Arc::clone(&name), client, first_action_id(made), cx);
+        host.target = cx.global::<HostRegistry>().remote[ix].host.target.clone();
         cx.global_mut::<HostRegistry>().remote[ix].host = host;
         Self::sync_fleet(cx);
         true
