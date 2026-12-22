@@ -136,6 +136,18 @@ impl HostTabs {
             return;
         }
         let fleet = HostRegistry::fleet(cx);
+        // Removing the shown host first selects a survivor in the old window list.
+        // Wait for sync_hosts to install the new list before binding its states.
+        if !tabs.is_empty()
+            && !fleet
+                .read(cx)
+                .entries
+                .iter()
+                .map(|e| &e.id)
+                .eq(tabs.iter().map(|t| &t.id))
+        {
+            return;
+        }
         let mut old = std::mem::take(&mut self.views);
         self.views = tabs
             .iter()
@@ -491,11 +503,7 @@ impl Render for HostTabs {
             .w(slot - px(TAB_GAP * s))
             .h(px(TAB_H * s));
         for i in visible {
-            // The cached title bar forces nested caches to refresh during prepaint.
-            // Defer tab paint until that refresh ends, keeping layout in the row.
-            row = row.child(gpui_kit::deferred(
-                self.views[i].clone().cached(style.clone()),
-            ));
+            row = row.child(self.views[i].clone().cached(style.clone()));
         }
         if !self.hidden.is_empty() {
             let strip = view.clone();
@@ -533,7 +541,9 @@ impl Render for HostTabs {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            .child(row.justify_end())
+            // Keep the row in layout, but prepaint its caches after the title
+            // bar finishes forcing a refresh of its descendants.
+            .child(gpui_kit::deferred(row.justify_end()))
             .on_children_prepainted(move |bounds, _, cx| {
                 if let Some(b) = bounds.first()
                     && b.size.width != width
