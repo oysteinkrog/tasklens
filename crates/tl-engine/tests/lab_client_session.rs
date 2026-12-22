@@ -1503,7 +1503,7 @@ fn local_and_linked_fleet_wake_only_on_new_samples() {
 }
 
 #[test]
-fn hiding_the_window_withdraws_fleet_even_with_background_collection() {
+fn withdrawing_fleet_preserves_background_recording() {
     let mut rig = Rig::new();
     let (remote, _wake) = link();
     let background = Demand {

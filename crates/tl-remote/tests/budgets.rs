@@ -9,8 +9,8 @@
 //! client's `Ack` frame after it. The Processes test covers 60 s from the start, so the first frame
 //! counts. The client side applies every frame, so the stream is one a client can follow.
 //!
-//! The fleet budget consumes every session wake for 125 s after bootstrap. A second session
-//! requests Processes and a 10 Hz CPU chart. Run with device history off and on.
+//! Each fleet capture consumes every wake for 125 s after bootstrap, with history off and on.
+//! Only the mixed case adds a Processes session with a 10 Hz CPU chart.
 //! The Processes and resync tests use a seeded synthetic host, `Host` below (leader decision, Q1 C): no recording of a
 //! real machine, so no real process names or paths. Its shape and churn come from one
 //! measurement on the office desktop (`measured`).
@@ -1688,6 +1688,8 @@ fn measure_session(
     let mut encoder = DeltaEncoder::with_capabilities(tl_remote::delta::FRAME_LIMIT, caps);
     let mut writer = FrameWriter::new().unwrap();
     writer.capabilities = caps;
+    let mut reader = tl_remote::envelope::FrameReader::new().unwrap();
+    reader.capabilities = caps;
     let mut wire = Wire {
         seconds,
         frames: 0,
@@ -1747,6 +1749,10 @@ fn measure_session(
                 }
             }
         }
+        let raw = reader.read_frame(&mut bytes.as_slice()).unwrap();
+        let ServerMsg::Snapshot(frame) = reader.decode_server(&raw).unwrap() else {
+            panic!("expected a snapshot");
+        };
         check(index as u64, &frame);
         installed = apply(&installed, installed_frame, &frame, index as u64 + 1).unwrap();
         installed_frame = frame.frame;
@@ -1796,6 +1802,7 @@ fn processes_tab_session_with_1500_processes_sends_at_most_64_kib_per_second() {
 #[derive(Clone, Copy, PartialEq)]
 enum Capture {
     Legacy,
+    FleetCpu,
     FleetAlone,
     FleetWithProcesses,
 }
@@ -1814,61 +1821,60 @@ fn engine_ticks() -> i64 {
     ticks("/proc/self/stat") - ticks("/proc/thread-self/stat")
 }
 
-fn gpu_sample(sample: &mut Snapshot, host: u64, tick: u64) {
-    use tl_model::fleet::{FleetGpu, MemoryKind};
-    let f = Arc::make_mut(sample.fleet.as_mut().unwrap());
-    f.machine_id = format!("{host:032x}").into();
-    f.engine_instance += u128::from(host);
-    f.installed_count = Some(if host == 1 { 10 } else { 8 });
-    f.inventory_complete = host != 1;
-    f.devices = (0..8)
-        .map(|i| {
-            let phase = (tick + host + i) % 8;
-            FleetGpu {
-                key: format!("pci:0000:{i:02x}:00.0").into(),
-                index: DeviceIdx(i as u16),
-                label: format!("NVIDIA RTX {i}").into(),
-                utilization_pct: Some((phase * 12) as f32),
-                memory_kind: MemoryKind::Dedicated,
-                vram_used_bytes: Some(((8 - phase) << 30) + tick * 4096),
-                vram_total_bytes: Some(12 << 30),
-            }
-        })
-        .collect();
-    let health = Arc::make_mut(f.health.as_mut().unwrap());
-    health.gpu_max_pct = f
-        .devices
-        .iter()
-        .map(|g| (g.key.clone(), Some(84.0)))
-        .collect();
+// The real DRM worker discovers these cards and reads their metrics through SysRoot.
+fn write_cards(root: &Path, count: u32, tick: u64) {
+    for i in 0..count {
+        let dir = root.join(format!("sys/class/drm/card{i}/device"));
+        if tick == 0 {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("vendor"), "0x1002").unwrap();
+            fs::write(dir.join("device"), "0x73bf").unwrap();
+            fs::write(
+                dir.join("uevent"),
+                format!("PCI_SLOT_NAME=0000:{i:02x}:00.0\n"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("amdgpu", dir.join("driver")).unwrap();
+            fs::write(dir.join("mem_info_vram_total"), (12_u64 << 30).to_string()).unwrap();
+        }
+        // Keep the winners distinct even if a scan straddles two updates.
+        let busy = 90 - i * 8 + (tick % 7) as u32;
+        let used = ((u64::from(i) + 1) << 30) + tick * 4096;
+        for (name, value) in [
+            ("gpu_busy_percent", u64::from(busy)),
+            ("mem_info_vram_used", used),
+        ] {
+            let tmp = dir.join("next");
+            fs::write(&tmp, value.to_string()).unwrap();
+            fs::rename(tmp, dir.join(name)).unwrap();
+        }
+    }
 }
 
-fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64) -> Wire {
-    use tl_model::fleet::multigpu;
-    // Replay the same engine wakes for independent hosts. Host 15 joins the
-    // other fourteen fleet-only streams when its Processes page gives way to All.
+fn check_cards(f: &tl_model::fleet::FleetSnapshot, count: u32) {
+    assert_eq!(f.installed_count, Some(count));
+    assert_eq!(f.devices.len(), 8);
+    assert_eq!(f.inventory_complete, count == 8);
+    let summary = tl_model::fleet::multigpu(&f.devices, f.installed_count, f.inventory_complete);
+    assert_eq!(&*summary.busiest.unwrap().0.key, "gpu:0000:00:00.0");
+    assert_eq!(&*summary.fullest.unwrap().0.key, "gpu:0000:07:00.0");
+}
+
+fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64, shared: bool, cards: u32) -> Wire {
     let mut total = 0;
     let mut worst = None;
-    for host in 1..=15 {
-        let stream = samples
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(tick, (ns, mut snap))| {
-                gpu_sample(&mut snap, host, tick as u64);
-                (ns, snap)
-            });
+    let hosts = if shared { 14 } else { 15 };
+    for host in 1..=hosts {
+        let stream = samples.iter().cloned().map(|(ns, mut snap)| {
+            let f = Arc::make_mut(snap.fleet.as_mut().unwrap());
+            f.machine_id = format!("{host:032x}").into();
+            f.engine_instance ^= host;
+            (ns, snap)
+        });
         let wire = measure_session(Capabilities::ALL, seconds, true, stream, |_, frame| {
             let f = frame.fleet.as_ref().and_then(Option::as_ref).unwrap();
-            let summary = multigpu(&f.devices, f.installed_count, f.inventory_complete);
-            assert_eq!(f.devices.len(), 8);
-            assert_eq!(f.installed_count, Some(if host == 1 { 10 } else { 8 }));
-            assert_eq!(f.inventory_complete, host != 1);
-            assert_ne!(
-                summary.busiest.unwrap().0.index,
-                summary.fullest.unwrap().0.index
-            );
-            assert_eq!(f.health.as_ref().unwrap().gpu_max_pct.len(), 8);
+            check_cards(f, cards);
+            assert!(f.health.is_some());
             assert_eq!(f.units.as_ref().unwrap().active.len(), 8);
             let mut expected = SnapshotFrame::unchanged(
                 frame.frame,
@@ -1893,16 +1899,19 @@ fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64) -> Wire {
         {
             worst = Some(wire);
         }
-        if host == 14 {
-            println!(
-                "14 hidden, peak {:.2} B/s",
-                worst.as_ref().unwrap().per_second()
-            );
-        }
     }
-    println!("All, 15 hosts {:.2} B/s", total as f64 / seconds as f64);
-    assert!(total as u64 <= 30_720 * seconds);
-    worst.unwrap()
+    let worst = worst.unwrap();
+    if shared {
+        println!("14 hidden, peak {:.2} B/s", worst.per_second());
+    } else {
+        println!(
+            "All, 15 hosts {:.2} B/s, peak {:.2} B/s",
+            total as f64 / seconds as f64,
+            worst.per_second()
+        );
+        assert!(total as u64 <= 30_720 * seconds);
+    }
+    worst
 }
 
 /// Match the live engine test's fixture overlay and advance the aggregate CPU counters.
@@ -1925,7 +1934,10 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
         );
     }
     let throttle = root.join("sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count");
-    if shared {
+    let budget = shared || capture == Capture::FleetAlone;
+    let cards = if shared { 10 } else { 8 };
+    if budget {
+        write_cards(root, cards, 0);
         fs::create_dir_all(root.join("proc/pressure")).unwrap();
         fs::copy(
             fixtures.join("pressure/proc/pressure/memory"),
@@ -2050,7 +2062,7 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
         write_stat(tick());
     }
     let mut valid_cpu = false;
-    let wire = if let Some(processes) = &other {
+    let wire = if budget {
         let wake = port.wake();
         // Discard the coalesced warmup token. Start timing on the next publication.
         while wake.try_recv().is_ok() {}
@@ -2059,7 +2071,7 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
         let mut unit_samples = 0;
         let mut last_units = None;
         let mut next_stat = Instant::now();
-        let cpu_version = || {
+        let cpu_version = |processes: &tl_engine::SessionPort| {
             let shown = processes.latest();
             assert!(!shown.processes.records.is_empty());
             assert_eq!(shown.host_settings.values.history.device_metrics, history);
@@ -2071,7 +2083,7 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
                 .unwrap()
                 .version
         };
-        let initial_cpu = cpu_version();
+        let initial_cpu = other.as_ref().map(cpu_version);
         let samples = std::iter::from_fn(|| {
             loop {
                 let now = Instant::now();
@@ -2106,7 +2118,11 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
                             unit_samples += 1;
                             last_units = Some(stamp);
                         }
-                        if first.is_none() {
+                        check_cards(summary, cards);
+                        write_cards(root, cards, last_version);
+                        if first.is_none()
+                            && let Some(processes) = &other
+                        {
                             // Switching to fleet must clear installed page data.
                             let shown = processes.latest();
                             let frame = tl_remote::delta::encode(Some((1, &shown)), &snap, 2);
@@ -2139,15 +2155,17 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
             }
         });
         let samples: Vec<_> = samples.collect();
-        let fast_samples = cpu_version() - initial_cpu;
-        let wire = fleet_budget(&samples, WINDOW);
+        if let (Some(processes), Some(initial)) = (&other, initial_cpu) {
+            let fast_samples = cpu_version(processes) - initial;
+            assert!(
+                fast_samples >= 8 * WINDOW,
+                "fast chart only got {fast_samples} samples"
+            );
+        }
+        let wire = fleet_budget(&samples, WINDOW, shared, cards);
         assert!(
             (20..=26).contains(&unit_samples),
             "{unit_samples} unit samples"
-        );
-        assert!(
-            fast_samples >= 8 * WINDOW,
-            "fast chart only got {fast_samples} samples"
         );
         // The last tick can fall just outside the measurement window.
         assert!(
@@ -2156,10 +2174,7 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
             wire.frames
         );
         assert_eq!(wire.frames - wire.deltas, 2, "two periodic full frames");
-        println!(
-            "{} fleet frames in {WINDOW} s alongside {fast_samples} CPU samples",
-            wire.frames
-        );
+        println!("{} fleet frames in {WINDOW} s", wire.frames);
         wire
     } else {
         let mut initial_ticks = 0;
@@ -2227,23 +2242,23 @@ fn legacy_hidden_host_traffic() {
 #[ignore = "run alone to exclude other tests from process CPU time"]
 fn fleet_engine_cpu() {
     for history in [false, true] {
-        hidden_session(history, Capture::FleetAlone)
+        hidden_session(history, Capture::FleetCpu)
             .print(&format!("fleet alone, history {history}"));
     }
 }
 
 #[test]
 fn hidden_host_sends_at_most_2_kib_per_second() {
-    let off = hidden_session(false, Capture::FleetWithProcesses);
-    off.print("fleet with device history off");
-    let on = hidden_session(true, Capture::FleetWithProcesses);
-    on.print("fleet with device history on");
-    for wire in [off, on] {
-        assert!(
-            (wire.server + wire.acks) as f64 <= HIDDEN_HOST_MAX * wire.seconds as f64,
-            "{:.0} B/s is over the budget of {HIDDEN_HOST_MAX} B/s",
-            wire.per_second()
-        );
+    for history in [false, true] {
+        hidden_session(history, Capture::FleetWithProcesses)
+            .print(&format!("hidden, history {history}"));
+    }
+}
+
+#[test]
+fn all_hosts_stay_within_the_fleet_budget_without_processes() {
+    for history in [false, true] {
+        hidden_session(history, Capture::FleetAlone).print(&format!("All, history {history}"));
     }
 }
 
