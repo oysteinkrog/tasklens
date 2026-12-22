@@ -1145,7 +1145,8 @@ pub fn open_main_window_with(
     let (handle, view) = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| {
             let mut this = MainWindow::new(start, window, cx);
-            if last_host {
+            // A fixed start tab chooses the page beneath All.
+            if last_host || TlSettings::state(cx).tabs.show_all_hosts {
                 this.show_last_host(window, cx);
             }
             if !showing_all(cx) && TlSettings::state(cx).tabs.show_all_hosts {

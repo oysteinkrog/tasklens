@@ -1369,6 +1369,19 @@ fn all_keys_focus_and_compact(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn all_restores_with_a_fixed_start_tab(cx: &mut TestAppContext) {
+    let mut state = UiState::default();
+    state.tabs.show_all_hosts = true;
+    state.tabs.last_host = "home".into();
+    state.tabs.last_tab = Tab::Performance;
+    let mut rig = boot_with(cx, &["home"], StartTab::Services, state);
+    rig.assert_all(2);
+    assert_eq!(rig.shown(), 1);
+    rig.press("ctrl-2");
+    assert_eq!(rig.active_tab(), Tab::Services);
+}
+
+#[gpui_kit::test]
 fn all_restore_and_membership(cx: &mut TestAppContext) {
     let mut state = UiState::default();
     state.tabs.show_all_hosts = true;
