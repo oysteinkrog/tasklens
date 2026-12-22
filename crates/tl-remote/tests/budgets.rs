@@ -1822,8 +1822,8 @@ fn engine_ticks() -> i64 {
 }
 
 // The real DRM worker discovers these cards and reads their metrics through SysRoot.
-fn write_cards(root: &Path, count: u32, tick: u64) {
-    for i in 0..count {
+fn write_cards(root: &Path, tick: u64) {
+    for i in 0..10_u32 {
         let dir = root.join(format!("sys/class/drm/card{i}/device"));
         if tick == 0 {
             fs::create_dir_all(&dir).unwrap();
@@ -1851,16 +1851,19 @@ fn write_cards(root: &Path, count: u32, tick: u64) {
     }
 }
 
-fn check_cards(f: &tl_model::fleet::FleetSnapshot, count: u32) {
-    assert_eq!(f.installed_count, Some(count));
+fn check_cards(f: &tl_model::fleet::FleetSnapshot) {
+    assert_eq!(f.installed_count, Some(10));
     assert_eq!(f.devices.len(), 8);
-    assert_eq!(f.inventory_complete, count == 8);
+    assert!(!f.inventory_complete);
+    for (i, gpu) in f.devices.iter().enumerate() {
+        assert_eq!(&*gpu.key, format!("gpu:0000:{i:02x}:00.0"));
+    }
     let summary = tl_model::fleet::multigpu(&f.devices, f.installed_count, f.inventory_complete);
     assert_eq!(&*summary.busiest.unwrap().0.key, "gpu:0000:00:00.0");
     assert_eq!(&*summary.fullest.unwrap().0.key, "gpu:0000:07:00.0");
 }
 
-fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64, shared: bool, cards: u32) -> Wire {
+fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64, shared: bool) -> Wire {
     let mut total = 0;
     let mut worst = None;
     let hosts = if shared { 14 } else { 15 };
@@ -1873,7 +1876,7 @@ fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64, shared: bool, cards: 
         });
         let wire = measure_session(Capabilities::ALL, seconds, true, stream, |_, frame| {
             let f = frame.fleet.as_ref().and_then(Option::as_ref).unwrap();
-            check_cards(f, cards);
+            check_cards(f);
             assert!(f.health.is_some());
             assert_eq!(f.units.as_ref().unwrap().active.len(), 8);
             let mut expected = SnapshotFrame::unchanged(
@@ -1935,9 +1938,8 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
     }
     let throttle = root.join("sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count");
     let budget = shared || capture == Capture::FleetAlone;
-    let cards = if shared { 10 } else { 8 };
     if budget {
-        write_cards(root, cards, 0);
+        write_cards(root, 0);
         fs::create_dir_all(root.join("proc/pressure")).unwrap();
         fs::copy(
             fixtures.join("pressure/proc/pressure/memory"),
@@ -2118,8 +2120,8 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
                             unit_samples += 1;
                             last_units = Some(stamp);
                         }
-                        check_cards(summary, cards);
-                        write_cards(root, cards, last_version);
+                        check_cards(summary);
+                        write_cards(root, last_version);
                         if first.is_none()
                             && let Some(processes) = &other
                         {
@@ -2162,7 +2164,7 @@ fn hidden_session(history: bool, capture: Capture) -> Wire {
                 "fast chart only got {fast_samples} samples"
             );
         }
-        let wire = fleet_budget(&samples, WINDOW, shared, cards);
+        let wire = fleet_budget(&samples, WINDOW, shared);
         assert!(
             (20..=26).contains(&unit_samples),
             "{unit_samples} unit samples"
