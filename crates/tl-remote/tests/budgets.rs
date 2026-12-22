@@ -1753,6 +1753,7 @@ fn measure_session(
         assert!(*installed.processes == *newest.processes);
         assert!(*installed.table == *newest.table);
         assert!(*installed.series == *newest.series);
+        assert_eq!(installed.fleet, newest.fleet);
 
         encoder.on_ack(frame.frame).unwrap();
     }
@@ -1792,9 +1793,123 @@ fn processes_tab_session_with_1500_processes_sends_at_most_64_kib_per_second() {
     );
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Capture {
+    Legacy,
+    FleetAlone,
+    FleetWithProcesses,
+}
+
+// Match the capture probe. Exclude the thread that updates the fixture and encodes frames.
+fn engine_ticks() -> i64 {
+    let ticks = |path| {
+        let stat = fs::read_to_string(path).unwrap();
+        let fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+        fields
+            .skip(11)
+            .take(2)
+            .map(|v| v.parse::<i64>().unwrap())
+            .sum::<i64>()
+    };
+    ticks("/proc/self/stat") - ticks("/proc/thread-self/stat")
+}
+
+fn gpu_sample(sample: &mut Snapshot, host: u64, tick: u64) {
+    use tl_model::fleet::{FleetGpu, MemoryKind};
+    let f = Arc::make_mut(sample.fleet.as_mut().unwrap());
+    f.machine_id = format!("{host:032x}").into();
+    f.engine_instance += u128::from(host);
+    f.installed_count = Some(if host == 1 { 10 } else { 8 });
+    f.inventory_complete = host != 1;
+    f.devices = (0..8)
+        .map(|i| {
+            let phase = (tick + host + i) % 8;
+            FleetGpu {
+                key: format!("pci:0000:{i:02x}:00.0").into(),
+                index: DeviceIdx(i as u16),
+                label: format!("NVIDIA RTX {i}").into(),
+                utilization_pct: Some((phase * 12) as f32),
+                memory_kind: MemoryKind::Dedicated,
+                vram_used_bytes: Some(((8 - phase) << 30) + tick * 4096),
+                vram_total_bytes: Some(12 << 30),
+            }
+        })
+        .collect();
+    let health = Arc::make_mut(f.health.as_mut().unwrap());
+    health.gpu_max_pct = f
+        .devices
+        .iter()
+        .map(|g| (g.key.clone(), Some(84.0)))
+        .collect();
+}
+
+fn fleet_budget(samples: &[(u64, Snapshot)], seconds: u64) -> Wire {
+    use tl_model::fleet::multigpu;
+    // Replay the same engine wakes for independent hosts. Host 15 joins the
+    // other fourteen fleet-only streams when its Processes page gives way to All.
+    let mut total = 0;
+    let mut worst = None;
+    for host in 1..=15 {
+        let stream = samples
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(tick, (ns, mut snap))| {
+                gpu_sample(&mut snap, host, tick as u64);
+                (ns, snap)
+            });
+        let wire = measure_session(Capabilities::ALL, seconds, true, stream, |_, frame| {
+            let f = frame.fleet.as_ref().and_then(Option::as_ref).unwrap();
+            let summary = multigpu(&f.devices, f.installed_count, f.inventory_complete);
+            assert_eq!(f.devices.len(), 8);
+            assert_eq!(f.installed_count, Some(if host == 1 { 10 } else { 8 }));
+            assert_eq!(f.inventory_complete, host != 1);
+            assert_ne!(
+                summary.busiest.unwrap().0.index,
+                summary.fullest.unwrap().0.index
+            );
+            assert_eq!(f.health.as_ref().unwrap().gpu_max_pct.len(), 8);
+            assert_eq!(f.units.as_ref().unwrap().active.len(), 8);
+            let mut expected = SnapshotFrame::unchanged(
+                frame.frame,
+                frame.base,
+                frame.epoch,
+                frame.boot_id,
+                frame.published_ns,
+            );
+            expected.fleet = frame.fleet.clone();
+            assert_eq!(frame, &expected);
+        });
+        assert_eq!(wire.frames - wire.deltas, 2);
+        assert!(
+            wire.per_second() <= HIDDEN_HOST_MAX,
+            "host {host}: {} B/s",
+            wire.per_second()
+        );
+        total += wire.server + wire.acks;
+        if worst
+            .as_ref()
+            .is_none_or(|w: &Wire| wire.per_second() > w.per_second())
+        {
+            worst = Some(wire);
+        }
+        if host == 14 {
+            println!(
+                "14 hidden, peak {:.2} B/s",
+                worst.as_ref().unwrap().per_second()
+            );
+        }
+    }
+    println!("All, 15 hosts {:.2} B/s", total as f64 / seconds as f64);
+    assert!(total as u64 <= 30_720 * seconds);
+    worst.unwrap()
+}
+
 /// Match the live engine test's fixture overlay and advance the aggregate CPU counters.
 /// The collector holds proc/stat open. Update its first line in place at a fixed width.
-fn hidden_session(history: bool, fleet: bool) -> Wire {
+fn hidden_session(history: bool, capture: Capture) -> Wire {
+    let fleet = capture != Capture::Legacy;
+    let shared = capture == Capture::FleetWithProcesses;
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures");
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = dir.path();
@@ -1810,7 +1925,7 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         );
     }
     let throttle = root.join("sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count");
-    if fleet {
+    if shared {
         fs::create_dir_all(root.join("proc/pressure")).unwrap();
         fs::copy(
             fixtures.join("pressure/proc/pressure/memory"),
@@ -1880,7 +1995,7 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         });
         Capabilities::default()
     };
-    if fleet && !history {
+    if shared && !history {
         use tl_model::fleet::{RuleSource, RuleValue};
         // Check the real workers before opening Processes. Fleet is the only demand.
         let start = Instant::now();
@@ -1909,7 +2024,7 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
             }
         }
     }
-    let other = fleet.then(|| {
+    let other = shared.then(|| {
         let processes = engine.open_session(ClientSessionId(2)).unwrap();
         processes.set_demand(Demand {
             any_surface_visible: true,
@@ -2023,25 +2138,13 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                 }
             }
         });
-        let wire = measure_session(caps, WINDOW, true, samples, |_, frame| {
-            let mut expected = SnapshotFrame::unchanged(
-                frame.frame,
-                frame.base,
-                frame.epoch,
-                frame.boot_id,
-                frame.published_ns,
-            );
-            assert!(
-                matches!(&frame.fleet, Some(Some(f)) if f.health.is_some() && f.units.as_ref().is_some_and(|u| u.active.len() == 8))
-            );
-            expected.fleet = frame.fleet.clone();
-            assert_eq!(frame, &expected);
-        });
+        let samples: Vec<_> = samples.collect();
+        let fast_samples = cpu_version() - initial_cpu;
+        let wire = fleet_budget(&samples, WINDOW);
         assert!(
             (20..=26).contains(&unit_samples),
             "{unit_samples} unit samples"
         );
-        let fast_samples = cpu_version() - initial_cpu;
         assert!(
             fast_samples >= 8 * WINDOW,
             "fast chart only got {fast_samples} samples"
@@ -2059,7 +2162,8 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
         );
         wire
     } else {
-        measure_session(
+        let mut initial_ticks = 0;
+        let wire = measure_session(
             caps,
             WINDOW,
             true,
@@ -2067,14 +2171,36 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
                 std::thread::sleep(Duration::from_secs(8 + second).saturating_sub(start.elapsed()));
                 write_stat(tick());
                 let snap = port.latest();
-                assert_eq!(snap.host_settings.rev, 1);
-                assert_eq!(snap.host_settings.values.history.device_metrics, history);
-                valid_cpu |= snap.system.cpu.util_pct.validity == Validity::Valid;
+                if second == 0 {
+                    initial_ticks = engine_ticks();
+                }
+                if fleet {
+                    valid_cpu |= snap.fleet.as_ref().unwrap().cpu_pct.is_some();
+                } else {
+                    assert_eq!(snap.host_settings.rev, 1);
+                    assert_eq!(snap.host_settings.values.history.device_metrics, history);
+                    valid_cpu |= snap.system.cpu.util_pct.validity == Validity::Valid;
+                }
                 assert!(snap.table.rows.is_empty());
                 (second * SEC, (*snap).clone())
             }),
             |_, _| {},
-        )
+        );
+        let ticks = engine_ticks() - initial_ticks;
+        let hz = std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .unwrap();
+        let hz: f64 = std::str::from_utf8(&hz.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        println!(
+            "history {history}, engine CPU {:.3} s over {WINDOW} s",
+            ticks as f64 / hz
+        );
+        wire
     };
     drop(other);
     drop(port);
@@ -2093,15 +2219,24 @@ fn hidden_session(history: bool, fleet: bool) -> Wire {
 #[ignore = "report legacy tab traffic separately from the fleet budget"]
 fn legacy_hidden_host_traffic() {
     for history in [false, true] {
-        hidden_session(history, false).print(&format!("legacy tab, history {history}"));
+        hidden_session(history, Capture::Legacy).print(&format!("legacy tab, history {history}"));
+    }
+}
+
+#[test]
+#[ignore = "run alone to exclude other tests from process CPU time"]
+fn fleet_engine_cpu() {
+    for history in [false, true] {
+        hidden_session(history, Capture::FleetAlone)
+            .print(&format!("fleet alone, history {history}"));
     }
 }
 
 #[test]
 fn hidden_host_sends_at_most_2_kib_per_second() {
-    let off = hidden_session(false, true);
+    let off = hidden_session(false, Capture::FleetWithProcesses);
     off.print("fleet with device history off");
-    let on = hidden_session(true, true);
+    let on = hidden_session(true, Capture::FleetWithProcesses);
     on.print("fleet with device history on");
     for wire in [off, on] {
         assert!(

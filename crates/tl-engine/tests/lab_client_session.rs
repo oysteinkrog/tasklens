@@ -1501,3 +1501,30 @@ fn local_and_linked_fleet_wake_only_on_new_samples() {
         assert!(local.sequence > linked.sequence);
     }
 }
+
+#[test]
+fn hiding_the_window_withdraws_fleet_even_with_background_collection() {
+    let mut rig = Rig::new();
+    let (remote, _wake) = link();
+    let background = Demand {
+        recording: true,
+        ..Default::default()
+    };
+    let combined = |rig: &Rig| {
+        rig.reducer()
+            .clients
+            .combined(&Demand::default(), &background)
+    };
+    rig.run(vec![
+        open(REMOTE, &remote),
+        demand(REMOTE, fleet()),
+        EngineMsg::Tick,
+    ]);
+    assert!(combined(&rig).fleet.is_some());
+    assert!(remote.latest.load().fleet.is_some());
+    rig.run(vec![demand(REMOTE, Demand::default()), EngineMsg::Tick]);
+    let hidden = combined(&rig);
+    assert!(hidden.recording);
+    assert!(hidden.fleet.is_none());
+    assert!(remote.latest.load().fleet.is_none());
+}
