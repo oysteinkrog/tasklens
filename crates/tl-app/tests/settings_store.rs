@@ -1001,3 +1001,37 @@ fn pre_layouts_copy_failure_blocks_the_write() {
     let saved = std::fs::read_to_string(&file).unwrap();
     assert!(saved.contains("5000"), "{saved}");
 }
+
+#[test]
+fn host_ids_persist_for_disabled_hosts_and_reject_duplicates() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        r#"
+        [[hosts]]
+        name = "one"
+        target = "a"
+        enabled = false
+        [[hosts]]
+        name = "two"
+        target = "b"
+    "#,
+    )
+    .unwrap();
+    let mut hosts = load_settings(&path, NOW).value.hosts;
+    assert_eq!(hosts.len(), 2);
+    assert_ne!(hosts[0].id, hosts[1].id);
+    assert_eq!(load_settings(&path, NOW).value.hosts, hosts);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    hosts[1].id = hosts[0].id.to_uppercase();
+    let settings = Settings {
+        hosts,
+        ..Settings::default()
+    };
+    std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(load_settings(&path, NOW).value.hosts, settings.hosts[..1]);
+}

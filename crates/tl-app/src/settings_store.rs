@@ -169,7 +169,7 @@ fn retain_known(state: &mut ColumnState, table: &str, known: impl Fn(&str) -> bo
 }
 
 fn load<T: Stored>(kind: FileKind, path: &Path, now_unix: u64) -> Loaded<T> {
-    let (table, version, read_only, notices) = match load_table(path, now_unix) {
+    let (mut table, version, read_only, notices) = match load_table(path, now_unix) {
         LoadStep::Defaults { notices } => {
             return Loaded {
                 value: T::default(),
@@ -185,6 +185,9 @@ fn load<T: Stored>(kind: FileKind, path: &Path, now_unix: u64) -> Loaded<T> {
             notices,
         } => (table, version, read_only, notices),
     };
+    if kind == FileKind::Settings && !read_only {
+        migrate_host_ids(path, &mut table);
+    }
     let mut value: T = deserialize_by_section(kind, table);
     value.set_version(version);
     let mut layouts_converted = false;
@@ -218,6 +221,28 @@ fn load<T: Stored>(kind: FileKind, path: &Path, now_unix: u64) -> Loaded<T> {
         read_only,
         notices,
         layouts_converted,
+    }
+}
+
+/// Patch only missing keys so unrelated sections survive the first save.
+fn migrate_host_ids(path: &Path, table: &mut toml::Table) {
+    let Some(hosts) = table.get_mut("hosts").and_then(toml::Value::as_array_mut) else {
+        return;
+    };
+    let mut changed = false;
+    for host in hosts.iter_mut().filter_map(toml::Value::as_table_mut) {
+        if !host.contains_key("id") {
+            host.insert("id".into(), tl_ui_settings::settings::new_host_id().into());
+            changed = true;
+        }
+    }
+    if changed
+        && toml::to_string(table)
+            .map_err(|_| ())
+            .and_then(|text| write_file(path, text.as_bytes()).map_err(|_| ()))
+            .is_err()
+    {
+        warn!(target: "tasklens::settings", "could not save host IDs");
     }
 }
 

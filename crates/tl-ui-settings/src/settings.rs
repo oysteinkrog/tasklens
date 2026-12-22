@@ -1631,6 +1631,8 @@ impl LocalHostSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostEntry {
+    /// Opaque settings key. The engine checks machine identity separately.
+    pub id: String,
     /// The tab name. Unique in the list, compared without regard to case.
     pub name: String,
     /// The ssh destination: `user@host`, a host name or an ssh config alias.
@@ -1639,9 +1641,26 @@ pub struct HostEntry {
     pub enabled: bool,
 }
 
+/// Generate a 128-bit settings key without a dependency on a UUID library.
+pub fn new_host_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_err()
+    {
+        // RandomState also uses a per-instance seed when the device is unavailable.
+        use std::hash::{BuildHasher, RandomState};
+        let seed = RandomState::new();
+        return format!("{:016x}{:016x}", seed.hash_one(0u8), seed.hash_one(1u8));
+    }
+    format!("{:032x}", u128::from_ne_bytes(bytes))
+}
+
 impl Default for HostEntry {
     fn default() -> Self {
         Self {
+            id: new_host_id(),
             name: String::new(),
             target: String::new(),
             enabled: true,
@@ -1664,6 +1683,8 @@ pub enum HostError {
     TargetHasSpace,
     /// An earlier entry, or the local host, has the same name.
     DuplicateName,
+    InvalidId,
+    DuplicateId,
 }
 
 impl HostError {
@@ -1675,6 +1696,8 @@ impl HostError {
             Self::ControlChar => "the name or destination has a control character",
             Self::TargetIsOption => "the ssh destination starts with a dash",
             Self::TargetHasSpace => "the ssh destination has a space",
+            Self::InvalidId => "the host ID needs 32 hex digits",
+            Self::DuplicateId => "another machine has the same ID",
             Self::DuplicateName => "another machine has the same name",
         }
     }
@@ -1689,6 +1712,8 @@ impl std::fmt::Display for HostError {
             Self::ControlChar => "The name and the ssh destination cannot hold control characters.",
             Self::TargetIsOption => "The ssh destination cannot start with a dash.",
             Self::TargetHasSpace => "The ssh destination cannot hold a space.",
+            Self::InvalidId => "The host ID needs 32 hex digits.",
+            Self::DuplicateId => "Another machine has this ID.",
             Self::DuplicateName => "Another machine already has this name.",
         })
     }
@@ -1699,6 +1724,9 @@ impl std::error::Error for HostError {}
 impl HostEntry {
     /// Checks this entry alone. `DuplicateName` comes from [`check_hosts`].
     pub fn validate(&self) -> Result<(), HostError> {
+        if self.id.len() != 32 || !self.id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HostError::InvalidId);
+        }
         let (name, target) = (self.name.trim(), self.target.trim());
         if name.is_empty() {
             return Err(HostError::EmptyName);
@@ -1728,6 +1756,7 @@ pub fn check_hosts(hosts: &[HostEntry], local_name: Option<&str>) -> Vec<(usize,
         .map(|n| vec![n.trim().to_lowercase()])
         .unwrap_or_default();
     let mut bad = Vec::new();
+    let mut ids = std::collections::HashSet::new();
     for (i, h) in hosts.iter().enumerate() {
         if let Err(e) = h.validate() {
             bad.push((i, e));
@@ -1736,6 +1765,8 @@ pub fn check_hosts(hosts: &[HostEntry], local_name: Option<&str>) -> Vec<(usize,
         let key = h.name.trim().to_lowercase();
         if seen.contains(&key) {
             bad.push((i, HostError::DuplicateName));
+        } else if !ids.insert(h.id.to_ascii_lowercase()) {
+            bad.push((i, HostError::DuplicateId));
         } else {
             seen.push(key);
         }
@@ -3149,7 +3180,7 @@ mod tests {
         HostEntry {
             name: name.into(),
             target: target.into(),
-            enabled: true,
+            ..HostEntry::default()
         }
     }
 
@@ -3168,7 +3199,9 @@ mod tests {
         assert!(changed.is_empty());
         // `enabled` defaults to true when the key is missing.
         let (s, _) = load_toml("[[hosts]]\nname = \"a\"\ntarget = \"b\"\n");
-        assert_eq!(s.hosts, vec![host("a", "b")]);
+        assert_eq!(s.hosts.len(), 1);
+        assert!(s.hosts[0].enabled);
+        assert_eq!(s.hosts[0].target, "b");
     }
 
     /// `[local]` round trips, is left out of the file while empty, and a name with a control
@@ -3252,7 +3285,13 @@ mod tests {
                     [[hosts]]\nname = \"HOME\"\ntarget = \"y\"\n\
                     [[hosts]]\nname = \"lab\"\ntarget = \"l\"\n";
         let (s, changed) = load_toml(text);
-        assert_eq!(s.hosts, vec![host("home", "h"), host("lab", "l")]);
+        assert_eq!(
+            s.hosts
+                .iter()
+                .map(|h| (h.name.as_str(), h.target.as_str()))
+                .collect::<Vec<_>>(),
+            [("home", "h"), ("lab", "l")]
+        );
         assert_eq!(changed, vec![HOSTS_KEY]);
     }
 
@@ -3263,7 +3302,9 @@ mod tests {
         let text = "future = 1\n[[hosts]]\nname = \"home\"\ntarget = \"h\"\nport = 22\n";
         let (s, changed) = load_toml(text);
         assert!(changed.is_empty());
-        assert_eq!(s.hosts, vec![host("home", "h")]);
+        assert_eq!(s.hosts.len(), 1);
+        assert_eq!(s.hosts[0].name, "home");
+        assert_eq!(s.hosts[0].target, "h");
         let out = toml::to_string(&s).unwrap();
         assert!(
             !out.contains("port = ") && !out.contains("future = "),

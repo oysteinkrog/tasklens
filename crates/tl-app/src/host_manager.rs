@@ -28,6 +28,7 @@ use tracing::{info, warn};
 pub type MakeConnector = Arc<dyn Fn(&HostEntry) -> Box<dyn Connector> + Send + Sync>;
 
 struct Host {
+    id: String,
     name: String,
     target: String,
     client: Arc<RemoteClient>,
@@ -100,8 +101,9 @@ impl HostManager {
     fn check(&self, entry: &HostEntry, hosts: &[Host]) -> Result<(), String> {
         let others: Vec<HostEntry> = hosts
             .iter()
-            .filter(|h| h.name != entry.name)
+            .filter(|h| h.name != entry.name && h.id != entry.id)
             .map(|h| HostEntry {
+                id: h.id.clone(),
                 name: h.name.clone(),
                 target: h.target.clone(),
                 enabled: true,
@@ -133,6 +135,7 @@ impl HostManager {
         let client = self.start(entry)?;
         info!(target: "tasklens::engine", host = %entry.name, "host client started");
         let host = Host {
+            id: entry.id.clone(),
             name: entry.name.clone(),
             target: entry.target.clone(),
             client: Arc::clone(&client),
@@ -159,6 +162,7 @@ impl HostManager {
             return Err(format!("no host named {name}"));
         };
         let entry = HostEntry {
+            id: slot.id.clone(),
             name: slot.name.clone(),
             target: slot.target.clone(),
             enabled: true,
@@ -214,7 +218,7 @@ impl HostManager {
         let entry = HostEntry {
             name: "test".into(),
             target: target.to_owned(),
-            enabled: true,
+            ..HostEntry::default()
         };
         if let Err(e) = validate_target(target) {
             let _ = tx.try_send(Err(e.to_string()));
@@ -302,7 +306,7 @@ mod tests {
         HostEntry {
             name: name.into(),
             target: target.into(),
-            enabled: true,
+            ..HostEntry::default()
         }
     }
 

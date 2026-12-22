@@ -102,7 +102,7 @@ fn boot(cx: &mut TestAppContext, names: &[&'static str]) -> Rig {
         .map(|n| HostEntry {
             name: (*n).to_owned(),
             target: format!("me@{n}"),
-            enabled: true,
+            ..HostEntry::default()
         })
         .collect();
     let mut env = AppEnv::test();

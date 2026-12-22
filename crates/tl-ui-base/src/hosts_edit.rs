@@ -63,7 +63,7 @@ pub fn add(name: &str, target: &str, cx: &mut App) -> Result<(), HostError> {
     list.push(HostEntry {
         name: name.trim().to_owned(),
         target: target.trim().to_owned(),
-        enabled: true,
+        ..HostEntry::default()
     });
     if let Some(why) = problem(&list, list.len() - 1, cx) {
         return Err(why);
