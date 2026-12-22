@@ -88,7 +88,7 @@ pub struct DrawnHostTab {
 
 struct TabSlot {
     view: Entity<HostTabView>,
-    bounds: Rc<Cell<Bounds<Pixels>>>,
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// The host tab row. The main window sets its content.
@@ -223,7 +223,9 @@ impl HostTabs {
                 let slots = &strip.read(cx).slots;
                 let mut tabs = Vec::with_capacity(slots.len());
                 for slot in slots {
-                    let bounds = slot.bounds.get();
+                    let Some(bounds) = slot.bounds.get() else {
+                        continue;
+                    };
                     let style = StyleRefinement::default().size_full();
                     tabs.push((bounds, slot.view.clone().cached(style).into_any_element()));
                 }
@@ -555,16 +557,27 @@ impl Render for HostTabs {
         // until a resize, selection or host list change lays them out again.
         self.slots.clear();
         for i in visible {
-            let bounds = Rc::new(Cell::new(Bounds::default()));
+            let bounds = Rc::new(Cell::new(None));
             self.slots.push(TabSlot {
                 view: self.views[i].clone(),
                 bounds: bounds.clone(),
             });
             row = row.child(
-                canvas(move |rect, _, _| bounds.set(rect), |_, _, _, _| {})
-                    .flex_none()
-                    .w(slot - px(TAB_GAP * s))
-                    .h(px(TAB_H * s)),
+                canvas(
+                    move |rect, window, _| {
+                        // Before overflow settles after a resize, keep off-strip tabs
+                        // from covering the menu or intercepting its clicks.
+                        let clip = window.content_mask().bounds;
+                        bounds.set(
+                            (rect.left() >= clip.left() && rect.right() <= clip.right())
+                                .then_some(rect),
+                        );
+                    },
+                    |_, _, _, _| {},
+                )
+                .flex_none()
+                .w(slot - px(TAB_GAP * s))
+                .h(px(TAB_H * s)),
             );
         }
         if !self.hidden.is_empty() {

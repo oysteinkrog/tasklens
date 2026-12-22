@@ -1972,4 +1972,12 @@ fn host_overflow_keeps_all_and_the_selected_host(cx: &mut TestAppContext) {
         assert!(control.top() >= strip.top() && control.bottom() <= strip.bottom());
     }
     assert!(all.right() <= active.left() && active.right() <= more.left());
+    rig.vcx.simulate_click(all.center(), Modifiers::none());
+    rig.settle();
+    rig.assert_all(8);
+    let first = rig.vcx.debug_bounds("HostTab0").unwrap();
+    rig.vcx.simulate_click(first.center(), Modifiers::none());
+    rig.settle();
+    assert_eq!(rig.shown(), 0);
+    assert!(rig.tab_views()[0].selected);
 }
