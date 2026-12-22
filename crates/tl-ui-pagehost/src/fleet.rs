@@ -42,12 +42,12 @@ impl FakeFleet {
     }
 
     pub fn engine(&self, index: usize) -> Arc<FakeEngine> {
-        self.engines.lock().unwrap()[index].clone()
+        self.engines.lock().expect("fake fleet lock")[index].clone()
     }
 
     pub fn link(&self, index: usize, status: HostLinkStatus) {
         assert_ne!(index, 0, "only remote hosts use HostsApi");
-        self.links.lock().unwrap()[index] = status;
+        self.links.lock().expect("fake fleet lock")[index] = status;
     }
 
     /// The caller sets readings and engine identity. Each publish advances the part version.
@@ -81,7 +81,7 @@ impl FakeFleet {
 
     pub fn settings(&self) -> Settings {
         Settings {
-            hosts: (1..self.links.lock().unwrap().len())
+            hosts: (1..self.links.lock().expect("fake fleet lock").len())
                 .map(|i| HostEntry {
                     id: format!("{i:032x}"),
                     name: format!("host-{i}"),
@@ -104,20 +104,29 @@ impl FakeFleet {
         HostsApi {
             connect: Arc::new(move |entry| {
                 let i = usize::from_str_radix(&entry.id, 16).map_err(|e| e.to_string())?;
-                connected.lock().unwrap().insert(entry.name.clone(), i);
+                connected
+                    .lock()
+                    .expect("fake fleet lock")
+                    .insert(entry.name.clone(), i);
                 Ok(fleet.engine(i) as Arc<dyn EngineClient>)
             }),
             reconnect: Arc::new(move |name| {
-                let i = reconnect.lock().unwrap()[name];
+                let i = reconnect.lock().expect("fake fleet lock")[name];
                 let next = engine();
-                replacements.lock().unwrap()[i] = next.clone();
+                replacements.lock().expect("fake fleet lock")[i] = next.clone();
                 Ok(next)
             }),
             status: Arc::new(move |name| {
-                let i = *names.lock().unwrap().get(name)?;
-                Some(links.lock().unwrap()[i].clone())
+                let i = *names.lock().expect("fake fleet lock").get(name)?;
+                Some(links.lock().expect("fake fleet lock")[i].clone())
             }),
-            remove: Arc::new(move |name| removed.lock().unwrap().remove(name).is_some()),
+            remove: Arc::new(move |name| {
+                removed
+                    .lock()
+                    .expect("fake fleet lock")
+                    .remove(name)
+                    .is_some()
+            }),
             sync: Arc::new(|_| Vec::new()),
             test: Arc::new(|_| panic!("fleet fixtures do not open SSH connections")),
         }

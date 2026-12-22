@@ -402,7 +402,7 @@ impl FleetHostState {
         if let Some(since) = self.legacy_since {
             return (Tone::Legacy, now.saturating_duration_since(since));
         }
-        let Some(health) = self.health() else {
+        let Some((sample, health)) = self.sample.as_ref().zip(self.health()) else {
             return (Tone::Calm, Duration::ZERO);
         };
         let (tone, since) = primary(health).map_or((Tone::Calm, health.since_ns), |r| {
@@ -410,13 +410,7 @@ impl FleetHostState {
         });
         (
             tone,
-            Duration::from_nanos(
-                self.sample
-                    .as_ref()
-                    .unwrap()
-                    .sample_ns
-                    .saturating_sub(since),
-            ),
+            Duration::from_nanos(sample.sample_ns.saturating_sub(since)),
         )
     }
 
