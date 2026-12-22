@@ -394,12 +394,20 @@ impl HostRegistry {
                     }
                 };
                 let kept = old.iter().find(|t| {
-                    *t.id == *entry.id
-                        && *t.name == *entry.name
-                        && t.host.client().is_some_and(|c| same_client(c, &client))
+                    *t.id == *entry.id && t.host.client().is_some_and(|c| same_client(c, &client))
                 });
                 let tab = match kept {
-                    Some(tab) => tab.clone(),
+                    Some(tab) => {
+                        let mut tab = tab.clone();
+                        if *tab.name != *entry.name {
+                            tab.name = Arc::from(entry.name.as_str());
+                            tab.host.remote = Some(tab.name.clone());
+                            if let Some(tracker) = tab.host.tracker() {
+                                tracker.update(cx, |t, _| t.set_remote_name(tab.name.clone()));
+                            }
+                        }
+                        tab
+                    }
                     None => {
                         made += 1;
                         let name: Arc<str> = Arc::from(entry.name.as_str());

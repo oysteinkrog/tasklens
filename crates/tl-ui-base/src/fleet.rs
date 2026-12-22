@@ -60,7 +60,9 @@ impl FleetList {
                 if entry.name != name {
                     cx.emit(FleetChange::Renamed(id.clone()));
                 }
-                if !entry.state.read(cx).host.same_host(&host) {
+                if entry.state.read(cx).host.same_host(&host) {
+                    entry.state.update(cx, |s, _| s.host = host);
+                } else {
                     entry.state.update(cx, |s, cx| s.bind(host, cx));
                 }
                 entry.state
@@ -227,7 +229,12 @@ impl FleetHostState {
             self.subscriptions
                 .push(cx.subscribe(hub, |s, _, _: &UnitsExpired, cx| s.refresh(false, cx)));
             self.subscriptions
-                .push(cx.subscribe(hub, |s, _, _: &LinkChanged, cx| s.refresh(false, cx)));
+                .push(cx.subscribe(hub, |s, _, event: &LinkChanged, cx| {
+                    // A live transition always comes with SnapshotChanged for the full frame.
+                    if !event.live {
+                        s.refresh(false, cx);
+                    }
+                }));
             self.subscriptions
                 .push(cx.subscribe(hub, |s, _, _: &LinkCheck, cx| s.refresh(false, cx)));
         }

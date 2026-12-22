@@ -134,7 +134,6 @@ impl FakeFleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::AppContext as _;
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
@@ -297,9 +296,19 @@ mod tests {
         fleet.link(1, HostLinkStatus::Connected);
         advance(cx, 500);
         state.read_with(cx, |s, _| assert_eq!(s.display().tone, Tone::Offline));
+        let samples = Rc::new(Cell::new(0));
+        let seen = samples.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&state, move |_, event: &FleetEvent, _| {
+                if *event == FleetEvent::Sample {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
         fleet.publish(1, SEC, |f| f.engine_instance = 2);
         cx.run_until_parked();
         state.read_with(cx, |s, _| {
+            assert_eq!(samples.get(), 1);
             assert_eq!(s.display().tone, Tone::Calm);
             assert!(s.failure.is_none() && s.cpu_pct.is_none() && s.health().is_none());
         });
