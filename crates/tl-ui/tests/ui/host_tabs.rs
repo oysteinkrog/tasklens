@@ -502,6 +502,9 @@ fn host_tabs_missing_last_host_opens_on_this_pc(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn host_tab_failed_tooltip(cx: &mut TestAppContext) {
     let mut rig = boot(cx, &["home", "office"]);
+    rig.local.publish_with(|s| legacy_cpu(s, 12.));
+    rig.remotes["home"].publish_with(|s| legacy_cpu(s, 18.));
+    rig.draw();
     rig.statuses.lock().expect("statuses").insert(
         "office".into(),
         HostLinkStatus::Failed(Arc::from("ssh needs a key for office")),
@@ -1744,6 +1747,12 @@ fn all_six_host_table(cx: &mut TestAppContext) {
         .unwrap()
     });
     let nodes = tree["nodes"].as_object().unwrap();
+    assert!(
+        nodes
+            .values()
+            .any(|node| node["aria"]["role"] == "Tab" && node["aria"]["label"] == tip.as_ref()),
+        "accessible tab with both GPU labels"
+    );
     let pair = nodes
         .values()
         .find(|node| node["aria"]["role"] == "Row" && node["aria"]["label"] == rows[4].as_ref())

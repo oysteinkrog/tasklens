@@ -491,7 +491,11 @@ impl Render for HostTabs {
             .w(slot - px(TAB_GAP * s))
             .h(px(TAB_H * s));
         for i in visible {
-            row = row.child(self.views[i].clone().cached(style.clone()));
+            // The cached title bar forces nested caches to refresh during prepaint.
+            // Defer tab paint until that refresh ends, keeping layout in the row.
+            row = row.child(gpui_kit::deferred(
+                self.views[i].clone().cached(style.clone()),
+            ));
         }
         if !self.hidden.is_empty() {
             let strip = view.clone();
