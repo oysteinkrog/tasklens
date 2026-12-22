@@ -71,7 +71,13 @@ impl SnapshotHub {
         }
     }
 
-    pub(super) fn schedule_units(&mut self, next: &Snapshot, reset: bool, cx: &mut Context<Self>) {
+    pub(super) fn schedule_units(
+        &mut self,
+        next: &Snapshot,
+        reset: bool,
+        prior_now: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some((fleet, units)) = next
             .fleet
             .as_ref()
@@ -90,7 +96,7 @@ impl SnapshotHub {
         let now = cx.background_executor().now();
         // The fleet and unit samples may have spent time in transit together.
         let age = if units.sample_ns <= fleet.sample_ns {
-            self.now_ns().max(fleet.sample_ns) - units.sample_ns
+            self.now_ns().max(prior_now).max(fleet.sample_ns) - units.sample_ns
         } else {
             u64::MAX
         };
@@ -180,8 +186,9 @@ mod tests {
         let engine = FakeEngine::new();
         engine.set_capabilities(Capabilities::ALL);
         let hub = cx.new(|cx| SnapshotHub::new_remote(engine.clone(), cx));
-        engine.publish_with(|s| s.published_ns = 120 * SEC);
+        engine.publish_with(|s| s.published_ns = 100 * SEC);
         cx.run_until_parked();
+        hub.read_with(cx, |h, _| h.clock().shift_local(20 * SEC as i64));
         publish(&engine, 105, 105, Some(0));
         cx.run_until_parked();
         hub.read_with(cx, |h, cx| {

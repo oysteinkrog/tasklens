@@ -339,7 +339,7 @@ impl SnapshotHub {
             live_sensors,
             clock,
         };
-        hub.schedule_units(&current, true, cx);
+        hub.schedule_units(&current, true, 0, cx);
         hub
     }
 
@@ -394,10 +394,15 @@ impl SnapshotHub {
         {
             return;
         }
-        self.clock.observe(
-            &snap,
-            new_generation || snap.boot_id != self.current.boot_id,
-        );
+        let reset_clock = new_generation || snap.boot_id != self.current.boot_id;
+        // A late frame after a long gap can replace the remote offset estimate.
+        // Keep the previous estimate for this frame if the clock is still the same.
+        let prior_now = if !reset_clock && self.current.published_ns != 0 && snap.fleet.is_some() {
+            self.now_ns()
+        } else {
+            0
+        };
+        self.clock.observe(&snap, reset_clock);
         note_live_sensors(&mut self.live_sensors, &snap);
         let mut changed_series = SmallVec::new();
         let mask = if new_generation {
@@ -407,7 +412,7 @@ impl SnapshotHub {
         } else {
             snap.changed_since(&self.current, &mut changed_series)
         };
-        self.schedule_units(&snap, new_generation, cx);
+        self.schedule_units(&snap, reset_clock, prior_now, cx);
         self.current = snap;
         if new_generation {
             self.check_link(cx);
