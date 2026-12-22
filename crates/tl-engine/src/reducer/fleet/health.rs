@@ -122,18 +122,22 @@ fn inputs(s: &Snapshot, paused: impl Fn(Source) -> bool) -> (Reading, Vec<Covera
 
 // The aggregate uses Busy for working and Pressure or Hot for trouble.
 // Individual rules retain their original states, including both Saturated rules.
-fn tone(active: &[Reason]) -> FleetTone {
-    active
-        .iter()
-        .fold(FleetTone::Calm, |tone, reason| match reason.rule.source {
-            Source::MemStall | Source::MemPressure | Source::SwapIn => FleetTone::Pressure,
-            _ if tone == FleetTone::Pressure => tone,
-            Source::CpuTemp | Source::GpuTemp(_) | Source::CpuThrottle | Source::GpuThrottle(_) => {
-                FleetTone::Hot
-            }
-            _ if tone == FleetTone::Hot => tone,
-            _ => FleetTone::Busy,
-        })
+fn tone(source: Source) -> FleetTone {
+    match source {
+        Source::MemStall | Source::MemPressure | Source::SwapIn => FleetTone::Pressure,
+        Source::CpuTemp | Source::GpuTemp(_) | Source::CpuThrottle | Source::GpuThrottle(_) => {
+            FleetTone::Hot
+        }
+        Source::Cpu | Source::Gpu(_) | Source::Disk(_) | Source::Net(_) => FleetTone::Busy,
+    }
+}
+
+fn priority(source: Source) -> u8 {
+    match tone(source) {
+        FleetTone::Pressure => 3,
+        FleetTone::Hot => 2,
+        _ => 1,
+    }
 }
 
 fn rule(reason: &Reason, s: &Snapshot) -> Option<FleetRule> {
@@ -177,7 +181,7 @@ fn requested(d: &Demand, source: Source) -> bool {
 #[derive(Default)]
 pub(super) struct Health {
     rules: StatusRules,
-    state: Option<(FleetTone, u64)>,
+    state: Option<(Option<Source>, u64)>,
     last: Option<u64>,
     paused: bool,
 }
@@ -198,22 +202,39 @@ impl Health {
         let (reading, coverage) = inputs(s, paused);
         let active = self.rules.step_with_pauses(&reading, paused).active;
         let elapsed = now.saturating_sub(self.last.replace(now).unwrap_or(now));
-        let current = tone(&active);
-        let idle = coverage.is_empty() && paused(Source::Cpu) && paused(Source::MemPressure);
-        let (old, start) = self.state.unwrap_or((current, now));
-        let since = if idle || (old == current && self.paused) {
+        let winner = active
+            .iter()
+            .map(|r| r.rule.source)
+            .max_by_key(|s| priority(*s));
+        let current = winner.map_or(FleetTone::Calm, tone);
+        let (old, start) = self.state.unwrap_or((winner, now));
+        // A consumer of another resource can keep sampling while this winner sleeps.
+        // Preserve the clock unless a live rule takes over at the same or higher rank.
+        let idle = match old {
+            Some(source) => {
+                paused(source) && winner.is_none_or(|live| priority(live) < priority(source))
+            }
+            None => {
+                winner.is_none()
+                    && coverage.is_empty()
+                    && paused(Source::Cpu)
+                    && paused(Source::MemPressure)
+            }
+        };
+        let same = old.map(tone) == winner.map(tone);
+        let since = if idle || (same && self.paused) {
             start.saturating_add(elapsed).min(now)
-        } else if old == current && elapsed <= GAP_NS && start <= now {
+        } else if same && elapsed <= GAP_NS && start <= now {
             start
         } else {
             now
         };
         self.paused = idle;
-        self.state = Some((if idle { old } else { current }, since));
+        self.state = Some((if idle { old } else { winner }, since));
         background.is_none().then(|| {
             Arc::new(FleetHealth {
                 tone: current,
-                since_ns: since,
+                since_ns: if idle && !same { now } else { since },
                 rules: active
                     .iter()
                     .filter_map(|r| rule(r, s))
@@ -241,6 +262,32 @@ mod tests {
             Arc::make_mut(&mut s.health).sources[id.index()].state = SourceState::Running;
         }
         s
+    }
+
+    #[test]
+    fn memory_only_demand_freezes_the_cpu_state_clock() {
+        let mut s = running();
+        let mut h = Health::default();
+        let sys = Arc::make_mut(&mut s.system);
+        sys.cpu.util_pct = Metric::valid(88.);
+        sys.memory.psi_some_pct = Metric::valid(0.);
+        for t in 0..=35 {
+            s.published_ns = t * SEC;
+            h.step(&s, None);
+        }
+        let memory = Demand {
+            memory: true,
+            ..Default::default()
+        };
+        for t in 36..=3634 {
+            s.published_ns = t * SEC;
+            assert!(h.step(&s, Some(&memory)).is_none());
+        }
+        s.published_ns = 3635 * SEC;
+        let f = h.step(&s, None).unwrap();
+        assert_eq!(f.tone, FleetTone::Busy);
+        assert_eq!(f.since_ns, 3630 * SEC);
+        assert_eq!(f.rules[0].since_ns, 3600 * SEC);
     }
 
     #[test]
