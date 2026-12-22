@@ -1307,6 +1307,57 @@ fn fleet_collects_at_one_hz_without_a_process_sweep() {
 }
 
 #[test]
+fn fleet_projects_the_user_listing_again_when_filters_change() {
+    let mut rig = Rig::new();
+    let (remote, _wake) = link();
+    let EngineMsg::Source(SourceUpdate::Services(mut listing)) =
+        services(&["job-a.service", "job-b.service", "run-c.service"])
+    else {
+        unreachable!()
+    };
+    for (record, slice) in
+        listing
+            .units
+            .iter_mut()
+            .zip(["builds.slice", "other.slice", "builds.slice"])
+    {
+        let name = &record.unit.name;
+        record.control_group = Some(format!("/user.slice/{slice}/{name}").into());
+        listing.user_starts_us.push((name.clone(), 1));
+    }
+    rig.run(vec![
+        open(REMOTE, &remote),
+        demand(REMOTE, fleet()),
+        EngineMsg::Source(SourceUpdate::Services(listing)),
+        EngineMsg::Tick,
+    ]);
+    let result = || {
+        remote
+            .latest
+            .load()
+            .fleet
+            .as_ref()
+            .unwrap()
+            .units
+            .clone()
+            .unwrap()
+    };
+    let first = result();
+    assert_eq!(first.total_matches, Some(1));
+    assert_eq!(&*first.active[0].name, "job-a.service");
+    for (pattern, expected) in [("run-*", Some("run-c.service")), ("none-*", None)] {
+        let mut next = fleet();
+        let pairs = Arc::from([("builds.slice".into(), pattern.into())]);
+        next.fleet.as_mut().unwrap().workload_units = Arc::clone(&pairs);
+        rig.run(vec![demand(REMOTE, next), EngineMsg::Tick]);
+        let units = result();
+        assert_eq!(units.workload_units, pairs);
+        assert_eq!(units.total_matches, Some(u32::from(expected.is_some())));
+        assert_eq!(units.active.first().map(|u| &*u.name), expected);
+    }
+}
+
+#[test]
 fn fleet_gates_and_one_sample_per_tick() {
     let mut rig = Rig::new();
     let (remote, _wake) = link();
