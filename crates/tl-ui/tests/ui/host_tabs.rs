@@ -1617,7 +1617,9 @@ fn all_six_host_table(cx: &mut TestAppContext) {
     }
     let publish = |s: &mut Snapshot, value| {
         fleet_cpu(s, value);
+        s.published_ns = tl_model::time::now_boot_ns();
         let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.sample_ns = s.published_ns;
         f.ram_total_bytes = Some(16 << 30);
         f.ram_used_bytes = Some(4 << 30);
         f.ram_available_bytes = Some(9 << 30);
@@ -1705,7 +1707,11 @@ fn all_six_host_table(cx: &mut TestAppContext) {
     });
     rig.draw();
     assert!(labels(&rig)[4].contains("+3 · +2 not listed"));
-    rig.vcx.executor().advance_clock(Duration::from_secs(180));
+    rig.vcx.executor().advance_clock(Duration::from_secs(10));
+    rig.draw();
+    assert!(labels(&rig)[4].contains("Workload unknown"));
+    assert!(labels(&rig)[1].contains("offline 10 s"));
+    rig.vcx.executor().advance_clock(Duration::from_secs(170));
     rig.draw();
     assert!(labels(&rig)[1].contains("offline 3 min"));
 }
