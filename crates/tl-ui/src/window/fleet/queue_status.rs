@@ -14,20 +14,25 @@ pub(super) struct QueueStatus {
     queues: Entity<QueueState>,
     _subscription: Subscription,
     timer: Option<Task<()>>,
-    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub(super) drawn: Vec<SharedString>,
 }
 
 impl QueueStatus {
     pub(super) fn new(queues: Entity<QueueState>, cx: &mut Context<Self>) -> Self {
         Self {
-            _subscription: cx.observe(&queues, |status: &mut Self, _, cx| {
-                status.timer = None;
-                cx.notify();
+            _subscription: cx.observe(&queues, |status: &mut Self, queues, cx| {
+                let state = queues.read(cx);
+                // A redraw while hiding would signal a visible frame to the hub.
+                if !state.is_visible() {
+                    status.timer = None;
+                } else if !status.drawn.is_empty()
+                    || state.unavailable(Instant::now()).next().is_some()
+                {
+                    cx.notify();
+                }
             }),
             queues,
             timer: None,
-            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: Vec::new(),
         }
     }
@@ -75,14 +80,14 @@ impl Render for QueueStatus {
                 });
             }));
         }
-        #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
-        {
-            self.drawn.clone_from(&lines);
+        if !ticking {
+            self.timer = None;
         }
+        self.drawn = lines;
         div()
             .flex_none()
             .text_color(current(cx).text_primary)
             .text_size(metrics(cx).text.sm)
-            .children(lines.into_iter().map(|line| div().child(line)))
+            .children(self.drawn.iter().cloned().map(|line| div().child(line)))
     }
 }

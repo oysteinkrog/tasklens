@@ -23,6 +23,10 @@ struct Provider {
 }
 
 impl QueueState {
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
     pub fn queues(&self) -> impl Iterator<Item = (&str, &Queue)> {
         self.sources
             .iter()
