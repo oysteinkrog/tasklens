@@ -13,6 +13,7 @@ pub use tl_ui_base::host_settings;
 pub use tl_ui_base::hosts_api;
 pub use tl_ui_base::hub;
 pub use tl_ui_base::i18n;
+pub use tl_ui_base::queue;
 pub use tl_ui_chart::net_totals;
 pub mod pages;
 pub use tl_ui_base::settings_global;

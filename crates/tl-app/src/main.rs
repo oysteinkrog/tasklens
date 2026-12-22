@@ -32,6 +32,8 @@ mod migrations;
 mod notify;
 #[allow(dead_code, reason = "later E33 beads call the rest")]
 mod paths;
+#[cfg(test)]
+mod queue_privacy;
 mod remote_admin;
 mod rendering_env;
 #[allow(dead_code, reason = "later E33 beads call the rest")]
