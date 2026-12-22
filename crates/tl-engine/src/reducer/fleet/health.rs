@@ -221,6 +221,7 @@ fn requested(d: &Demand, source: Source) -> bool {
 pub(super) struct Health {
     rules: StatusRules,
     state: Option<(Option<Source>, u64)>,
+    live: Option<(FleetTone, u64)>,
     last: Option<u64>,
     paused: bool,
 }
@@ -269,12 +270,23 @@ impl Health {
         } else {
             now
         };
+        // The live tone can outlast the pause if the old rule clears on return.
+        let live_since = match self.live {
+            _ if same => since,
+            Some((previous, at)) if previous == current && elapsed <= GAP_NS && at <= now => at,
+            _ => now,
+        };
+        self.live = Some((current, live_since));
         self.paused = idle;
-        self.state = Some((if idle { old } else { winner }, since));
+        self.state = Some(if idle {
+            (old, since)
+        } else {
+            (winner, live_since)
+        });
         background.is_none().then(|| {
             Arc::new(FleetHealth {
                 tone: current,
-                since_ns: if idle && !same { now } else { since },
+                since_ns: live_since,
                 rules: active.iter().filter_map(|r| rule(r, s)).collect(),
                 coverage: coverage.into_iter().map(|(_, entry)| entry).collect(),
                 window_complete: false,
@@ -298,6 +310,42 @@ mod tests {
             Arc::make_mut(&mut s.health).sources[id.index()].state = SourceState::Running;
         }
         s
+    }
+
+    #[test]
+    fn busy_clock_advances_while_memory_trouble_is_paused() {
+        for still_stalled in [false, true] {
+            let mut s = running();
+            let mut h = Health::default();
+            let sys = Arc::make_mut(&mut s.system);
+            sys.cpu.util_pct = Metric::valid(88.);
+            sys.memory.psi_full_pct = Metric::valid(3.);
+            for t in 0..=35 {
+                s.published_ns = t * SEC;
+                h.step(&s, None);
+            }
+            Arc::make_mut(&mut s.health).sources[SourceId::Memory.index()].state = SourceState::Off;
+            for t in 36..=40 {
+                s.published_ns = t * SEC;
+                let f = h.step(&s, None).unwrap();
+                assert_eq!(f.tone, FleetTone::Busy);
+                assert_eq!(f.since_ns, 36 * SEC);
+            }
+            Arc::make_mut(&mut s.health).sources[SourceId::Memory.index()].state =
+                SourceState::Running;
+            if !still_stalled {
+                Arc::make_mut(&mut s.system).memory.psi_full_pct = Metric::valid(0.);
+            }
+            s.published_ns = 41 * SEC;
+            let f = h.step(&s, None).unwrap();
+            if still_stalled {
+                assert_eq!(f.tone, FleetTone::Pressure);
+                assert_eq!(f.since_ns, 6 * SEC);
+            } else {
+                assert_eq!(f.tone, FleetTone::Busy);
+                assert_eq!(f.since_ns, 36 * SEC);
+            }
+        }
     }
 
     #[test]
