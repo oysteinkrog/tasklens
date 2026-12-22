@@ -38,6 +38,33 @@ impl QueueState {
         Some((snapshot.workers.iter().find(|w| w.id == id)?, receipt))
     }
 
+    fn install(
+        &mut self,
+        index: usize,
+        update: std::sync::Arc<tl_queue::Update<Snapshot>>,
+        cx: &mut Context<Self>,
+    ) {
+        let source = &mut self.sources[index];
+        let now = Instant::now();
+        let refresh = Duration::from_secs(source.config.refresh_seconds.into());
+        let deadline = source
+            .queue
+            .install(update, refresh, now, SystemTime::now());
+        source.expiry = deadline.map(|at| {
+            let timer = cx
+                .background_executor()
+                .timer(at.saturating_duration_since(now));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |state, cx| {
+                    state.sources[index].queue.invalidate();
+                    cx.notify();
+                });
+            })
+        });
+        cx.notify();
+    }
+
     pub fn sync(&mut self, settings: &FleetSettings, visible: bool, cx: &mut Context<Self>) {
         let changed = !self
             .sources
@@ -92,7 +119,6 @@ impl Provider {
         };
         let subscription = runner.subscribe();
         provider.runner = Some(runner);
-        let refresh = Duration::from_secs(config.refresh_seconds.into());
         provider._reader = Some(cx.spawn(async move |this, cx| {
             while rx.recv().await.is_ok() {
                 let Some(update) = subscription.latest() else {
@@ -100,25 +126,7 @@ impl Provider {
                 };
                 if this
                     .update(cx, |state, cx| {
-                        let source = &mut state.sources[index];
-                        let now = Instant::now();
-                        let deadline =
-                            source
-                                .queue
-                                .install(update, refresh, now, SystemTime::now());
-                        source.expiry = deadline.map(|at| {
-                            let timer = cx
-                                .background_executor()
-                                .timer(at.saturating_duration_since(now));
-                            cx.spawn(async move |this, cx| {
-                                timer.await;
-                                let _ = this.update(cx, |state, cx| {
-                                    state.sources[index].queue.invalidate();
-                                    cx.notify();
-                                });
-                            })
-                        });
-                        cx.notify();
+                        state.install(index, update, cx);
                     })
                     .is_err()
                 {
@@ -147,7 +155,7 @@ mod tests {
         let settings = FleetSettings {
             workload_sources: vec![WorkloadSource {
                 id: "office".into(),
-                command: vec!["/usr/bin/printf".into(), "%s".into(), reply],
+                command: vec!["/usr/bin/job".into(), "snapshot".into(), "--json".into()],
                 refresh_seconds: 30,
                 timeout_seconds: 2,
             }],
@@ -157,24 +165,34 @@ mod tests {
             .unwrap(),
             ..Default::default()
         };
-        let entity = cx.new(|_| QueueState::default());
+        // GPUI's deterministic scheduler only accepts wakeups on the test thread.
+        let entity = cx.new(|_| QueueState {
+            sources: vec![Provider {
+                config: settings.workload_sources[0].clone(),
+                runner: None,
+                queue: Queue::default(),
+                _reader: None,
+                expiry: None,
+            }],
+            ..Default::default()
+        });
         let visible = |cx: &mut TestAppContext, show| {
             entity.update(cx, |state, cx| state.sync(&settings, show, cx));
         };
         visible(cx, false);
         visible(cx, true);
         visible(cx, true);
-        let end = Instant::now() + Duration::from_secs(5);
-        loop {
-            cx.run_until_parked();
-            if entity.read_with(cx, |state, _| {
-                state.worker("local", Instant::now()).is_some()
-            }) {
-                break;
-            }
-            assert!(Instant::now() < end, "no queue response");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        entity.update(cx, |state, cx| {
+            state.install(
+                0,
+                std::sync::Arc::new(tl_queue::Update {
+                    received: Instant::now(),
+                    result: jobd::parse(reply.as_bytes()),
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
         entity.read_with(cx, |state, _| {
             assert_eq!(state.queues().count(), 1);
             assert_eq!(state.worker("local", Instant::now()).unwrap().0.id, "home");

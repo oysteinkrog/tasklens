@@ -111,3 +111,26 @@ fn exit_three_is_unavailable() {
         Some(Failure::Exit)
     );
 }
+
+#[test]
+fn runner_wakes_the_reader_after_publishing() {
+    let source = crate::Source::new(
+        vec!["/usr/bin/printf".into(), "%s".into(), FULL.into()],
+        30,
+        2,
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let runner = source
+        .start_notifying(parse, move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap();
+    let subscription = runner.subscribe();
+    runner.set_visible(true);
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let update = subscription.latest().unwrap();
+    assert_eq!(update.result.as_ref().unwrap().workers_total, 5);
+    runner.set_visible(false);
+    assert!(subscription.latest().is_none());
+}
