@@ -69,9 +69,6 @@ pub fn showing_all(cx: &App) -> bool {
 pub struct HostTabInfo {
     pub id: Arc<str>,
     pub name: Arc<str>,
-    pub status: HostLinkStatus,
-    /// The host's CPU percent, rounded. `None` before the first value.
-    pub cpu: Option<u8>,
 }
 
 /// One tab as last drawn, for tests.
@@ -99,18 +96,6 @@ pub struct HostTabs {
     hidden: Vec<usize>,
 }
 
-/// Use the negotiated CPU source even when the shown page also gets series.
-pub fn cpu_percent(snap: &tl_model::snapshot::Snapshot, fleet_summary: bool) -> Option<u8> {
-    let value = if fleet_summary {
-        snap.fleet.as_ref()?.cpu_pct?
-    } else {
-        tl_ui_base::fleet::legacy_cpu(snap)?
-    };
-    value
-        .is_finite()
-        .then(|| value.clamp(0., 100.).round() as u8)
-}
-
 impl HostTabs {
     pub fn new() -> Self {
         Self::default()
@@ -123,16 +108,7 @@ impl HostTabs {
         selected: WindowSelection,
         cx: &mut Context<Self>,
     ) {
-        // The window also calls set on hub ticks. Only list and selection changes
-        // affect layout. FleetHostState owns the readings and link transitions.
-        if self.selected == selected
-            && self.tabs.len() == tabs.len()
-            && self
-                .tabs
-                .iter()
-                .zip(&tabs)
-                .all(|(a, b)| a.id == b.id && a.name == b.name)
-        {
+        if self.selected == selected && self.tabs == tabs {
             return;
         }
         let fleet = HostRegistry::fleet(cx);
@@ -541,9 +517,7 @@ impl Render for HostTabs {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            // Keep the row in layout, but prepaint its caches after the title
-            // bar finishes forcing a refresh of its descendants.
-            .child(gpui_kit::deferred(row.justify_end()))
+            .child(row.justify_end())
             .on_children_prepainted(move |bounds, _, cx| {
                 if let Some(b) = bounds.first()
                     && b.size.width != width

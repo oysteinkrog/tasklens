@@ -56,7 +56,7 @@ use tracing::{debug, error, info, warn};
 
 use super::filter::{FilterBox, ReturnFocus, shown_on};
 use super::fleet::FleetPage;
-use super::host_tabs::{HostTabInfo, HostTabs, WindowSelection, cpu_percent, showing_all};
+use super::host_tabs::{HostTabInfo, HostTabs, WindowSelection, showing_all};
 use super::menubar::menu_bar_for;
 use super::settings;
 use super::status::{CHIP_H, CHIP_RESERVE, StatusAction, StatusChanged, StatusChip};
@@ -1885,12 +1885,6 @@ impl MainWindow {
                     }
                     this.sync_tab_demand(cx);
                 }
-                if ev.mask.intersects(
-                    ComponentMask::SERIES | ComponentMask::DEVICES | ComponentMask::FLEET,
-                ) && this.hosts.len() > 1
-                {
-                    this.sync_host_tabs(cx);
-                }
                 if this.host.hub() != Some(hub) {
                     return;
                 }
@@ -2090,7 +2084,6 @@ impl MainWindow {
                 cx.background_executor().timer(wait).await;
                 let alive = this.update(cx, |this, cx| {
                     this.host_tabs.update(cx, |t, cx| t.flip_pulse(cx));
-                    this.sync_host_tabs(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -2132,8 +2125,7 @@ impl MainWindow {
         self._anim.update(cx, |d, _| d.set_hidden(hidden));
     }
 
-    /// Sets the host tabs from the hosts' status and CPU, and shows them in the title bar with
-    /// more than one host.
+    /// Sync the strip only when the host list or selection changes.
     fn sync_host_tabs(&mut self, cx: &mut Context<Self>) {
         let multi = self.hosts.len() > 1;
         let tabs: Vec<HostTabInfo> = if multi {
@@ -2142,11 +2134,6 @@ impl MainWindow {
                 .map(|slot| HostTabInfo {
                     id: slot.id.clone(),
                     name: Arc::clone(&slot.name),
-                    status: HostRegistry::status(&slot.host, cx),
-                    cpu: slot
-                        .host
-                        .hub()
-                        .and_then(|hub| cpu_percent(hub.read(cx).current(), slot.fleet_summary)),
                 })
                 .collect()
         } else {
@@ -3547,11 +3534,18 @@ impl Render for MainWindow {
         // Compact view under server decorations: KWin's title bar only, no menu row. A menu
         // opened from its keys brings the row back until the menu closes.
         let titlebar = (client || !compact || self.menu_open).then(|| {
-            AnyView::from(self.titlebar.clone()).cached(
-                StyleRefinement::default()
-                    .w_full()
-                    .h(bar_height_of(client, s)),
-            )
+            // Refreshing a cached parent forces GPUI to redraw every cached tab.
+            let bar = AnyView::from(self.titlebar.clone());
+            if self.hosts.len() > 1 {
+                bar.into_any_element()
+            } else {
+                bar.cached(
+                    StyleRefinement::default()
+                        .w_full()
+                        .h(bar_height_of(client, s)),
+                )
+                .into_any_element()
+            }
         });
         if let Some(status) = &self.machine_status {
             let handle = bar.is_some().then(|| window.window_handle());
