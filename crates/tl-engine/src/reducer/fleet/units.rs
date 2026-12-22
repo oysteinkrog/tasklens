@@ -101,7 +101,9 @@ fn parent_slice(path: &str) -> Option<&str> {
     let (parent, _) = path.rsplit_once('/')?;
     let name = parent.rsplit('/').next()?;
     if name.ends_with(".slice") {
-        Some(name)
+        // systemd cg_escape prefixes reserved names and leading underscores.
+        // Remove exactly one prefix, preserving the unit name's own escapes.
+        Some(name.strip_prefix('_').unwrap_or(name))
     } else if name.starts_with("user@") && name.ends_with(".service") {
         Some("-.slice")
     } else {
@@ -185,6 +187,20 @@ mod tests {
             Some("a.slice")
         );
         assert_eq!(parent_slice(&format!("{root}/job.service/child")), None);
+    }
+
+    #[test]
+    fn escaped_slice_matches_only_its_original_name() {
+        for (directory, expected, wrong) in [
+            ("__builds.slice", "_builds.slice", "__builds.slice"),
+            ("___builds.slice", "__builds.slice", "_builds.slice"),
+            ("_cpu.slice", "cpu.slice", "_cpu.slice"),
+        ] {
+            let path = format!("/user@1000.service/{directory}/job-1.service");
+            let slice = parent_slice(&path).unwrap();
+            assert_eq!(slice, expected);
+            assert_ne!(slice, wrong);
+        }
     }
 
     #[test]
