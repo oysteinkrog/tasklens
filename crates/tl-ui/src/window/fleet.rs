@@ -47,7 +47,7 @@ impl Render for FleetPage {
                     .iter()
                     .map(|entry| {
                         div()
-                            .id(entry.state.entity_id())
+                            .id(("FleetHost", entry.state.entity_id()))
                             .h(px(28. * m.ui_scale))
                             .px(px(8. * m.ui_scale))
                             .flex()
