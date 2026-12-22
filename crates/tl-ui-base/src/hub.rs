@@ -279,6 +279,10 @@ impl SnapshotHub {
     /// Installs `client.latest()` and spawns the receive task and the 500 ms timer that checks
     /// the hidden state and the link.
     pub fn new(client: Arc<dyn EngineClient>, cx: &mut Context<Self>) -> Self {
+        Self::with_clock(client, HostClock::local(), cx)
+    }
+
+    fn with_clock(client: Arc<dyn EngineClient>, clock: HostClock, cx: &mut Context<Self>) -> Self {
         let wake = client.wake();
         let receiver = Arc::clone(&client);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -319,6 +323,7 @@ impl SnapshotHub {
         let mut live_sensors = FxHashSet::default();
         note_live_sensors(&mut live_sensors, &current);
         let live = client.generation() <= generation;
+        clock.observe(&current, true);
         let mut hub = Self {
             current: current.clone(),
             unit_expiry: None,
@@ -330,7 +335,7 @@ impl SnapshotHub {
             hidden: false,
             refresh_while_hidden: REFRESH_WHILE_HIDDEN,
             live_sensors,
-            clock: HostClock::local(),
+            clock,
         };
         hub.schedule_units(&current, true, cx);
         hub
@@ -351,13 +356,6 @@ impl SnapshotHub {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::with_clock(client, clock, cx)
-    }
-
-    fn with_clock(client: Arc<dyn EngineClient>, clock: HostClock, cx: &mut Context<Self>) -> Self {
-        let mut hub = Self::new(client, cx);
-        hub.clock = clock;
-        hub.clock.observe(&hub.current, true);
-        hub
     }
 
     /// The host's boot clock. Every read of "now" that is compared with this hub's snapshot

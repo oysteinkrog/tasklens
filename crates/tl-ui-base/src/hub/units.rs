@@ -70,10 +70,12 @@ impl SnapshotHub {
             return;
         }
         let now = cx.background_executor().now();
-        let age = fleet
-            .sample_ns
-            .checked_sub(units.sample_ns)
-            .unwrap_or(u64::MAX);
+        // The fleet and unit samples may have spent time in transit together.
+        let age = if units.sample_ns <= fleet.sample_ns {
+            self.now_ns().max(fleet.sample_ns) - units.sample_ns
+        } else {
+            u64::MAX
+        };
         let deadline = now + Duration::from_secs(10).saturating_sub(Duration::from_nanos(age));
         if !reset
             && self.current.fleet.as_ref().is_some_and(|old| {
@@ -119,6 +121,7 @@ mod tests {
 
     fn publish(engine: &FakeEngine, sample: u64, stamp: u64, total: Option<u32>) {
         engine.publish_with(|s| {
+            s.published_ns = sample * SEC;
             let active = (0..total.unwrap_or_default().min(8))
                 .map(|i| FleetUnit {
                     name: format!("job-{i}.service").into(),
@@ -154,10 +157,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn delayed_zero_is_already_unknown_at_receipt(cx: &mut TestAppContext) {
+        let engine = FakeEngine::new();
+        engine.set_capabilities(Capabilities::ALL);
+        let hub = cx.new(|cx| SnapshotHub::new_remote(engine.clone(), cx));
+        engine.publish_with(|s| s.published_ns = 120 * SEC);
+        cx.run_until_parked();
+        publish(&engine, 105, 105, Some(0));
+        cx.run_until_parked();
+        hub.read_with(cx, |h, cx| {
+            assert_eq!(h.unit_coverage(cx), UnitCoverage::Unknown);
+        });
+    }
+
+    #[gpui_kit::test]
     fn repeated_samples_cannot_extend_coverage(cx: &mut TestAppContext) {
         let engine = FakeEngine::new();
         engine.set_capabilities(Capabilities::ALL);
-        let hub = cx.new(|cx| SnapshotHub::new(engine.clone(), cx));
+        let hub = cx.new(|cx| SnapshotHub::new_remote(engine.clone(), cx));
         let expired = Rc::new(Cell::new(0));
         let count = expired.clone();
         let _sub = cx.update(|cx| {
