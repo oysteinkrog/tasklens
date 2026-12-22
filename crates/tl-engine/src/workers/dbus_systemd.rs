@@ -637,6 +637,7 @@ fn services(
         ManagerState::Unavailable => Validity::Missing,
     };
     SourceUpdate::Services(ServicesUpdate {
+        user_starts_us: Vec::new(),
         manager,
         state,
         units,
@@ -989,6 +990,8 @@ struct RawUnit {
     fragment_path: Arc<str>,
     /// ActiveEnterTimestamp, CLOCK_REALTIME µs, 0 for none.
     active_enter_us: u64,
+    /// ActiveEnterTimestampMonotonic, CLOCK_MONOTONIC µs, 0 for none.
+    active_enter_mono_us: u64,
     triggered_by: Arc<[Arc<str>]>,
     /// Services only, else 0.
     main_pid: u32,
@@ -1065,6 +1068,9 @@ impl RawUnit {
         if has("FragmentPath") {
             self.fragment_path = prop_str(props, "FragmentPath");
         }
+        if has("ActiveEnterTimestampMonotonic") {
+            self.active_enter_mono_us = prop_u64(props, "ActiveEnterTimestampMonotonic");
+        }
         if has("ActiveEnterTimestamp") {
             self.active_enter_us = prop_u64(props, "ActiveEnterTimestamp");
         }
@@ -1094,6 +1100,7 @@ fn is_tracked(name: &str, typed: bool) -> bool {
                 | "SubState"
                 | "UnitFileState"
                 | "FragmentPath"
+                | "ActiveEnterTimestampMonotonic"
                 | "ActiveEnterTimestamp"
                 | "TriggeredBy"
                 | "CanReload"
@@ -1894,7 +1901,18 @@ impl ServicesState {
                 Some((unit, Arc::clone(built)))
             })
             .collect();
-        services(self.manager, state, units, details, ServiceBackend::Systemd)
+        let mut update = services(self.manager, state, units, details, ServiceBackend::Systemd);
+        if self.manager == Manager::User
+            && let SourceUpdate::Services(s) = &mut update
+        {
+            s.user_starts_us = self
+                .units
+                .values()
+                .filter(|e| e.raw.active_enter_mono_us != 0 && !e.raw.control_group.is_empty())
+                .map(|e| (e.raw.name.clone(), e.raw.active_enter_mono_us))
+                .collect();
+        }
+        update
     }
 
     fn raw(&self, name: &str) -> Option<&RawUnit> {
@@ -5110,18 +5128,21 @@ mod tests {
         base
     }
 
-    /// The fake manager: `ListUnitsByPatterns` answers `TREE`, and there is no unit file.
-    struct FakeListing;
+    type UnitTree = &'static [(&'static str, &'static str, &'static str)];
+    struct FakeListing(UnitTree);
 
     #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
     impl FakeListing {
+        fn subscribe(&self) {}
+
         fn list_units_by_patterns(
             &self,
             _states: Vec<String>,
             _patterns: Vec<String>,
         ) -> Vec<ListedUnit> {
             let none = OwnedObjectPath::try_from("/").expect("path");
-            TREE.iter()
+            self.0
+                .iter()
                 .map(|(name, ..)| {
                     let (load, active, sub) = ("loaded", "active", "running");
                     (
@@ -5154,6 +5175,16 @@ mod tests {
     #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
     impl FakeUnitIface {
         #[zbus(property)]
+        fn active_enter_timestamp_monotonic(&self) -> u64 {
+            1_000_000
+        }
+
+        #[zbus(property)]
+        fn sub_state(&self) -> String {
+            "running".to_owned()
+        }
+
+        #[zbus(property)]
         fn load_state(&self) -> String {
             "loaded".to_owned()
         }
@@ -5182,17 +5213,17 @@ mod tests {
     fake_typed!(FakeScopeIface, "org.freedesktop.systemd1.Scope");
     fake_typed!(FakeServiceIface, "org.freedesktop.systemd1.Service");
 
-    /// A peer-to-peer pair: the server side plays the system manager with the `TREE` units. The
+    /// A peer-to-peer pair: the server side plays the manager with the given units. The
     /// client has no internal executor, for `DbusConn::p2p`.
-    fn fake_tree_bus() -> (zbus::Connection, zbus::Connection) {
+    fn fake_tree_bus(tree: UnitTree) -> (zbus::Connection, zbus::Connection) {
         let (a, b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let mut server = zbus::connection::Builder::async_io_unix_stream(a)
             .server(zbus::Guid::generate())
             .expect("server builder")
             .p2p()
-            .serve_at(PATH, FakeListing)
+            .serve_at(PATH, FakeListing(tree))
             .expect("manager");
-        for (name, cg, _) in TREE {
+        for &(name, cg, _) in tree {
             let path = unit_path(name);
             server = server.serve_at(path.clone(), FakeUnitIface).expect("unit");
             server = match unit_kind(name) {
@@ -5215,6 +5246,58 @@ mod tests {
     }
 
     #[test]
+    fn fleet_only_collects_running_jobs_through_the_user_manager() {
+        use crate::reducer::{Publisher, Reducer};
+        use arc_swap::ArcSwap;
+        use tl_model::snapshot::Snapshot;
+
+        const JOBS: UnitTree = &[(
+            "job-42.service",
+            "/user.slice/user-1000.slice/user@1000.service/builds.slice/job-42.service",
+            "",
+        )];
+        let (server, client) = fake_tree_bus(JOBS);
+        let rt = crate::runtime::build_runtime().expect("runtime builds");
+        let join = rt.handle().spawn_checked(async move {
+            let cx = Cx::current().expect("task has a Cx");
+            let conn = DbusConn::p2p(&cx, client).expect("p2p connection");
+            let base = fixture_root("fleet_user_listing");
+            let cfg = EngineConfig::new(EngineMode::Full, base.join("state"))
+                .with_sys_root(SysRoot::at(&base));
+            let (io, mut rx, control, demand_tx) = worker_io();
+            let demand = Demand {
+                fleet: Some(Default::default()),
+                ..Default::default()
+            };
+            demand_tx.send(demand.clone()).expect("fleet demand");
+            let mut reducer = Reducer::new(1, BootId(1), control, async_channel::unbounded().0);
+            reducer.clients.set_local_demand(demand);
+            // Closing the wake receiver stops the reducer after the first publish.
+            let mut publisher = Publisher {
+                latest: Arc::new(ArcSwap::from_pointee(Snapshot::empty(BootId(1), 1))),
+                wake_tx: async_channel::bounded(1).0,
+                stop_publishing: false,
+            };
+            let collect = async {
+                let end = serve(&cx, &io, &cfg, Manager::User, &conn, 0).await;
+                panic!("worker ended before publishing {end:?}");
+            };
+            let publish = async { reducer.run(&cx, &mut rx, &mut publisher).await.unwrap() };
+            futures_lite::future::or(publish, collect).await;
+            drop(server);
+            publisher.latest.load_full()
+        });
+        let snapshot = rt.block_on(join).expect("task completes");
+        assert!(snapshot.services.units.is_empty());
+        let fleet = snapshot.fleet.as_ref().unwrap();
+        let jobs = fleet.units.as_ref().unwrap();
+        assert_eq!(jobs.total_matches, Some(1));
+        assert_eq!(&*jobs.active[0].name, "job-42.service");
+        assert_eq!(&*jobs.active[0].slice, "builds.slice");
+        assert!((1_000_000_000..=jobs.sample_ns).contains(&jobs.active[0].active_since_ns));
+    }
+
+    #[test]
     fn slice_and_scope_cgroup_pids() {
         assert_eq!(
             type_iface(UnitType::Scope),
@@ -5232,7 +5315,7 @@ mod tests {
             },
             counts: Arc::clone(&counts),
         };
-        let (server, client) = fake_tree_bus();
+        let (server, client) = fake_tree_bus(&TREE);
         let rt = crate::runtime::build_runtime().expect("runtime builds");
         let shared = Arc::clone(&counts);
         let join = rt.handle().spawn_checked(async move {

@@ -472,6 +472,8 @@ pub struct ConnectionsUpdate {
 
 #[derive(Debug, Clone)]
 pub struct ServicesUpdate {
+    /// ActiveEnterTimestampMonotonic by user unit name. Never sent to Services clients.
+    pub user_starts_us: Vec<(Arc<str>, u64)>,
     pub manager: Manager,
     pub state: ManagerState,
     pub units: Vec<UnitRecord>,
@@ -633,6 +635,7 @@ mod tests {
 
     fn services(manager: Manager) -> SourceUpdate {
         SourceUpdate::Services(ServicesUpdate {
+            user_starts_us: Vec::new(),
             manager,
             state: ManagerState::default(),
             units: Vec::new(),

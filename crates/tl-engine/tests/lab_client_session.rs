@@ -319,6 +319,7 @@ fn unit_rec(name: &str) -> UnitRecord {
 /// The user manager's units `names`.
 fn services(names: &[&str]) -> EngineMsg {
     EngineMsg::Source(SourceUpdate::Services(ServicesUpdate {
+        user_starts_us: Vec::new(),
         manager: Manager::User,
         state: ManagerState::Connected,
         units: names.iter().map(|n| unit_rec(n)).collect(),

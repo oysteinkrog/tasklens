@@ -1948,6 +1948,7 @@ fn unit_record(unit: UnitRef, description: &str) -> UnitRecord {
 /// A user manager `ServicesUpdate` with one unit per `(name, description)`.
 fn services(units: &[(&str, &str)]) -> EngineMsg {
     EngineMsg::Source(SourceUpdate::Services(ServicesUpdate {
+        user_starts_us: Vec::new(),
         manager: Manager::User,
         state: ManagerState::Connected,
         units: units

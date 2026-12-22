@@ -1,8 +1,9 @@
 //! ADR-022. The user manager worker tracks units even with the Services page closed.
 
+use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use tl_collect::counters::Clock;
 
 use tl_model::fleet::{FleetDemand, FleetUnit, FleetUnits, MAX_NAME_BYTES, MAX_UNITS};
 use tl_model::health::ManagerState;
@@ -10,6 +11,30 @@ use tl_model::snapshot::{ServiceStatus, Snapshot};
 use tl_model::table::Manager;
 
 const PERIOD_NS: u64 = 5_000_000_000;
+
+// Keep the first boot-time estimate for each activation. A later suspend
+// changes the clock offset, but cannot move the start of an existing job.
+#[derive(Default)]
+pub(super) struct Starts(FxHashMap<Arc<str>, (u64, u64)>);
+
+impl Starts {
+    pub(super) fn update(&mut self, starts: Vec<(Arc<str>, u64)>, clock: Clock) {
+        let offset = clock.boot_ns.saturating_sub(clock.mono_ns);
+        self.0 = starts
+            .into_iter()
+            .map(|(name, mono_us)| {
+                let boot_ns = match self.0.get(&name) {
+                    Some(&(previous, start)) if previous == mono_us => start,
+                    _ => mono_us
+                        .saturating_mul(1000)
+                        .saturating_add(offset)
+                        .min(clock.boot_ns),
+                };
+                (name, (mono_us, boot_ns))
+            })
+            .collect();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Collection {
@@ -19,7 +44,7 @@ pub(super) struct Collection {
 }
 
 impl Collection {
-    pub(super) fn refresh(&mut self, snapshot: &Snapshot, valid: bool) {
+    pub(super) fn refresh(&mut self, snapshot: &Snapshot, valid: bool, starts: &Starts) {
         let now = snapshot.published_ns;
         let visible = valid && snapshot.services.managers[1] == ManagerState::Connected;
         if visible == self.active.is_some()
@@ -32,12 +57,6 @@ impl Collection {
             self.active = None;
             return;
         }
-        // ActiveEnterTimestamp uses realtime. Fleet uses CLOCK_BOOTTIME.
-        let Ok(real) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-            self.active = None;
-            return;
-        };
-        let offset = (real.as_nanos() as u64).saturating_sub(tl_model::time::now_boot_ns());
         let mut active = Vec::new();
         for record in snapshot.services.units.iter() {
             if record.unit.manager != Manager::User
@@ -52,13 +71,13 @@ impl Collection {
             let Some(slice) = record.control_group.as_deref().and_then(parent_slice) else {
                 continue;
             };
-            let Some(start) = record.active_since_us else {
+            let Some(&(_, active_since_ns)) = starts.0.get(&record.unit.name) else {
                 continue;
             };
             active.push(FleetUnit {
                 name: record.unit.name.clone(),
                 slice: Arc::from(slice),
-                active_since_ns: start.saturating_mul(1000).saturating_sub(offset).min(now),
+                active_since_ns,
                 cpu_time_ns: None,
             });
         }
@@ -220,6 +239,55 @@ mod tests {
     }
 
     #[test]
+    fn wall_clock_step_does_not_move_or_reorder_activations() {
+        let mut s = Snapshot::empty(BootId(1), 1);
+        let mut starts = Starts::default();
+        let mut collection = Collection::default();
+        let job = |name: &str, realtime_us| {
+            let mut r = unit(Manager::User, name, ServiceStatus::Running);
+            r.control_group = Some(format!("/builds.slice/{name}").into());
+            r.active_since_us = Some(realtime_us);
+            r
+        };
+        let old = job("job-old.service", 1_000_000_000);
+        let services = Arc::make_mut(&mut s.services);
+        services.managers[1] = ManagerState::Connected;
+        services.units = Arc::from([old.clone()]);
+        s.published_ns = 30_000_000_000;
+        starts.update(
+            vec![(old.unit.name.clone(), 10_000_000)],
+            Clock {
+                boot_ns: s.published_ns,
+                mono_ns: 20_000_000_000,
+            },
+        );
+        collection.refresh(&s, true, &starts);
+        let first = collection.project(&FleetDemand::default());
+        assert_eq!(first.active[0].active_since_ns, 20_000_000_000);
+
+        // Realtime stepped backward before the second job started. The host
+        // also slept for 5 s after the first sample.
+        let new = job("job-new.service", 900_000_000);
+        s.published_ns += 10_000_000_000;
+        starts.update(
+            vec![
+                (old.unit.name.clone(), 10_000_000),
+                (new.unit.name.clone(), 24_000_000),
+            ],
+            Clock {
+                boot_ns: s.published_ns,
+                mono_ns: 25_000_000_000,
+            },
+        );
+        Arc::make_mut(&mut s.services).units = Arc::from([old, new]);
+        collection.refresh(&s, true, &starts);
+        let second = collection.project(&FleetDemand::default());
+        assert_eq!(&*second.active[0].name, "job-new.service");
+        assert_eq!(second.active[0].active_since_ns, 39_000_000_000);
+        assert_eq!(second.active[1], first.active[0]);
+    }
+
+    #[test]
     fn sessions_share_one_listing_but_count_and_limit_their_own_matches() {
         let mut s = Snapshot::empty(BootId(1), 1);
         let host = host_identity(s.boot_id);
@@ -243,10 +311,7 @@ mod tests {
             workload_units: Arc::from([("other.slice".into(), "job-*".into())]),
             ..Default::default()
         });
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros() as u64;
+        let now = 20_000_000;
         let running = |name: &str, slice: &str, age: u64| {
             let mut u = unit(Manager::User, name, ServiceStatus::Running);
             u.control_group = Some(format!("/user.slice/{slice}/{name}").into());
@@ -270,10 +335,21 @@ mod tests {
         let mut system = running("job-system.service", "builds.slice", 1);
         system.unit.manager = Manager::System;
         records.push(system);
+        fleet.set_user_starts(
+            records
+                .iter()
+                .filter(|r| r.unit.manager == Manager::User)
+                .map(|r| (r.unit.name.clone(), r.active_since_us.unwrap()))
+                .collect(),
+            Clock {
+                boot_ns: now * 1000,
+                mono_ns: now * 1000,
+            },
+        );
         let services = Arc::make_mut(&mut s.services);
         services.units = records.into();
         services.managers[1] = ManagerState::Connected;
-        let start = tl_model::time::now_boot_ns();
+        let start = now * 1000;
         let mut tick = |s: &mut Snapshot, t, valid| {
             s.sequence += 1;
             s.published_ns = start + t;

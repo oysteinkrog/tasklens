@@ -2791,6 +2791,8 @@ impl Reducer {
     fn apply_services(&mut self, u: ServicesUpdate, settings: &EngineSettings) {
         if u.manager == Manager::User {
             self.fleet.user_listing_valid = u.validity == Validity::Valid;
+            self.fleet
+                .set_user_starts(u.user_starts_us, tl_collect::counters::Clock::now());
         }
         if self.apply_unit_names(&u.units) {
             self.rebuild_table(settings);

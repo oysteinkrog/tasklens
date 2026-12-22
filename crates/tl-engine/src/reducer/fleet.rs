@@ -68,9 +68,18 @@ pub(super) struct Fleet {
     activity: activity::Activity,
     pub(super) user_listing_valid: bool,
     units: units::Collection,
+    starts: units::Starts,
 }
 
 impl Fleet {
+    pub(super) fn set_user_starts(
+        &mut self,
+        starts: Vec<(Arc<str>, u64)>,
+        clock: tl_collect::counters::Clock,
+    ) {
+        self.starts.update(starts, clock);
+    }
+
     pub(super) fn publish(
         &mut self,
         snapshot: &mut Snapshot,
@@ -94,7 +103,8 @@ impl Fleet {
             let mut next = sample(snapshot, self.installed, host);
             next.health = self.health.step(snapshot, None);
             self.activity.push(&next);
-            self.units.refresh(snapshot, self.user_listing_valid);
+            self.units
+                .refresh(snapshot, self.user_listing_valid, &self.starts);
             self.current = Some(Arc::new(next));
         }
         for client in clients.iter_mut() {

@@ -1808,6 +1808,7 @@ fn every_source_update() -> Vec<SourceUpdate> {
         }),
         SourceUpdate::ConnectionsDestroySupport(true),
         SourceUpdate::Services(ServicesUpdate {
+            user_starts_us: Vec::new(),
             manager: Manager::System,
             state: ManagerState::default(),
             units: Vec::new(),
@@ -3207,6 +3208,7 @@ fn services_msg(
     details: Vec<(UnitRef, Arc<UnitDetails>)>,
 ) -> EngineMsg {
     src(SourceUpdate::Services(ServicesUpdate {
+        user_starts_us: Vec::new(),
         manager,
         state: ManagerState::Connected,
         units: names
