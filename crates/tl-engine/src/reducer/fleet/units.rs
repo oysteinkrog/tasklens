@@ -21,15 +21,17 @@ pub(super) struct Collection {
 impl Collection {
     pub(super) fn refresh(&mut self, snapshot: &Snapshot, valid: bool) {
         let now = snapshot.published_ns;
-        if !valid || snapshot.services.managers[1] != ManagerState::Connected {
-            self.at = Some(now);
-            self.active = None;
-            return;
-        }
-        if self.active.is_some() && self.at.is_some_and(|t| now.saturating_sub(t) < PERIOD_NS) {
+        let visible = valid && snapshot.services.managers[1] == ManagerState::Connected;
+        if visible == self.active.is_some()
+            && self.at.is_some_and(|t| now.saturating_sub(t) < PERIOD_NS)
+        {
             return;
         }
         self.at = Some(now);
+        if !visible {
+            self.active = None;
+            return;
+        }
         // ActiveEnterTimestamp uses realtime. Fleet uses CLOCK_BOOTTIME.
         let Ok(real) = SystemTime::now().duration_since(UNIX_EPOCH) else {
             self.active = None;
@@ -39,6 +41,7 @@ impl Collection {
         let mut active = Vec::new();
         for record in snapshot.services.units.iter() {
             if record.unit.manager != Manager::User
+                || &*record.unit.name == "-.slice"
                 || !matches!(
                     record.status,
                     ServiceStatus::Running | ServiceStatus::Active
@@ -46,15 +49,7 @@ impl Collection {
             {
                 continue;
             }
-            // Only the immediate parent owns this unit. Ancestor slices do not.
-            let Some((parent, _)) = record
-                .control_group
-                .as_deref()
-                .and_then(|p| p.rsplit_once('/'))
-            else {
-                continue;
-            };
-            let Some(slice) = parent.rsplit('/').next().filter(|s| s.ends_with(".slice")) else {
+            let Some(slice) = record.control_group.as_deref().and_then(parent_slice) else {
                 continue;
             };
             let Some(start) = record.active_since_us else {
@@ -97,6 +92,20 @@ impl Collection {
             total_matches,
             active: active.into(),
         }
+    }
+}
+
+// The user manager owns the tree below user@UID.service. Its root slice
+// has no path component of its own. Only the immediate parent counts.
+fn parent_slice(path: &str) -> Option<&str> {
+    let (parent, _) = path.rsplit_once('/')?;
+    let name = parent.rsplit('/').next()?;
+    if name.ends_with(".slice") {
+        Some(name)
+    } else if name.starts_with("user@") && name.ends_with(".service") {
+        Some("-.slice")
+    } else {
+        None
     }
 }
 
@@ -163,6 +172,20 @@ mod tests {
     use crate::reducer::sys_table::tests::unit;
     use arc_swap::ArcSwap;
     use tl_model::time::BootId;
+
+    #[test]
+    fn user_manager_root_is_a_slice_only_for_its_direct_children() {
+        let root = "/user.slice/user-1000.slice/user@1000.service";
+        assert_eq!(
+            parent_slice(&format!("{root}/job.service")),
+            Some("-.slice")
+        );
+        assert_eq!(
+            parent_slice(&format!("{root}/a.slice/job.service")),
+            Some("a.slice")
+        );
+        assert_eq!(parent_slice(&format!("{root}/job.service/child")), None);
+    }
 
     #[test]
     fn whole_name_globs_are_case_sensitive() {
