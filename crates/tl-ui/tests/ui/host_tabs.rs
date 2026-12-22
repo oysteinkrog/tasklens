@@ -45,13 +45,18 @@ struct Rig {
     local: Arc<FakeEngine>,
     remotes: HashMap<&'static str, Arc<FakeEngine>>,
     statuses: Statuses,
+    disconnected: Arc<Mutex<Vec<String>>>,
     vcx: VisualTestContext,
     main: Entity<MainWindow>,
 }
 
 /// A host manager over fake engines: `connect` gives each name its own engine, `status` reads
 /// `statuses` (connected when not set).
-fn hosts_api(remotes: &HashMap<&'static str, Arc<FakeEngine>>, statuses: &Statuses) -> HostsApi {
+fn hosts_api(
+    remotes: &HashMap<&'static str, Arc<FakeEngine>>,
+    statuses: &Statuses,
+    disconnected: Arc<Mutex<Vec<String>>>,
+) -> HostsApi {
     let engines: HashMap<String, Arc<dyn EngineClient>> = remotes
         .iter()
         .map(|(name, e)| ((*name).to_owned(), Arc::clone(e) as Arc<dyn EngineClient>))
@@ -65,7 +70,10 @@ fn hosts_api(remotes: &HashMap<&'static str, Arc<FakeEngine>>, statuses: &Status
                 .ok_or_else(|| format!("no fake engine for {}", entry.name))
         }),
         sync: Arc::new(|_| Vec::new()),
-        remove: Arc::new(|_| true),
+        remove: Arc::new(move |name| {
+            disconnected.lock().unwrap().push(name.to_owned());
+            true
+        }),
         reconnect: Arc::new(|name: &str| Err(format!("no reconnect for {name}"))),
         test: Arc::new(|_| {
             let (tx, rx) = async_channel::bounded(1);
@@ -112,7 +120,8 @@ fn boot_with(
         })
         .collect();
     let mut env = AppEnv::test();
-    env.hosts = Some(hosts_api(&remotes, &statuses));
+    let disconnected = Arc::default();
+    env.hosts = Some(hosts_api(&remotes, &statuses, Arc::clone(&disconnected)));
     let init = UiInit {
         settings,
         state,
@@ -139,6 +148,7 @@ fn boot_with(
         local,
         remotes,
         statuses,
+        disconnected,
         vcx,
         main,
     };
@@ -1423,10 +1433,26 @@ fn all_disables_host_actions_and_context_menu(cx: &mut TestAppContext) {
     use tl_ui_kit::actions::{DisconnectHost, RemoveHost};
     let mut rig = boot(cx, &["home"]);
     rig.type_filter("abc");
+    rig.select_host(1);
+    rig.select_tab(Tab::Services);
+    let home = rig.remotes["home"].clone();
+    let refreshes = || {
+        home.commands()
+            .iter()
+            .filter(|cmd| matches!(cmd, Command::RefreshNow(_)))
+            .count()
+    };
     rig.press("ctrl-shift-a");
+    let before = refreshes();
     rig.press("alt-2 ctrl-tab ctrl-f f5 escape");
+    assert_eq!(refreshes(), before);
     rig.vcx.update(|window, cx| {
         window.dispatch_action(Box::new(DisconnectHost("home".into())), cx);
+    });
+    rig.draw();
+    assert!(rig.disconnected.lock().unwrap().is_empty());
+    rig.vcx.update(|window, cx| {
+        assert!(TlSettings::settings(cx).hosts[0].enabled);
         window.dispatch_action(Box::new(RemoveHost("home".into())), cx);
         let tabs = rig.main.read(cx).host_tabs_view().clone();
         tabs.update(cx, |t, cx| {
@@ -1436,6 +1462,10 @@ fn all_disables_host_actions_and_context_menu(cx: &mut TestAppContext) {
     });
     rig.draw();
     rig.assert_all(2);
+    rig.press("ctrl-2");
+    assert_eq!(rig.active_tab(), Tab::Services);
+    rig.press("f5");
+    assert!(refreshes() > before);
     rig.press("ctrl-1");
     assert_eq!(rig.active_tab(), Tab::Processes);
     assert_eq!(rig.filter_text(Tab::Processes), "abc");
