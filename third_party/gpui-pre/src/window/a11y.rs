@@ -163,6 +163,15 @@ pub(crate) struct A11y {
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl Window {
+    /// Build the accessibility tree on the next draw without a platform screen reader.
+    pub fn activate_test_accessibility(&mut self) {
+        self.a11y.active_flag.store(true, Ordering::SeqCst);
+        self.refresh();
+    }
+}
+
 impl A11y {
     pub(crate) fn new(
         active_flag: Arc<AtomicBool>,
