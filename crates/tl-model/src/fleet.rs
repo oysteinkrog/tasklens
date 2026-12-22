@@ -134,9 +134,10 @@ fn unit_byte(b: u8) -> bool {
 
 fn valid_slice(slice: &str) -> bool {
     slice.len() <= MAX_NAME_BYTES
-        && slice
-            .strip_suffix(".slice")
-            .is_some_and(|name| !name.is_empty() && name.bytes().all(unit_byte))
+        && slice.strip_suffix(".slice").is_some_and(|name| {
+            name == "-"
+                || (name.split('-').all(|part| !part.is_empty()) && name.bytes().all(unit_byte))
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -271,6 +272,15 @@ mod tests {
             ("builds.slice", "job-*.service", 4, true),
             ("builds.slice", "job-*.service", 5, false),
             ("*.slice", "*", 1, false),
+            ("-.slice", "*", 1, true),
+            ("a-b.slice", "x@?.service", 1, true),
+            ("a--b.slice", "*", 1, false),
+            ("a-.slice", "*", 1, false),
+            ("-a.slice", "*", 1, false),
+            ("bad/name.slice", "*", 1, false),
+            (&format!("{}.slice", "a".repeat(59)), "*", 1, false),
+            ("builds.slice", "job-[0-9]", 1, false),
+            ("builds.slice", "job-\0", 1, false),
             ("builds.slice", "../*", 1, false),
             ("builds.slice", "", 1, false),
             ("builds.slice", &"x".repeat(64), 1, true),

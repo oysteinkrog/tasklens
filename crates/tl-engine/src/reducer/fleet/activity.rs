@@ -83,6 +83,7 @@ impl Activity {
 #[derive(Default)]
 pub(crate) struct Window {
     request: Option<(u8, u64)>,
+    pub(super) units: super::units::Projection,
     pub(crate) sample: Option<Arc<FleetSnapshot>>,
 }
 

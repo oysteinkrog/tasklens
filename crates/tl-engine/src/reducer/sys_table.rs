@@ -870,7 +870,7 @@ fn proto_rank(p: Proto) -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     use std::time::Instant;
@@ -883,7 +883,11 @@ mod tests {
     use tl_model::time::BootId;
     use tl_model::validity::FieldValidity;
 
-    fn unit(manager: Manager, name: &str, status: ServiceStatus) -> UnitRecord {
+    pub(in crate::reducer) fn unit(
+        manager: Manager,
+        name: &str,
+        status: ServiceStatus,
+    ) -> UnitRecord {
         UnitRecord {
             unit: UnitRef {
                 manager,

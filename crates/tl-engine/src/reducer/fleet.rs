@@ -2,6 +2,7 @@
 
 mod activity;
 mod health;
+mod units;
 use crate::client_session::{ClientSessions, background_demand};
 pub(crate) use activity::Window;
 use std::fs::File;
@@ -65,6 +66,8 @@ pub(super) struct Fleet {
     current: Option<Arc<FleetSnapshot>>,
     health: health::Health,
     activity: activity::Activity,
+    pub(super) user_listing_valid: bool,
+    units: units::Collection,
 }
 
 impl Fleet {
@@ -86,10 +89,12 @@ impl Fleet {
             self.current = None;
             self.installed = None;
             self.activity = activity::Activity::default();
+            self.units = units::Collection::default();
         } else if tick || self.current.is_none() {
             let mut next = sample(snapshot, self.installed, host);
             next.health = self.health.step(snapshot, None);
             self.activity.push(&next);
+            self.units.refresh(snapshot, self.user_listing_valid);
             self.current = Some(Arc::new(next));
         }
         for client in clients.iter_mut() {
@@ -99,6 +104,9 @@ impl Fleet {
                 snapshot.published_ns,
                 &self.activity,
             );
+            client
+                .fleet_window
+                .project_units(client.demand.fleet.as_ref(), &self.units);
         }
         snapshot.fleet = self.current.clone();
     }

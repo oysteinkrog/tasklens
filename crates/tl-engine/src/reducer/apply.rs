@@ -531,6 +531,11 @@ impl Reducer {
                 t_ns,
             } => {
                 self.health.apply(id, state, last_error, t_ns);
+                if id == SourceId::SystemdUser
+                    && !matches!(state, SourceState::Running | SourceState::Late)
+                {
+                    self.fleet.user_listing_valid = false;
+                }
                 self.mark(ComponentMask::HEALTH);
                 // A worker restart gaps that source's series; the first Running does not
                 // (R-289). `Late` is a live worker with slow jobs, not a restart.
@@ -2784,6 +2789,9 @@ impl Reducer {
     /// Merges one manager's update into `services`: the other manager's units and details stay,
     /// this manager's are replaced (E09-027). Then rebuilds the Services rows and counts.
     fn apply_services(&mut self, u: ServicesUpdate, settings: &EngineSettings) {
+        if u.manager == Manager::User {
+            self.fleet.user_listing_valid = u.validity == Validity::Valid;
+        }
         if self.apply_unit_names(&u.units) {
             self.rebuild_table(settings);
         }

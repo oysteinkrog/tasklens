@@ -366,6 +366,7 @@ async fn serve<B: SystemdBus>(
                 tick,
             } => (signals, resync, tick),
         };
+        let was_stale = schedule.period == RESYNC_RETRY;
         let mut changed = false;
         if !full {
             match apply_batch(cx, bus, manager, &cfg.sys_root, &mut state, &batch).await {
@@ -405,8 +406,17 @@ async fn serve<B: SystemdBus>(
         if let Some(want) = tick {
             changed |= cgroup_tick(cx, &fs, &mut state, want).await;
         }
-        if changed && let Some(stop) = send(cx, io, state.update(ManagerState::Connected)).await {
-            return stop;
+        // A timeout leaves the cache incomplete until a successful resync,
+        // even if individual unit signals continue to arrive.
+        let stale = manager == Manager::User && schedule.period == RESYNC_RETRY;
+        if changed || (manager == Manager::User && was_stale != stale) {
+            let mut update = state.update(ManagerState::Connected);
+            if stale && let SourceUpdate::Services(s) = &mut update {
+                s.validity = Validity::Stale;
+            }
+            if let Some(stop) = send(cx, io, update).await {
+                return stop;
+            }
         }
     }
 }
@@ -1774,7 +1784,10 @@ async fn wait_next<S: UnitSignals>(
         }
         let refresh = take_refresh(&io.control.borrow_and_clone(), id, last_seq);
         let demand = io.demand.borrow_and_clone();
-        let resync = schedule.due(cx.now(), demand.services) || refresh;
+        let retry = id == SourceId::SystemdUser
+            && demand.fleet.is_some()
+            && schedule.period == RESYNC_RETRY;
+        let resync = schedule.due(cx.now(), demand.services || retry) || refresh;
         let tick = ticks.due(cx.now(), &demand);
         let details = schedule.details_moved(&demand.unit_details);
         if resync || tick.is_some() || details || !batch.is_empty() {
@@ -4421,12 +4434,18 @@ mod tests {
     }
 
     /// The services updates in `rx` as (state, unit count).
-    fn service_states(rx: &mut mpsc::Receiver<EngineMsg>) -> Vec<(ManagerState, usize)> {
+    fn service_states(
+        rx: &mut mpsc::Receiver<EngineMsg>,
+        manager: Manager,
+    ) -> Vec<(ManagerState, usize)> {
         let mut out = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 EngineMsg::Source(SourceUpdate::Services(up)) => {
-                    assert_eq!(up.manager, Manager::System);
+                    assert_eq!(up.manager, manager);
+                    if up.state == ManagerState::Connected {
+                        assert_eq!(up.validity, Validity::Valid);
+                    }
                     out.push((up.state, up.units.len()));
                 }
                 other => panic!("unexpected message {other:?}"),
@@ -4441,6 +4460,15 @@ mod tests {
     /// `RESYNC_RETRY`. A closed bus still publishes `Reconnecting` and ends the generation.
     #[test]
     fn resync_timeout_keeps_the_worker() {
+        check_resync(Manager::System);
+    }
+
+    #[test]
+    fn fleet_retries_a_stale_user_listing_without_services() {
+        check_resync(Manager::User);
+    }
+
+    fn check_resync(manager: Manager) {
         assert_eq!(RESYNC_RETRY, Duration::from_secs(10));
         let mut lab = LabRuntime::new(LabConfig::new(45).max_steps(1_000_000));
         let (io, mut rx, control_tx, demand_tx) = worker_io();
@@ -4471,7 +4499,7 @@ mod tests {
             .state
             .create_task(lab_root, Budget::INFINITE, async move {
                 let cx = Cx::current().expect("task has a Cx");
-                let outcome = serve(&cx, &io, &cfg, Manager::System, &bus, 0).await;
+                let outcome = serve(&cx, &io, &cfg, manager, &bus, 0).await;
                 *sink.lock().expect("slot lock") = Some(outcome);
             })
             .expect("task is created");
@@ -4479,7 +4507,10 @@ mod tests {
         lab.run_until_idle();
         let lists_now = || *lists.lock().expect("count lock");
         assert_eq!(lists_now(), 1);
-        assert_eq!(service_states(&mut rx), vec![(ManagerState::Connected, 2)]);
+        assert_eq!(
+            service_states(&mut rx, manager),
+            vec![(ManagerState::Connected, 2)]
+        );
 
         // The resync at 60 s gets no reply; the read times out at 62 s.
         for _ in 0..124 {
@@ -4493,8 +4524,21 @@ mod tests {
             out.lock().expect("slot lock").is_none(),
             "the generation runs"
         );
+        if manager == Manager::User {
+            let Ok(EngineMsg::Source(SourceUpdate::Services(up))) = rx.try_recv() else {
+                panic!("missing stale listing")
+            };
+            assert_eq!(up.validity, Validity::Stale);
+            assert_eq!(up.state, ManagerState::Connected);
+            demand_tx
+                .send(Demand {
+                    fleet: Some(Default::default()),
+                    ..Demand::default()
+                })
+                .expect("fleet demand");
+        }
         assert!(
-            service_states(&mut rx).is_empty(),
+            service_states(&mut rx, manager).is_empty(),
             "no Reconnecting, the last records stay"
         );
 
@@ -4507,7 +4551,10 @@ mod tests {
             advance(&mut lab, SIGNAL_WAIT);
         }
         assert_eq!(lists_now(), 3, "listed again at 10 s");
-        assert_eq!(service_states(&mut rx), vec![(ManagerState::Connected, 1)]);
+        assert_eq!(
+            service_states(&mut rx, manager),
+            vec![(ManagerState::Connected, 1)]
+        );
         assert!(
             out.lock().expect("slot lock").is_none(),
             "the generation runs"
@@ -4518,7 +4565,7 @@ mod tests {
             .send(WorkerControl {
                 commands: Arc::from([QueuedCommand {
                     seq: 1,
-                    target: SourceId::SystemdSystem,
+                    target: source_id(manager),
                     command: WorkerCommand::RefreshNow,
                 }]),
                 ..WorkerControl::default()
@@ -4527,7 +4574,7 @@ mod tests {
         advance(&mut lab, SIGNAL_WAIT);
         assert_eq!(lists_now(), 4);
         assert_eq!(
-            service_states(&mut rx),
+            service_states(&mut rx, manager),
             vec![(ManagerState::Reconnecting, 1)]
         );
         let outcome = out.lock().expect("slot lock").take().expect("ended");
@@ -4727,7 +4774,10 @@ mod tests {
         lab.scheduler.lock().schedule(worker, 0);
         lab.scheduler.lock().schedule(visits, 0);
         lab.run_until_idle();
-        assert_eq!(service_states(&mut rx), vec![(ManagerState::Connected, 1)]);
+        assert_eq!(
+            service_states(&mut rx, Manager::System),
+            vec![(ManagerState::Connected, 1)]
+        );
 
         pump(&mut lab, Duration::from_secs(2 * VISITS as u64 + 2));
         assert_eq!(broker.open_peers(), 0, "every dropped connection closed");
@@ -4737,7 +4787,7 @@ mod tests {
             "the first generation runs, no restart"
         );
         assert!(
-            service_states(&mut rx).is_empty(),
+            service_states(&mut rx, Manager::System).is_empty(),
             "no Reconnecting, the records stay"
         );
 
