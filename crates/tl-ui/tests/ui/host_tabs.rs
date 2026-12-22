@@ -1484,3 +1484,44 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     rig.show();
     check();
 }
+
+#[gpui_kit::test]
+fn all_keeps_offline_rows_and_renamed_host_identity(cx: &mut TestAppContext) {
+    use tl_ui_base::engine_link::{EngineLinkState, set_state};
+    let mut rig = boot(cx, &["home", "office"]);
+    rig.press("ctrl-shift-a");
+    let ids = |rig: &mut Rig| {
+        rig.vcx.read_entity(&rig.main, |m, cx| {
+            m.fleet_page
+                .read(cx)
+                .rows(cx)
+                .iter()
+                .map(|row| (row.id.clone(), row.state.entity_id()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let original = ids(&mut rig);
+    rig.vcx.update(|_, cx| {
+        set_state(EngineLinkState::NoEngine, cx);
+        TlSettings::update(cx, |d| d.settings.local.name = "desk".into());
+    });
+    for name in ["home", "office"] {
+        rig.statuses
+            .lock()
+            .unwrap()
+            .insert(name.into(), HostLinkStatus::Failed("offline".into()));
+    }
+    for engine in [&rig.local, &rig.remotes["home"], &rig.remotes["office"]] {
+        engine.publish_with(|s| legacy_cpu(s, 42.));
+    }
+    rig.draw();
+    rig.assert_all(3);
+    assert_eq!(ids(&mut rig), original);
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        let rows = m.fleet_page.read(cx).rows(cx);
+        assert_eq!(&*rows[0].name, "desk");
+        for row in rows {
+            assert!(matches!(row.state.read(cx).link, HostLinkStatus::Failed(_)));
+        }
+    });
+}

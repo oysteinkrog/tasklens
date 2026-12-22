@@ -744,6 +744,9 @@ fn show_main_window(cx: &mut App) {
 
 /// `GoToConnection`: activates the main window, switches to Connections and selects the row.
 fn go_to_connection(inode: u64, cx: &mut App) {
+    if showing_all(cx) {
+        return;
+    }
     let Some(handle) = main_handle(cx) else {
         return;
     };
@@ -1145,6 +1148,9 @@ pub fn open_main_window_with(
             if last_host {
                 this.show_last_host(window, cx);
             }
+            if !showing_all(cx) && TlSettings::state(cx).tabs.show_all_hosts {
+                TlSettings::update(cx, |d| d.state.tabs.show_all_hosts = false);
+            }
             this
         })
     })?;
@@ -1233,6 +1239,9 @@ pub fn install_shell_api(cx: &mut App) {
 /// Runs `jump` on the Processes tab (the Overview's Top processes box, memory legend and
 /// timeline). Selecting the tab builds the page when it is not built yet.
 fn run_process_jump(window: &mut Window, cx: &mut App, jump: ProcessJump) {
+    if showing_all(cx) {
+        return;
+    }
     if let ProcessJump::HistoryAt(t) = jump {
         tl_ui_procs::pages::processes::history::open_at(t, window, cx);
         return;
@@ -1805,12 +1814,12 @@ impl MainWindow {
         &self.toasts
     }
 
-    /// The host this window shows.
+    /// The current host, or the last individual host while All is visible.
     pub fn host(&self) -> &HostContext {
         &self.host
     }
 
-    /// The index of the shown host tab; 0 is the local host.
+    /// Index of the last individual host. The local host is 0.
     pub fn shown_host_index(&self) -> usize {
         self.shown
     }
@@ -1933,7 +1942,7 @@ impl MainWindow {
     fn watch_link(hub: &Entity<SnapshotHub>, cx: &mut Context<Self>) -> Subscription {
         cx.subscribe(hub, |this: &mut Self, hub, ev: &LinkChanged, cx| {
             debug!(target: "tasklens::ui", live = ev.live, "host link changed");
-            if this.host.hub() == Some(&hub) {
+            if !showing_all(cx) && this.host.hub() == Some(&hub) {
                 cx.notify();
             }
         })
@@ -2219,7 +2228,9 @@ impl MainWindow {
             return;
         }
         tl_ui_kit::components::menu::close_context_menu(window, cx);
-        if let Some(bar) = menu_bar_for(window.window_handle().window_id(), cx) {
+        if let Some(bar) = menu_bar_for(window.window_handle().window_id(), cx)
+            && bar.read(cx).open_menu_id().is_some()
+        {
             bar.update(cx, |bar, cx| bar.close(window, cx));
         }
         self.deactivate_host(cx);
@@ -2646,6 +2657,9 @@ impl MainWindow {
     /// not found", and the pid is dropped. A new call replaces a waiting one. Used at startup
     /// and by E20-019.
     pub fn run_select_pid(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if showing_all(cx) {
+            return;
+        }
         if factory_for(Tab::Processes, cx).is_none() {
             return;
         }
@@ -3598,6 +3612,8 @@ impl Render for MainWindow {
                     .on_action(|_: &OpenCollectorHealth, _, _| {})
                     .on_action(|_: &OpenAdditionalSetup, _, _| {})
                     .on_action(|_: &GoToConnection, _, _| {})
+                    .on_action(|_: &super::menus_settings::ToggleRecordHistory, _, _| {})
+                    .on_action(|_: &super::menus_settings::TogglePasswordless, _, _| {})
                     .on_action(|_: &ToggleHideSystem, _, _| {})
                     .on_action(|_: &CycleViewMode, _, _| {})
                     .on_action(|_: &SetViewMode, _, _| {})
