@@ -476,7 +476,16 @@ mod tests {
         for t in 3620..3630 {
             assert_eq!(step(t, Some(90.), false).len(), 1);
         }
-        assert_eq!(step(3630, Some(90.), false)[1].for_ns, 30 * NS);
+        let active = step(3630, Some(90.), false);
+        let duration = |source| {
+            active
+                .iter()
+                .find(|r| r.rule.source == source)
+                .map(|r| r.for_ns)
+        };
+        assert_eq!(duration(Source::Cpu), Some(30 * NS));
+        // Memory was still requested, so its unexpected gap restarted the rule.
+        assert_eq!(duration(Source::MemPressure), Some(10 * NS));
 
         let mut rules = StatusRules::default();
         for t in 0..=6 {
