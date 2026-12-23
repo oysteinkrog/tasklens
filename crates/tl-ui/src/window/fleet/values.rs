@@ -330,7 +330,7 @@ impl Values {
 
     fn from_cells(mut cells: [Cell; 7], d: &FleetDisplay, connecting: bool, cx: &App) -> Self {
         let mut labels = Vec::new();
-        for (col, cell) in COLUMNS.into_iter().zip(&mut cells) {
+        for (col, cell) in Column::ALL.into_iter().map(TableField).zip(&mut cells) {
             if !cell.detail.is_empty() {
                 cell.detail = format!("{} {}", tr(cx, col.key()), cell.detail).into();
                 labels.push(cell.detail.as_ref());
