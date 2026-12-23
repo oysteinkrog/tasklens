@@ -1614,6 +1614,7 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
         assert_eq!(row.1, old.1);
     }
     let heat_tabs = rig.tab_views();
+    let heat_bars = rig.bar_draws();
     for value in 1..=60 {
         engines[1].publish_with(|s| fleet_cpu(s, value as f32));
         rig.draw();
@@ -1632,6 +1633,7 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     rig.draw();
     assert_eq!(drawn(&mut rig), previous);
     assert_eq!(count(&mut rig), before + 1);
+    assert_eq!(rig.bar_draws(), heat_bars);
     rig.hide(&engines[0]);
     for engine in &engines {
         assert!(engine.demands().last().unwrap().fleet.is_none());
@@ -1856,6 +1858,98 @@ fn fleet_cards(s: &mut Snapshot, cpu: f32, count: u32, order: &[u16]) {
         })
         .collect::<Vec<_>>()
         .into();
+}
+
+#[gpui_kit::test]
+fn fleet_heat_paints_metrics_and_restores_meters(cx: &mut TestAppContext) {
+    use gpui_kit::Background;
+    use tl_ui_base::theme::{current, derived::heat};
+
+    let mut rig = boot(cx, &["home", "missing"]);
+    rig.vcx.simulate_resize(gpui_kit::size(px(1700.), px(800.)));
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    for engine in rig.remotes.values() {
+        reconnect_fleet(engine);
+    }
+    rig.draw();
+    rig.remotes["home"].publish_with(|s| {
+        fleet_cards(s, 42., 1, &[3]);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.ram_total_bytes = Some(16 << 30);
+        f.ram_used_bytes = Some(4 << 30);
+        f.ram_available_bytes = Some(9 << 30);
+    });
+    rig.remotes["missing"].publish_with(|s| {
+        fleet_cards(s, 0., 0, &[]);
+        Arc::make_mut(s.fleet.as_mut().unwrap()).cpu_pct = None;
+    });
+    rig.draw();
+    let ids = fleet_ids(&rig);
+    let cells = [
+        ("cpu", 42., "42%"),
+        ("ram", 25., "25% · 4.0 GiB used · 9.0 GiB available"),
+        ("gpu", 60., "60% · 3 card3"),
+        ("vram", 50., "50%  4.0 / 8.0 GiB · 3 card3"),
+    ]
+    .map(|(key, pct, text)| {
+        let cell =
+            |i: usize| -> &'static str { format!("FleetCell-{}-shell-fleet-{key}", ids[i]).leak() };
+        let label: &'static str = format!("FleetValue-{}-shell-fleet-{key}-{text}", ids[1]).leak();
+        (cell(1), cell(2), label, pct)
+    });
+    for (step, heated) in [false, true, false].into_iter().enumerate() {
+        if step > 0 {
+            fleet_click(&mut rig, "FleetHeat");
+        }
+        for (key, missing, label, pct) in cells {
+            let cell = rig.vcx.debug_bounds(key).expect(key);
+            let empty = rig.vcx.debug_bounds(missing).expect(missing);
+            let value = rig.vcx.debug_bounds(label).expect(label);
+            assert!(
+                value.size.width > px(0.) && cell.contains(&value.center()),
+                "{label}"
+            );
+            rig.vcx.update(|window, cx| {
+                let theme = current(cx);
+                let scale = window.scale_factor();
+                let quads = window.painted_quads();
+                let inside = cell.dilate(px(1.)).scale(scale);
+                let unavailable = empty.dilate(px(1.)).scale(scale);
+                assert!(
+                    !quads
+                        .iter()
+                        .any(|q| q.bounds.is_contained_within(&unavailable)),
+                    "{missing}"
+                );
+                let painted: Vec<_> = quads
+                    .iter()
+                    .filter(|q| q.bounds.is_contained_within(&inside))
+                    .collect();
+                if heated {
+                    let intensity = TlSettings::settings(cx).appearance.heat_intensity_pct;
+                    let expected = heat(theme.window_bg, theme.value_heat, pct, 100., intensity);
+                    assert_eq!(painted.len(), 1, "{key}");
+                    assert_eq!(painted[0].background, Background::from(expected), "{key}");
+                    assert!(
+                        cell.dilate(px(-1.))
+                            .scale(scale)
+                            .is_contained_within(&painted[0].bounds)
+                    );
+                } else {
+                    assert_eq!(painted.len(), 2, "{key}");
+                    for color in [theme.divider, theme.accent] {
+                        assert!(
+                            painted
+                                .iter()
+                                .any(|q| q.background == Background::from(color)),
+                            "{key}"
+                        );
+                    }
+                }
+            });
+        }
+    }
 }
 
 #[gpui_kit::test]

@@ -335,7 +335,18 @@ impl Render for HostRow {
                     );
                 }
             }
-            element = element.child(div().min_w_0().truncate().child(cell.text.clone()));
+            let mut label = div().min_w_0().truncate();
+            if self.device.is_none()
+                && matches!(
+                    col.0,
+                    Column::Cpu | Column::Ram | Column::Gpu | Column::Vram
+                )
+            {
+                element = element.tl_selector(|| format!("FleetCell-{}-{}", self.id, col.key()));
+                label = label
+                    .tl_selector(|| format!("FleetValue-{}-{}-{}", self.id, col.key(), cell.text));
+            }
+            element = element.child(label.child(cell.text.clone()));
             let tip = HoverTooltip::state((col.key(), entity), window, cx);
             row = row.child(HoverTooltip::attach(
                 &tip,
