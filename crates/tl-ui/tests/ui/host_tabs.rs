@@ -1734,7 +1734,7 @@ fn fleet_sort_once_and_open_by_id(cx: &mut TestAppContext) {
 fn fleet_cards(s: &mut Snapshot, cpu: f32, count: u32, order: &[u16]) {
     use tl_model::fleet::{FleetGpu, MemoryKind};
     fleet_cpu(s, cpu);
-    let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+    let f = Arc::make_mut(s.fleet.as_mut().expect("fleet_cpu installed a sample"));
     f.inventory_complete = count as usize == order.len();
     f.installed_count = Some(count);
     f.devices = order
