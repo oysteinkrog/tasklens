@@ -64,12 +64,11 @@ impl VisibleList {
             .and_then(resolve)
             .or_else(|| self.visible().next().map(|b| b.id.clone()));
         if let Some(top) = &anchor.top
-            && let Some(id) = resolve(top)
+            && let Some(index) = resolve(top).and_then(|id| self.index(&id))
         {
             let h = TlTreeTableHeader::<Column>::height(HeaderLines::One, metrics(cx));
             let mut offset = self.scroll.offset();
-            offset.y =
-                anchor.offset + h * (anchor.old_top as f32 - self.index(&id).unwrap() as f32);
+            offset.y = anchor.offset + h * (anchor.old_top as f32 - index as f32);
             self.scroll.set_offset(offset);
         }
         self.select(selected, cx);
@@ -145,10 +144,10 @@ impl FleetPage {
                     i + 1
                 };
                 let target = self.list.visible().nth(next).map(|b| b.id.clone());
-                if let Some(target) = target {
-                    self.list
-                        .scroll
-                        .scroll_to_item(self.list.index(&target).unwrap());
+                if let Some(target) = target
+                    && let Some(index) = self.list.index(&target)
+                {
+                    self.list.scroll.scroll_to_item(index);
                     self.list.select(Some(target), cx);
                 }
             }
