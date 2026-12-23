@@ -513,9 +513,9 @@ impl FleetPage {
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
         let queues = hosts.read(cx).queues.clone();
         let preset = TlSettings::settings(cx).fleet.presets.current();
+        let target = cx.weak_entity();
         let mut page = Self {
-            attention: cx
-                .new(|strip| attention::Strip::new(hosts.clone(), cx.weak_entity(), strip)),
+            attention: cx.new(|strip| attention::Strip::new(hosts.clone(), target, strip)),
             header_listener: Self::header_listener(cx),
             queue_status: Self::queue_view(&hosts, preset.parts.queue_line, cx),
             queues,
