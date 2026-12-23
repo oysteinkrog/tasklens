@@ -79,7 +79,7 @@ fn resource_filters_use_bytes_and_each_card(cx: &mut TestAppContext) {
     for (name, free, ram, load) in [("pair", 4_u64, 8_u64, 9.99), ("split", 2, 7, 10.)] {
         rig.remotes[name].publish_with(|s| {
             fleet_cards(s, 19., 2, &[0, 1]);
-            let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+            let f = Arc::make_mut(s.fleet.as_mut().expect("fixture installed a fleet sample"));
             f.ram_available_bytes = Some(ram << 30);
             let cards = Arc::make_mut(&mut f.devices);
             for g in cards.iter_mut() {
@@ -104,7 +104,7 @@ fn resource_filters_use_bytes_and_each_card(cx: &mut TestAppContext) {
 
 fn health(s: &mut Snapshot, source: Option<RuleSource>, tone: FleetTone) {
     fleet_cpu(s, 12.);
-    let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+    let f = Arc::make_mut(s.fleet.as_mut().expect("fixture installed a fleet sample"));
     f.health = Some(Arc::new(FleetHealth {
         tone,
         since_ns: 0,
@@ -196,7 +196,7 @@ fn idle(engine: &FakeEngine, timestamp: u64, elapsed: u64) {
     engine.publish_with(|s| {
         fleet_cpu(s, 12.);
         s.published_ns = timestamp + elapsed * 1_000_000_000;
-        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        let f = Arc::make_mut(s.fleet.as_mut().expect("fixture installed a fleet sample"));
         f.sample_ns = s.published_ns;
         f.units = Some(Arc::new(FleetUnits {
             workload_units: FleetDemand::default().workload_units,
