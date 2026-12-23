@@ -3817,3 +3817,4 @@ fleet-preset-trouble = Trouble
 fleet-preset-capacity = Capacity
 fleet-preset-gpu = GPU
 fleet-preset-reset = Reset preset
+fleet-heat = Heat cells

@@ -1589,6 +1589,34 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     assert_eq!(rig.tab_views(), prior_tabs);
     assert_eq!(count(&mut rig), before);
     assert_eq!(rig.bar_draws(), bars);
+    let selection = selected(&rig);
+    fleet_click(&mut rig, "FleetHeat");
+    assert_eq!(selected(&rig), selection);
+    assert_eq!(count(&mut rig), before + 1);
+    let heated = drawn(&mut rig);
+    for (row, old) in heated.iter().zip(&previous) {
+        assert_eq!(row.0, old.0 + 1);
+        assert_eq!(row.1, old.1);
+    }
+    let heat_tabs = rig.tab_views();
+    for value in 1..=60 {
+        engines[1].publish_with(|s| fleet_cpu(s, value as f32));
+        rig.draw();
+        let rows = drawn(&mut rig);
+        let current = rig.tab_views();
+        assert_eq!(rows[0], heated[0]);
+        assert_eq!(rows[2], heated[2]);
+        assert_eq!(rows[1].0, heated[1].0 + value);
+        assert_eq!(rows[1].1.as_ref(), format!("{value}%"));
+        assert_eq!(current[0], heat_tabs[0]);
+        assert_eq!(current[2], heat_tabs[2]);
+        assert_eq!(current[1].draws, heat_tabs[1].draws + value);
+    }
+    let previous = drawn(&mut rig);
+    engines[1].publish_with(|s| fleet_cpu(s, 60.2));
+    rig.draw();
+    assert_eq!(drawn(&mut rig), previous);
+    assert_eq!(count(&mut rig), before + 1);
     rig.hide(&engines[0]);
     for engine in &engines {
         assert!(engine.demands().last().unwrap().fleet.is_none());
@@ -1716,7 +1744,9 @@ fn fleet_preset_menu_restores_sort_and_resets(cx: &mut TestAppContext) {
     assert_eq!(layout(&rig), PresetId::Overview.layout());
     assert_order(&mut rig, [0, 1, 2]);
     fleet_click(&mut rig, "TlTreeTableHeader-label-shell-fleet-cpu");
+    fleet_click(&mut rig, "FleetHeat");
     let edited = layout(&rig);
+    assert!(edited.heat);
     assert_eq!(
         edited.sort,
         FleetSort::Column {

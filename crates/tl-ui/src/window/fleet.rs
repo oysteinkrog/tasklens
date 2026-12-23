@@ -1,4 +1,5 @@
 //! Cached host rows and a shared header for All machines.
+mod heat;
 mod interaction;
 mod presets;
 use tl_ui_base::settings_global::TlSettings;
@@ -222,6 +223,11 @@ impl Render for HostRow {
         }
         let m = *metrics(cx);
         let theme = current(cx).clone();
+        let heat = self
+            .page
+            .read_with(cx, |page, _| page.preset.heat)
+            .unwrap_or(false);
+        let intensity = TlSettings::settings(cx).appearance.heat_intensity_pct;
         let entity = cx.entity_id();
         let page = self.page.clone();
         let id = self.id.clone();
@@ -302,27 +308,32 @@ impl Render for HostRow {
                 element = element.opacity(0.6);
             }
             if let Some(pct) = cell.percent {
-                element = element.child(
-                    div()
-                        .id(col.key())
-                        .role(Role::Meter)
-                        .aria_min_numeric_value(0.)
-                        .aria_max_numeric_value(100.)
-                        .aria_numeric_value(f64::from(pct))
-                        .aria_label(cell.detail.clone())
-                        .flex_none()
-                        .w(m.sp[8])
-                        .h(m.sp[3])
-                        .rounded(m.radius_small)
-                        .overflow_hidden()
-                        .bg(theme.divider)
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(f32::from(pct) / 100.))
-                                .bg(theme.accent),
-                        ),
-                );
+                if heat {
+                    let (bg, text) = heat::colors(&theme, self.selected, pct, intensity);
+                    element = element.bg(bg).text_color(text);
+                } else {
+                    element = element.child(
+                        div()
+                            .id(col.key())
+                            .role(Role::Meter)
+                            .aria_min_numeric_value(0.)
+                            .aria_max_numeric_value(100.)
+                            .aria_numeric_value(f64::from(pct))
+                            .aria_label(cell.detail.clone())
+                            .flex_none()
+                            .w(m.sp[8])
+                            .h(m.sp[3])
+                            .rounded(m.radius_small)
+                            .overflow_hidden()
+                            .bg(theme.divider)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(f32::from(pct) / 100.))
+                                    .bg(theme.accent),
+                            ),
+                    );
+                }
             }
             element = element.child(div().min_w_0().truncate().child(cell.text.clone()));
             let tip = HoverTooltip::state((col.key(), entity), window, cx);
