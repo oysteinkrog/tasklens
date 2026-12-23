@@ -241,7 +241,7 @@ impl FleetPage {
         cx.notify();
     }
 
-    pub(super) fn header_listener(&self, cx: &Context<Self>) -> HeaderListener {
+    pub(super) fn header_listener(cx: &Context<Self>) -> HeaderListener {
         let page = cx.weak_entity();
         let pressed = std::cell::Cell::new(None);
         Rc::new(move |event, window, cx| match event {

@@ -21,7 +21,7 @@ use tl_ui_table::table::{
     columns::{
         Availability, ColumnAlign, ColumnKind, ColumnLayout, ColumnSpec, TableColumn, TableId,
     },
-    header::{HeaderCell, HeaderState, TlTreeTableHeader},
+    header::{self, HeaderCell, HeaderState, TlTreeTableHeader},
     tree_table::{HeaderLines, TableSort},
 };
 use values::Values;
@@ -378,6 +378,7 @@ impl VisibleList {
 }
 
 pub struct FleetPage {
+    header_listener: header::HeaderListener,
     queue_status: Entity<Workloads>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
@@ -392,6 +393,7 @@ impl FleetPage {
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
         let queues = hosts.read(cx).queues.clone();
         let mut page = Self {
+            header_listener: Self::header_listener(cx),
             queue_status: cx.new(|cx| Workloads::failures(hosts.clone(), cx)),
             queues,
             focus: cx.focus_handle(),
@@ -546,9 +548,22 @@ impl Render for FleetPage {
                 .as_ref()
                 .filter(|s| s.column() == id)
                 .map(TableSort::ascending);
+            let label = tr(cx, id.key());
+            if let Some(ascending) = sort {
+                let width = state.label_width(id, &label, m.style_version, &m, window);
+                let left = header::sort_arrow_x(ColumnAlign::Left, layout.width(id), width, &m);
+                let (top, height) = header::line1(HeaderLines::One, &m);
+                let side = px(header::SORT_ARROW * m.ui_scale);
+                let origin = gpui_kit::point(x + left, top + (height - side) / 2.);
+                state.arrow = Some((
+                    id,
+                    ascending,
+                    gpui_kit::Bounds::new(origin, gpui_kit::size(side, side)),
+                ));
+            }
             state.cells.push(HeaderCell {
                 id,
-                label: tr(cx, id.key()),
+                label,
                 align: ColumnAlign::Left,
                 x,
                 w: layout.width(id),
@@ -565,7 +580,7 @@ impl Render for FleetPage {
             theme: &theme,
             hairline: UiMetrics::hairline(window),
             state: &state,
-            listener: self.header_listener(cx),
+            listener: self.header_listener.clone(),
         }
         .render(None, window, cx)
     }
