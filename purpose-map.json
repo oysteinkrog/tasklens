@@ -1,0 +1,226 @@
+{
+  "purpose": "One native window that shows and controls what a Linux desktop is doing (processes, devices, services, startup apps, connections), on this PC and on other PCs over ssh, without slowing the desktop down.",
+  "sources": [
+    "README.md, 2026-12-23",
+    "docs/ARCHITECTURE.md ADR-018 (engine service, other hosts)",
+    "priority 0 and 1 bugs in .beads/issues.jsonl",
+    "epic tasklens-n1ppr (all-machines page)",
+    "unconfirmed: the owner has not been asked yet"
+  ],
+  "flows": [
+    {
+      "id": "F1",
+      "name": "A user installs the package and Tasklens starts",
+      "priority": "critical",
+      "door": "makepkg and pacman, then the tasklens command from PATH",
+      "real_inputs": "the release build of this checkout, in an empty home folder",
+      "effects": "the window opens and the engine answers on its socket; every packaged file is in the place the program looks for it",
+      "tests": [],
+      "gap": "nothing builds the package or starts the installed programs; every release is checked by hand in a hidden KWin session"
+    },
+    {
+      "id": "F2",
+      "name": "The Processes tab shows the processes that run, with CPU and memory",
+      "priority": "critical",
+      "door": "the tasklens window, Processes tab",
+      "real_inputs": "the live /proc of the machine",
+      "effects": "a process that was just started has a row with its name, CPU and memory",
+      "tests": [
+        {
+          "id": "tl-app::live_engine::processes_tab_fills_from_real_engine",
+          "read_on": "",
+          "not_real": [
+            "door: builds the window inside the test process; the tasklens program is never started",
+            "input: the engine reads a copied fixture folder, not a live /proc"
+          ],
+          "stand_ins": []
+        }
+      ],
+      "gap": "the full path from a live /proc to a drawn row is not tested"
+    },
+    {
+      "id": "F3",
+      "name": "A user ends a process, and only that process ends",
+      "priority": "critical",
+      "door": "End process in the window, or the same command sent to the engine by the window's client",
+      "real_inputs": "a real child process on this PC and one on another host",
+      "effects": "the chosen process is gone; the other one still runs",
+      "tests": [
+        {
+          "id": "tl-app::two_hosts::action_lands_on_its_own_host",
+          "read_on": "",
+          "not_real": [
+            "door: the command is sent by the window's client; no button is pressed",
+            "effect: both processes are ended, so ending the wrong one as well would not be noticed"
+          ],
+          "stand_ins": ["a script stands in for ssh to the second host"]
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "F4",
+      "name": "A user acts on another user's process after giving the password",
+      "priority": "critical",
+      "door": "the window, then the polkit prompt, then the installed root helper",
+      "real_inputs": "a process owned by another user",
+      "effects": "that process gets the signal; the helper refuses callers and requests it should refuse",
+      "tests": [],
+      "gap": "tl-engine real_helper.rs covers this but is ignored: it needs a person at the password prompt. helper_proto.rs tests the helper's protocol as a normal user"
+    },
+    {
+      "id": "F5",
+      "name": "The rescue window opens when memory runs out",
+      "priority": "critical",
+      "door": "the tasklens-watch user service",
+      "real_inputs": "real memory pressure from the kernel",
+      "effects": "one rescue window is open and can end the largest process",
+      "tests": [],
+      "gap": "the tests that start the real programs (tl-app watch_memory.rs, tl-watch watch_memory.rs) are ignored; no default test starts tasklens-watch"
+    },
+    {
+      "id": "F6",
+      "name": "The Performance tab shows live figures for each device",
+      "priority": "important",
+      "door": "the tasklens window, Performance tab",
+      "real_inputs": "the CPU, memory, disks, network, GPU and sensors of a real machine",
+      "effects": "each device has a page whose figures match the system's own",
+      "tests": [],
+      "gap": "real_inventory.rs and real_nvml.rs are ignored (owner machine); the page tests use a fake engine"
+    },
+    {
+      "id": "F7",
+      "name": "A user watches and controls another PC over ssh",
+      "priority": "important",
+      "door": "a host tab, which runs tasklens bridge over ssh",
+      "real_inputs": "an engine on another host",
+      "effects": "that host's own processes show; a lost link shows as down and then recovers",
+      "tests": [
+        {
+          "id": "tl-app::two_hosts::killed_engine_reconnects",
+          "read_on": "",
+          "not_real": ["door: the window's client is used without a window, and no sshd is involved"],
+          "stand_ins": ["a script stands in for ssh and starts tasklens bridge directly"]
+        }
+      ],
+      "gap": "a real sshd on localhost would close the ssh part"
+    },
+    {
+      "id": "F8",
+      "name": "A user looks back at what used the CPU and memory",
+      "priority": "important",
+      "door": "History mode on the Processes tab",
+      "real_inputs": "the last 10 minutes on a live machine",
+      "effects": "the table shows the processes and figures of the chosen moment, also after a restart when recording is on",
+      "tests": [],
+      "gap": "tl-history tests the stored files with generated records; nothing records with the real engine and reads the past back"
+    },
+    {
+      "id": "F9",
+      "name": "A user sees systemd services and starts or stops one",
+      "priority": "important",
+      "door": "the Services tab",
+      "real_inputs": "a unit on the real user manager",
+      "effects": "systemctl reports the new state",
+      "tests": [],
+      "gap": "real_actions.rs and real_systemd_unit.rs cover the engine side but are ignored (owner machine)"
+    },
+    {
+      "id": "F10",
+      "name": "A user turns a startup app on or off",
+      "priority": "important",
+      "door": "the Startup Apps tab",
+      "real_inputs": "real autostart files in the home and system folders",
+      "effects": "the autostart file on disk says so",
+      "tests": [
+        {
+          "id": "tl-app::live_engine::startup_page_fills_from_real_engine",
+          "read_on": "",
+          "not_real": [
+            "door: builds the window inside the test process",
+            "effect: only the list is checked; nothing is turned on or off"
+          ],
+          "stand_ins": []
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "F11",
+      "name": "A user sees open connections and the process behind each",
+      "priority": "important",
+      "door": "the Connections tab",
+      "real_inputs": "a real open socket",
+      "effects": "the socket's row names the process that owns it",
+      "tests": [],
+      "gap": "fixture_sockets.rs has real tests; they are ignored"
+    },
+    {
+      "id": "F12",
+      "name": "Starting Tasklens again brings the open window forward",
+      "priority": "important",
+      "door": "the tasklens command, run twice",
+      "real_inputs": "a private session bus and display",
+      "effects": "the second copy exits with success and the first one gets the request",
+      "tests": [
+        {
+          "id": "tl-app::real_single_instance::second_instance_forwards_and_exits",
+          "read_on": "",
+          "not_real": [
+            "runs: returns early and passes when there is no display or no dbus-daemon, so a pass can mean nothing was tested",
+            "contained: with a display it opens a window on the screen in use"
+          ],
+          "stand_ins": []
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "F13",
+      "name": "Settings are kept after a restart, and a damaged file loses nothing",
+      "priority": "important",
+      "door": "the Settings window, then a restart",
+      "real_inputs": "the settings file the program wrote",
+      "effects": "the changed setting is in use after the restart; a damaged file is kept beside the new one",
+      "tests": [
+        {
+          "id": "tl-app::settings_store::corrupt_file_renamed",
+          "read_on": "",
+          "not_real": ["door: calls the store directly; the program is not restarted"],
+          "stand_ins": []
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "F14",
+      "name": "The All machines page shows every machine and opens one",
+      "priority": "important",
+      "door": "the All tab, then a row",
+      "real_inputs": "engines on several hosts, one of them down",
+      "effects": "each host's row has its own figures; the down host says so; a click opens the right host",
+      "tests": [],
+      "gap": "not released yet; all page tests use fake engines"
+    },
+    {
+      "id": "F15",
+      "name": "Tasklens stays cheap when nobody looks at it",
+      "priority": "important",
+      "door": "the engine service and a hidden window",
+      "real_inputs": "a live machine",
+      "effects": "CPU and memory use stay under the README's targets",
+      "tests": [],
+      "gap": "tl-server and tl-remote budgets.rs measure it but are ignored; two CPU faults of this kind reached a release in December 2026 (tasklens-ki6hs, tasklens-eqo9p)"
+    },
+    {
+      "id": "F16",
+      "name": "Tray icons show live graphs",
+      "priority": "minor",
+      "door": "the desktop's tray",
+      "real_inputs": "a tray on a session bus",
+      "effects": "an icon is registered and its picture changes",
+      "tests": [],
+      "gap": "the one test on a real bus is ignored"
+    }
+  ]
+}

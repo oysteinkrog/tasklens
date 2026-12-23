@@ -14,7 +14,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            clang mold pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers
 
       # Installs the toolchain pinned in rust-toolchain.toml.
