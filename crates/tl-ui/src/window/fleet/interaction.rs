@@ -7,7 +7,7 @@ use tl_ui_table::table::header::{HeaderEvent, HeaderListener};
 pub(super) struct Anchor {
     order: Vec<Arc<str>>,
     top: Option<Arc<str>>,
-    old_top: usize,
+    device: Option<Arc<str>>,
     offset: gpui_kit::Pixels,
 }
 
@@ -29,23 +29,17 @@ impl VisibleList {
         None
     }
 
-    pub(super) fn anchor(&self) -> Anchor {
-        let mut i = self.scroll.top_item();
-        let top = self
-            .visible()
-            .find(|b| {
-                if i <= b.children.len() {
-                    return true;
-                }
-                i -= 1 + b.children.len();
-                false
-            })
-            .map(|b| b.id.clone());
+    pub(super) fn anchor(&self, cx: &App) -> Anchor {
+        // All rows have the same height. At an exact boundary the next row is visible.
+        let height = TlTreeTableHeader::<Column>::height(HeaderLines::One, metrics(cx));
+        let y = self.scroll.offset().y;
+        let index = (-f32::from(y) / f32::from(height)).floor() as usize;
+        let row = self.rows().nth(index).map(|view| view.read(cx));
         Anchor {
-            old_top: self.scroll.top_item() - i,
             order: self.visible().map(|b| b.id.clone()).collect(),
-            top,
-            offset: self.scroll.offset().y,
+            top: row.map(|r| r.id.clone()),
+            device: row.and_then(|r| r.device.clone()),
+            offset: y + height * index as f32,
         }
     }
 
@@ -64,11 +58,23 @@ impl VisibleList {
             .and_then(resolve)
             .or_else(|| self.visible().next().map(|b| b.id.clone()));
         if let Some(top) = &anchor.top
-            && let Some(index) = resolve(top).and_then(|id| self.index(&id))
+            && let Some(id) = resolve(top)
+            && let Some(parent) = self.index(&id)
         {
+            let child = anchor
+                .device
+                .as_ref()
+                .filter(|_| &id == top)
+                .and_then(|key| {
+                    self.rows()
+                        .skip(parent + 1)
+                        .take_while(|v| v.read(cx).id == id)
+                        .position(|v| v.read(cx).device.as_ref() == Some(key))
+                });
+            let index = child.map_or(parent, |i| parent + 1 + i);
             let h = TlTreeTableHeader::<Column>::height(HeaderLines::One, metrics(cx));
             let mut offset = self.scroll.offset();
-            offset.y = anchor.offset + h * (anchor.old_top as f32 - index as f32);
+            offset.y = anchor.offset - h * index as f32;
             self.scroll.set_offset(offset);
         }
         self.select(selected, cx);
@@ -99,7 +105,7 @@ fn last_visible_host_removed(cx: &mut gpui_kit::TestAppContext) {
     let anchor = Anchor {
         order: vec![id.clone()],
         top: Some(id),
-        old_top: 0,
+        device: None,
         offset: px(0.),
     };
     cx.update(|cx| list.restore(anchor, cx));
@@ -212,7 +218,7 @@ impl FleetPage {
             return;
         }
         let keys: Vec<_> = devices.iter().map(|g| g.device.key.clone()).collect();
-        let anchor = self.list.anchor();
+        let anchor = self.list.anchor(cx);
         let page = cx.weak_entity();
         let b = &mut self.list.blocks[i];
         b.children = keys
@@ -268,7 +274,7 @@ impl FleetPage {
     }
 
     fn sort_by(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        let anchor = self.list.anchor();
+        let anchor = self.list.anchor(cx);
         let now = cx.background_executor().now();
         self.list.blocks.sort_by(|a, b| {
             let left = a.view.read(cx);
@@ -320,14 +326,14 @@ impl FleetPage {
     }
 
     /// Apply a preset once. The registry order remains the order of the host tabs.
-    pub fn apply_table_preset(
+    pub(super) fn apply_table_preset(
         &mut self,
         sort: Option<(&str, bool)>,
         low_first: bool,
         expand_all: bool,
         cx: &mut Context<Self>,
     ) {
-        let anchor = self.list.anchor();
+        let anchor = self.list.anchor(cx);
         let entries = &self.hosts.read(cx).entries;
         self.list.blocks.sort_by_key(|b| {
             (

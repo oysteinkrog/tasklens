@@ -377,6 +377,15 @@ impl VisibleList {
     }
 }
 
+/// Table settings resolved by the preset menu on selection or reset.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = tasklens, no_json)]
+pub struct ApplyFleetTablePreset {
+    pub sort: Option<(String, bool)>,
+    pub low_first: bool,
+    pub expand_all: bool,
+}
+
 pub struct FleetPage {
     header_listener: header::HeaderListener,
     queue_status: Entity<Workloads>,
@@ -417,7 +426,7 @@ impl FleetPage {
     }
 
     pub(super) fn sync_rows(&mut self, cx: &mut Context<Self>) {
-        let anchor = self.list.anchor();
+        let anchor = self.list.anchor(cx);
         self.list.blocks.retain(|b| {
             self.hosts
                 .read(cx)
@@ -500,8 +509,19 @@ impl FleetPage {
             .map(|v| v.clone().cached(style.clone()))
             .collect::<Vec<_>>();
         let weak = page.downgrade();
+        let preset_target = weak.clone();
         div()
             .id("FleetTable")
+            .on_action(move |preset: &ApplyFleetTablePreset, _, cx| {
+                let _ = preset_target.update(cx, |page, cx| {
+                    page.apply_table_preset(
+                        preset.sort.as_ref().map(|(key, asc)| (key.as_str(), *asc)),
+                        preset.low_first,
+                        preset.expand_all,
+                        cx,
+                    );
+                });
+            })
             .on_key_down(move |ev, window, cx| {
                 let _ = weak.update(cx, |page, cx| page.key(ev, window, cx));
             })
@@ -520,6 +540,7 @@ impl FleetPage {
                     .child(
                         div()
                             .id("FleetRows")
+                            .tl_selector(|| "FleetRows".into())
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()

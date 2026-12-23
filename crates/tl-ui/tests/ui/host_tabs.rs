@@ -1731,9 +1731,101 @@ fn fleet_sort_once_and_open_by_id(cx: &mut TestAppContext) {
     assert_eq!(rig.shown(), 1);
 }
 
+fn fleet_cards(s: &mut Snapshot, cpu: f32, count: u32, order: &[u16]) {
+    use tl_model::fleet::{FleetGpu, MemoryKind};
+    fleet_cpu(s, cpu);
+    let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+    f.inventory_complete = count as usize == order.len();
+    f.installed_count = Some(count);
+    f.devices = order
+        .iter()
+        .map(|&i| FleetGpu {
+            key: format!("key{i}").into(),
+            index: tl_model::ids::DeviceIdx(i),
+            label: format!("card{i}").into(),
+            utilization_pct: Some(90. - f32::from(i) * 10.),
+            memory_kind: MemoryKind::Dedicated,
+            vram_used_bytes: Some((u64::from(i) + 1) << 30),
+            vram_total_bytes: Some(8 << 30),
+        })
+        .collect::<Vec<_>>()
+        .into();
+}
+
+#[gpui_kit::test]
+fn fleet_scrolled_device_survives_preset_sort_and_inventory_changes(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollWheelEvent, TouchPhase};
+    use tl_ui::window::fleet::ApplyFleetTablePreset;
+    let hosts = ["pair", "fast", "third", "fourth", "fifth", "sixth"];
+    let mut rig = boot(cx, &hosts);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    for host in hosts {
+        reconnect_fleet(&rig.remotes[host]);
+    }
+    rig.draw();
+    let cards = [0, 1, 2, 3, 4, 5, 6, 7];
+    for (host, cpu) in hosts.into_iter().zip([70., 90., 40., 30., 20., 10.]) {
+        rig.remotes[host].publish_with(|s| fleet_cards(s, cpu, 8, &cards));
+    }
+    rig.draw();
+    let preset = |rig: &mut Rig, sort| {
+        rig.vcx.dispatch_action(ApplyFleetTablePreset {
+            sort,
+            low_first: false,
+            expand_all: true,
+        });
+        rig.draw();
+    };
+    preset(&mut rig, None);
+    rig.press("down");
+    let id = fleet_ids(&rig)[1].clone();
+    let child: &str = format!("FleetRow-{id}-key7").leak();
+    let parent: &str = format!("FleetRow-{id}-host").leak();
+    let viewport = rig.vcx.debug_bounds("FleetRows").unwrap();
+    let y = viewport.origin.y - px(7.);
+    let delta = y - rig.vcx.debug_bounds(child).unwrap().origin.y;
+    assert!(delta < px(-200.));
+    rig.vcx.simulate_event(ScrollWheelEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), delta)),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    rig.draw();
+    let check = |rig: &mut Rig, selector: &'static str| {
+        assert_eq!(rig.vcx.debug_bounds(selector).unwrap().origin.y, y);
+        assert_eq!(selected(rig).as_deref(), Some(id.as_ref()));
+    };
+    check(&mut rig, child);
+    preset(&mut rig, Some(("shell-fleet-cpu".into(), false)));
+    check(&mut rig, child);
+    let first = |rig: &Rig| {
+        rig.vcx.read_entity(&rig.main, |m, cx| {
+            m.fleet_page.read(cx).row_labels(cx)[0].clone()
+        })
+    };
+    assert!(first(&rig).contains("fast"));
+    rig.remotes["fast"].publish_with(|s| fleet_cards(s, 1., 8, &cards));
+    rig.draw();
+    assert!(first(&rig).contains("fast"));
+    check(&mut rig, child);
+    // Remove all eight rows above this host, then one sibling above the anchor.
+    rig.remotes["fast"].publish_with(|s| fleet_cards(s, 1., 0, &[]));
+    rig.draw();
+    check(&mut rig, child);
+    rig.remotes["pair"].publish_with(|s| fleet_cards(s, 70., 7, &cards[1..]));
+    rig.draw();
+    check(&mut rig, child);
+    rig.remotes["pair"].publish_with(|s| fleet_cards(s, 70., 8, &cards));
+    rig.draw();
+    check(&mut rig, child);
+    rig.press("left");
+    check(&mut rig, parent);
+}
+
 #[gpui_kit::test]
 fn fleet_device_disclosure(cx: &mut TestAppContext) {
-    use tl_model::fleet::{FleetGpu, MemoryKind};
     let mut rig = boot(cx, &["pair"]);
     rig.press("ctrl-shift-a");
     rig.settle();
@@ -1741,25 +1833,7 @@ fn fleet_device_disclosure(cx: &mut TestAppContext) {
     reconnect_fleet(&rig.remotes["pair"]);
     rig.draw();
     let publish = |rig: &mut Rig, count: u32, order: &[u16]| {
-        rig.remotes["pair"].publish_with(|s| {
-            fleet_cpu(s, 25.);
-            let f = Arc::make_mut(s.fleet.as_mut().unwrap());
-            f.inventory_complete = count as usize == order.len();
-            f.installed_count = Some(count);
-            f.devices = order
-                .iter()
-                .map(|&i| FleetGpu {
-                    key: format!("key{i}").into(),
-                    index: tl_model::ids::DeviceIdx(i),
-                    label: format!("card{i}").into(),
-                    utilization_pct: Some(90. - f32::from(i) * 10.),
-                    memory_kind: MemoryKind::Dedicated,
-                    vram_used_bytes: Some((u64::from(i) + 1) << 30),
-                    vram_total_bytes: Some(8 << 30),
-                })
-                .collect::<Vec<_>>()
-                .into();
-        });
+        rig.remotes["pair"].publish_with(|s| fleet_cards(s, 25., count, order));
         rig.draw();
     };
     let rows = |r: &Rig| {
