@@ -796,6 +796,13 @@ fn process_sample() -> GpuProcessSample {
     }
 }
 
+fn gpu_fixture() -> tl_collect::SysRoot {
+    tl_collect::SysRoot::at(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tl-collect/tests/fixtures/drm-basic"),
+    )
+}
+
 fn api_fixture() -> ApiVersions {
     ApiVersions {
         devices: vec![GpuApiVersions {
@@ -878,7 +885,7 @@ fn lab_worker_with(
         .state
         .create_task(root, Budget::INFINITE, async move {
             let cx = Cx::current().expect("lab task has a Cx");
-            run_with::<Conn>(cx, io, locate, link, api_once).await
+            run_with::<Conn>(cx, io, locate, link, gpu_fixture(), api_once).await
         })
         .expect("create task");
     lab.scheduler.lock().schedule(task, 0);
@@ -992,7 +999,13 @@ fn worker_init_retry_300s() {
             link.calls(),
             vec![LinkCall::Start(1), LinkCall::Shutdown(1)]
         );
-        assert!(drain(&mut rx).is_empty());
+        let updates = drain(&mut rx);
+        if kind == InitFailure::NoPermission {
+            assert!(matches!(updates.as_slice(), [SourceUpdate::Devices(list)]
+                if list.entries.len() == 1 && tl_model::devices::gpu_access_error(&list.entries[0].persistent_key) == Some(kind)));
+        } else {
+            assert!(updates.is_empty());
+        }
     }
 }
 
@@ -1230,7 +1243,7 @@ impl SupervisedRig {
                     gens.len() - 1
                 };
                 let locate = || Some(PathBuf::from(FAKE_PATH));
-                let out = run_with::<Conn>(cx, io, locate, link, once).await;
+                let out = run_with::<Conn>(cx, io, locate, link, gpu_fixture(), once).await;
                 let end = match &out {
                     Outcome::Ok(()) => End::Ok,
                     Outcome::Err(_) => End::Err,
@@ -1408,7 +1421,7 @@ fn engine_gpu_factory(_cfg: Arc<EngineConfig>, io: WorkerIo) -> WorkerFactory {
         let link = Arc::clone(&link);
         async move {
             let locate = || Some(PathBuf::from(FAKE_PATH));
-            run_with::<Conn>(cx, io, locate, link, once).await
+            run_with::<Conn>(cx, io, locate, link, gpu_fixture(), once).await
         }
     })
 }
