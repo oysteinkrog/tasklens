@@ -1655,7 +1655,7 @@ fn fleet_ids(rig: &Rig) -> Vec<Arc<str>> {
     })
 }
 
-fn fleet_click(rig: &mut Rig, selector: &str) {
+fn fleet_click(rig: &mut Rig, selector: &'static str) {
     let at = rig
         .vcx
         .debug_bounds(selector)
@@ -1702,13 +1702,13 @@ fn fleet_sort_once_and_open_by_id(cx: &mut TestAppContext) {
     assert!(labels(&rig)[0].contains("second"));
     rig.press("up");
     assert_eq!(selected(&rig).as_deref(), Some(ids[1].as_ref()));
-    let row = format!("FleetRow-{}-host", ids[1]);
-    let y = rig.vcx.debug_bounds(&row).unwrap().origin.y;
+    let row: &str = format!("FleetRow-{}-host", ids[1]).leak();
+    let y = rig.vcx.debug_bounds(row).unwrap().origin.y;
     for n in 1..=60 {
         rig.remotes["first"].publish_with(|s| fleet_cpu(s, n as f32));
         rig.draw();
         assert!(labels(&rig)[0].contains("second"));
-        assert_eq!(rig.vcx.debug_bounds(&row).unwrap().origin.y, y);
+        assert_eq!(rig.vcx.debug_bounds(row).unwrap().origin.y, y);
         assert_eq!(selected(&rig).as_deref(), Some(ids[1].as_ref()));
     }
     fleet_click(&mut rig, header);
@@ -1771,13 +1771,13 @@ fn fleet_device_disclosure(cx: &mut TestAppContext) {
     rig.press("left");
     assert_eq!(rows(&rig).len(), 2);
     publish(&mut rig, 10, &[0, 1, 2, 3, 4, 5, 6, 7]);
-    let toggle = format!("FleetDisclosure-{id}");
-    fleet_click(&mut rig, &toggle);
+    let toggle: &str = format!("FleetDisclosure-{id}").leak();
+    fleet_click(&mut rig, toggle);
     let expanded = rows(&rig);
     assert_eq!(expanded.len(), 10);
     assert!(expanded[1].contains("+9") && expanded[1].contains("+2 not listed"));
     assert!(expanded[9].contains("+2 not listed"));
-    fleet_click(&mut rig, &toggle);
+    fleet_click(&mut rig, toggle);
     assert_eq!(rows(&rig).len(), 2);
     assert_eq!(selected(&rig).as_deref(), Some(id.as_ref()));
     rig.assert_all(2);

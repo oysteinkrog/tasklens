@@ -4,7 +4,7 @@ use std::cmp::{Ordering, Reverse};
 use tl_ui_kit::actions::SelectHost;
 use tl_ui_table::table::header::{HeaderEvent, HeaderListener};
 
-struct Anchor {
+pub(super) struct Anchor {
     order: Vec<Arc<str>>,
     top: Option<Arc<str>>,
     old_top: usize,
@@ -29,7 +29,7 @@ impl VisibleList {
         None
     }
 
-    fn anchor(&self) -> Anchor {
+    pub(super) fn anchor(&self) -> Anchor {
         let mut i = self.scroll.top_item();
         let top = self
             .visible()
@@ -49,7 +49,7 @@ impl VisibleList {
         }
     }
 
-    fn restore(&mut self, anchor: Anchor, cx: &mut App) {
+    pub(super) fn restore(&mut self, anchor: Anchor, cx: &mut App) {
         let resolve = |id: &Arc<str>| {
             let at = anchor.order.iter().position(|k| k == id)?;
             anchor.order[at..]
@@ -104,7 +104,7 @@ impl FleetPage {
         }
     }
 
-    fn click(
+    pub(super) fn click(
         &mut self,
         id: &Arc<str>,
         disclosure: bool,
@@ -125,7 +125,7 @@ impl FleetPage {
         }
     }
 
-    fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.modifiers != Modifiers::none() || !self.focus.is_focused(window) {
             return;
         }
@@ -157,7 +157,7 @@ impl FleetPage {
         cx.stop_propagation();
     }
 
-    fn expand(&mut self, id: &Arc<str>, expand: bool, cx: &mut Context<Self>) {
+    pub(super) fn expand(&mut self, id: &Arc<str>, expand: bool, cx: &mut Context<Self>) {
         let Some(block) = self.list.blocks.iter().find(|b| b.id == *id) else {
             return;
         };
@@ -172,7 +172,7 @@ impl FleetPage {
         self.sync_devices(id, cx);
     }
 
-    fn sync_devices(&mut self, id: &Arc<str>, cx: &mut Context<Self>) {
+    pub(super) fn sync_devices(&mut self, id: &Arc<str>, cx: &mut Context<Self>) {
         let Some(i) = self.list.blocks.iter().position(|b| b.id == *id) else {
             return;
         };
@@ -224,7 +224,7 @@ impl FleetPage {
         cx.notify();
     }
 
-    fn header_listener(&self, cx: &Context<Self>) -> HeaderListener {
+    pub(super) fn header_listener(&self, cx: &Context<Self>) -> HeaderListener {
         let page = cx.weak_entity();
         let pressed = std::cell::Cell::new(None);
         Rc::new(move |event, window, cx| match event {
