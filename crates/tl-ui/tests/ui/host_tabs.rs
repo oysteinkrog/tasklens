@@ -2,6 +2,8 @@
 //! and windows that stay on the host they were opened from (UI-SHL-008, ADR-018 "Hosts",
 //! tasklens-q4x76.27).
 
+mod filters;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

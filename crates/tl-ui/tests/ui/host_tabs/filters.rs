@@ -1,0 +1,241 @@
+use super::*;
+use tl_model::fleet::{
+    FleetDemand, FleetHealth, FleetRule, FleetTone, FleetUnits, RuleSource, RuleValue,
+};
+
+fn labels(rig: &Rig) -> Vec<gpui_kit::SharedString> {
+    rig.vcx
+        .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).row_labels(cx))
+}
+
+fn advance(rig: &mut Rig, seconds: u64) {
+    rig.vcx
+        .executor()
+        .advance_clock(Duration::from_secs(seconds));
+    rig.draw();
+}
+
+fn fixture(cx: &mut TestAppContext, names: &[&'static str]) -> Rig {
+    let mut rig = boot(cx, names);
+    for engine in rig.remotes.values().chain([&rig.local]) {
+        reconnect_fleet(engine);
+    }
+    rig.draw();
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    rig
+}
+
+#[gpui_kit::test]
+fn raw_boundary_and_deadline_keep_cached_rows(cx: &mut TestAppContext) {
+    let mut rig = fixture(
+        cx,
+        &[
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
+        ],
+    );
+    let publish = |rig: &mut Rig, n| {
+        for engine in rig.remotes.values().chain([&rig.local]) {
+            engine.publish_with(|s| fleet_cpu(s, n));
+        }
+        rig.draw();
+    };
+    publish(&mut rig, 19.9);
+    fleet_click(&mut rig, "fleet-low-cpu");
+    let counts = |rig: &Rig| {
+        rig.vcx.read_entity(&rig.main, |m, cx| {
+            let p = m.fleet_page.read(cx);
+            (p.draws, p.row_ids())
+        })
+    };
+    let before = counts(&rig);
+    assert_eq!(before.1.len(), 15);
+    for tick in 0..60 {
+        publish(&mut rig, if tick % 2 == 0 { 20.1 } else { 19.9 });
+        advance(&mut rig, 1);
+        assert_eq!(labels(&rig).len(), 15);
+        assert_eq!(counts(&rig), before);
+    }
+    rig.local.publish_with(|s| fleet_cpu(s, 20.1));
+    rig.draw();
+    advance(&mut rig, 9);
+    assert_eq!(labels(&rig).len(), 15);
+    advance(&mut rig, 1);
+    assert_eq!(labels(&rig).len(), 14);
+    advance(&mut rig, 1);
+    assert_eq!(counts(&rig), (before.0 + 1, before.1.clone()));
+    for _ in 0..10 {
+        rig.local.publish_with(|s| fleet_cpu(s, 19.9));
+        rig.draw();
+        advance(&mut rig, 1);
+    }
+    assert_eq!(labels(&rig).len(), 15);
+    assert_eq!(counts(&rig), (before.0 + 2, before.1));
+}
+
+#[gpui_kit::test]
+fn resource_filters_use_bytes_and_each_card(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["pair", "split", "missing"]);
+    for (name, free, ram, load) in [("pair", 4_u64, 8_u64, 9.99), ("split", 2, 7, 10.)] {
+        rig.remotes[name].publish_with(|s| {
+            fleet_cards(s, 19., 2, &[0, 1]);
+            let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+            f.ram_available_bytes = Some(ram << 30);
+            let cards = Arc::make_mut(&mut f.devices);
+            for g in cards.iter_mut() {
+                g.utilization_pct = Some(load);
+                g.vram_used_bytes = Some(6 << 30);
+            }
+            cards[1].vram_used_bytes = Some((8 - free) << 30);
+        });
+    }
+    rig.draw();
+    for key in ["fleet-low-gpu", "fleet-free-ram", "fleet-free-vram"] {
+        fleet_click(&mut rig, key);
+        let rows = labels(&rig);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("pair"));
+        fleet_click(&mut rig, key);
+    }
+    fleet_click(&mut rig, "fleet-free-vram");
+    fleet_click(&mut rig, "fleet-idle-units");
+    assert!(labels(&rig).is_empty());
+}
+
+fn health(s: &mut Snapshot, source: Option<RuleSource>, tone: FleetTone) {
+    fleet_cpu(s, 12.);
+    let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+    f.health = Some(Arc::new(FleetHealth {
+        tone,
+        since_ns: 0,
+        rules: source
+            .into_iter()
+            .map(|source| FleetRule {
+                source,
+                device_key: None,
+                tone,
+                value: RuleValue::Reading(96.),
+                since_ns: 0,
+            })
+            .collect(),
+        coverage: Arc::default(),
+        window_complete: true,
+        cpu_max_pct: Some(12.),
+        gpu_max_pct: Arc::default(),
+    }));
+}
+
+#[gpui_kit::test]
+fn trouble_uses_primary_reason_without_delay(cx: &mut TestAppContext) {
+    use FleetTone::*;
+    use RuleSource::*;
+    let mut rig = fixture(cx, &["stall", "busy", "saturated", "legacy"]);
+    for (name, source, tone) in [
+        ("stall", MemStall, Saturated),
+        ("busy", Disk, Busy),
+        ("saturated", Cpu, Saturated),
+    ] {
+        rig.remotes[name].publish_with(|s| health(s, Some(source), tone));
+    }
+    rig.remotes["legacy"].set_capabilities(Default::default());
+    rig.remotes["legacy"].restart(tl_ui_testkit::fake_engine::empty_snapshot());
+    rig.local.publish_with(|s| health(s, None, Calm));
+    rig.draw();
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
+    let rows = labels(&rig);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].contains("stall") && rows[1].contains("legacy"));
+    rig.remotes["stall"].publish_with(|s| health(s, None, Calm));
+    rig.draw();
+    assert_eq!(labels(&rig).len(), 1);
+}
+
+#[gpui_kit::test]
+fn fold_by_group_then_show_hot_and_capacity(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["one", "two"]);
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            d.settings.local.group = Some("A".into());
+            for h in &mut d.settings.hosts {
+                h.group = Some("B".into());
+            }
+        })
+    });
+    for e in rig.remotes.values().chain([&rig.local]) {
+        e.publish_with(|s| health(s, None, FleetTone::Calm));
+    }
+    rig.draw();
+    fleet_click(&mut rig, "FleetGrouping");
+    fleet_click(&mut rig, "FleetFoldCalm");
+    assert!(labels(&rig).is_empty());
+    fleet_click(&mut rig, "FleetFold-A");
+    assert_eq!(labels(&rig).len(), 1);
+    rig.remotes["one"].publish_with(|s| health(s, Some(RuleSource::CpuTemp), FleetTone::Hot));
+    rig.draw();
+    assert_eq!(labels(&rig).len(), 2);
+    assert!(rig.vcx.debug_bounds("FleetFold-B").is_some());
+    let state = rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.fleet_page.read(cx).rows(cx)[2].state.clone()
+    });
+    rig.vcx.update(|_, cx| {
+        state.update(cx, |s, cx| {
+            s.low_since = Some(cx.background_executor().now() - Duration::from_secs(22 * 60));
+            cx.notify();
+        })
+    });
+    rig.draw();
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    let rows = labels(&rig);
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].contains("low activity 22 min"), "{rows:?}");
+    fleet_click(&mut rig, "fleet-filter-low");
+    assert_eq!(labels(&rig).len(), 1);
+}
+
+fn idle(engine: &FakeEngine, timestamp: u64, elapsed: u64) {
+    engine.publish_with(|s| {
+        fleet_cpu(s, 12.);
+        s.published_ns = timestamp + elapsed * 1_000_000_000;
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.sample_ns = s.published_ns;
+        f.units = Some(Arc::new(FleetUnits {
+            workload_units: FleetDemand::default().workload_units,
+            sample_ns: timestamp,
+            total_matches: Some(0),
+            active: Arc::default(),
+        }));
+    });
+}
+
+#[gpui_kit::test]
+fn unit_expiry_starts_removal_and_fresh_zero_cancels_it(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["repeat", "recover"]);
+    let t = tl_model::time::now_boot_ns();
+    for e in rig.remotes.values().chain([&rig.local]) {
+        idle(e, t, 0);
+    }
+    rig.draw();
+    fleet_click(&mut rig, "fleet-idle-units");
+    assert_eq!(labels(&rig).len(), 3);
+    for second in 1..=10 {
+        advance(&mut rig, 1);
+        idle(&rig.remotes["repeat"], t, second);
+        rig.draw();
+        if second >= 9 {
+            rig.vcx.read_entity(&rig.main, |m, cx| {
+                for e in m.fleet_page.read(cx).rows(cx) {
+                    assert_eq!(e.state.read(cx).unit_count, (second == 9).then_some(0));
+                }
+            });
+        }
+    }
+    advance(&mut rig, 5);
+    idle(&rig.remotes["recover"], t + 15_000_000_000, 0);
+    rig.draw();
+    advance(&mut rig, 4);
+    assert_eq!(labels(&rig).len(), 3);
+    advance(&mut rig, 1);
+    let rows = labels(&rig);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("recover"));
+}

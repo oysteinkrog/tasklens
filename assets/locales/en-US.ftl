@@ -3820,4 +3820,18 @@ fleet-preset-reset = Reset preset
 fleet-heat = Heat cells
 fleet-group-by-role = Group by role
 fleet-ungrouped = Ungrouped
+fleet-low-cpu = Low CPU
+fleet-low-gpu = Low GPU
+fleet-filter-low = Low activity
+fleet-idle-units = No running workload
+fleet-trouble-only = Trouble only
+fleet-free-ram = Free RAM ≥
+fleet-free-vram = Free VRAM ≥
+fleet-fold-calm = Fold calm machines
+fleet-fold-count =
+    { $n ->
+        [one] 1 calm machine
+       *[other] { $n } calm machines
+    }
+fleet-no-trouble = No trouble
 settings-hosts-role = Group (optional)

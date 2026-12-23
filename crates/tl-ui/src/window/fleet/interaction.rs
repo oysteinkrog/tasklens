@@ -31,7 +31,7 @@ impl VisibleList {
                 let row = view.read(cx);
                 (Some(row.id.clone()), row.device.clone(), false)
             }
-            None => (None, None, false),
+            Some(ListItem::Fold { .. }) | None => (None, None, false),
         };
         Anchor {
             order: self.order.iter().map(|(id, _)| id.clone()).collect(),
@@ -350,6 +350,9 @@ impl FleetPage {
     ) {
         let anchor = self.list.anchor(cx);
         self.list.grouped = self.preset.group_by_role;
+        self.list.folding = self.preset.fold_calm;
+        self.list.expanded_groups.clear();
+        self.reset_filters(cx);
         let entries = &self.hosts.read(cx).entries;
         self.list.blocks.sort_by_key(|b| {
             (

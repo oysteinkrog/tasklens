@@ -80,7 +80,8 @@ fn first_engine_version(protocol: u16) -> Option<&'static str> {
     }
 }
 
-fn state_cell(d: &FleetDisplay, age: u64, cx: &App) -> Cell {
+fn state_cell(state: &FleetHostState, age: u64, cx: &App) -> Cell {
+    let d = state.display();
     let mut text = match &d.failure {
         Some(HostLinkStatus::Incompatible { engine, needs }) => tr_args(
             cx,
@@ -141,7 +142,13 @@ fn state_cell(d: &FleetDisplay, age: u64, cx: &App) -> Cell {
             }
         }
     }
-    if let Some(minutes) = d.low_minutes {
+    if let Some(since) = state.low_since {
+        let minutes = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(since)
+            .as_secs()
+            / 60;
         text.push_str(&format!(
             " · {}",
             tr_args(cx, "fleet-low-activity", &[("n", minutes.into())])
@@ -309,7 +316,7 @@ impl Values {
         };
         let mut cells = [
             Cell::new(name.to_owned(), None),
-            state_cell(d, age, cx),
+            state_cell(state, age, cx),
             Cell::new(percent(d.cpu), d.cpu),
             Cell::new(ram, d.ram_pct),
             gpu,

@@ -1,4 +1,5 @@
 //! Cached host rows and a shared header for All machines.
+mod filters;
 mod heat;
 mod interaction;
 mod presets;
@@ -188,6 +189,7 @@ impl HostRow {
             .as_ref()
             .map(|(_, since)| *since)
             .or(state.legacy_since)
+            .or(state.low_since)
         else {
             self.timer = None;
             return;
@@ -196,7 +198,8 @@ impl HostRow {
             .background_executor()
             .now()
             .saturating_duration_since(since);
-        let wait = Duration::from_secs((age.as_secs() / 10 + 1) * 10) - age;
+        let step = if state.low_since.is_some() { 60 } else { 10 };
+        let wait = Duration::from_secs((age.as_secs() / step + 1) * step) - age;
         let timer = cx.background_executor().timer(wait);
         self.timer = Some(cx.spawn(async move |this, cx| {
             timer.await;
@@ -370,9 +373,17 @@ struct HostBlock {
     group_rank: usize,
     name: Arc<str>,
     member: bool,
-    folded: bool,
+    calm: bool,
+    membership: filters::Membership,
+    _filters: Subscription,
     revealed: bool,
     children: Vec<Entity<HostRow>>,
+}
+
+impl HostBlock {
+    fn group_key(&self, grouped: bool) -> Option<Arc<str>> {
+        if grouped { self.group.clone() } else { None }
+    }
 }
 
 #[derive(Default)]
@@ -382,6 +393,8 @@ struct VisibleList {
     expand_all: bool,
     sort: Option<Sort>,
     grouped: bool,
+    folding: bool,
+    expanded_groups: std::collections::HashSet<Option<Arc<str>>>,
     blocks: Vec<HostBlock>,
     // Host IDs and their row positions skip headers and device rows for navigation.
     order: Vec<(Arc<str>, usize)>,
@@ -389,6 +402,10 @@ struct VisibleList {
 }
 
 enum ListItem {
+    Fold {
+        group: Option<Arc<str>>,
+        count: usize,
+    },
     Header {
         id: Arc<str>,
         group: Option<Arc<str>>,
@@ -401,7 +418,7 @@ impl VisibleList {
         let mut blocks: Vec<_> = self
             .blocks
             .iter()
-            .filter(|b| b.revealed || b.member && !b.folded)
+            .filter(|b| b.revealed || b.member)
             .collect();
         if self.grouped {
             // Stable sorting preserves the active sort within each configured role.
@@ -410,6 +427,7 @@ impl VisibleList {
         self.order.clear();
         self.items.clear();
         let mut previous = None;
+        let mut fold = None;
         for b in blocks {
             if self.grouped && previous != Some(b.group_rank) {
                 self.items.push(ListItem::Header {
@@ -417,6 +435,21 @@ impl VisibleList {
                     group: b.group.clone(),
                 });
                 previous = Some(b.group_rank);
+                fold = None;
+            }
+            if self.folding && b.calm && !b.revealed {
+                let group = b.group_key(self.grouped);
+                if !self.expanded_groups.contains(&group) {
+                    let index = *fold.get_or_insert_with(|| {
+                        let index = self.items.len();
+                        self.items.push(ListItem::Fold { group, count: 0 });
+                        index
+                    });
+                    if let ListItem::Fold { count, .. } = &mut self.items[index] {
+                        *count += 1;
+                    }
+                    continue;
+                }
             }
             self.order.push((b.id.clone(), self.items.len()));
             self.items.push(ListItem::Row(b.view.clone()));
@@ -429,7 +462,7 @@ impl VisibleList {
     fn rows(&self) -> impl Iterator<Item = &Entity<HostRow>> {
         self.items.iter().filter_map(|item| match item {
             ListItem::Row(row) => Some(row),
-            ListItem::Header { .. } => None,
+            ListItem::Header { .. } | ListItem::Fold { .. } => None,
         })
     }
 }
@@ -546,6 +579,7 @@ impl FleetPage {
             } else {
                 let page = cx.weak_entity();
                 let host_id = id.clone();
+                let filters = Self::watch_filters(&state, id.clone(), cx);
                 let inventory =
                     cx.observe(&state, move |page, _, cx| page.sync_devices(&host_id, cx));
                 let view = cx.new(|cx| {
@@ -559,7 +593,7 @@ impl FleetPage {
                         cx,
                     )
                 });
-                self.list.blocks.push(HostBlock {
+                let mut block = HostBlock {
                     id: id.clone(),
                     view,
                     _inventory: inventory,
@@ -567,10 +601,14 @@ impl FleetPage {
                     group_rank,
                     name: host_name,
                     member: true,
-                    folded: false,
+                    calm: false,
+                    membership: Default::default(),
+                    _filters: filters,
                     revealed: false,
                     children: Vec::new(),
-                });
+                };
+                block.evaluate(self.preset.filters, true, cx);
+                self.list.blocks.push(block);
                 if self.list.expand_all {
                     self.expand(&id, true, cx);
                 }
@@ -578,6 +616,15 @@ impl FleetPage {
         }
         self.list.restore(anchor, cx);
         cx.notify();
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub fn row_ids(&self) -> Vec<gpui_kit::EntityId> {
+        self.list
+            .blocks
+            .iter()
+            .map(|b| b.view.entity_id())
+            .collect()
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
@@ -608,6 +655,38 @@ impl FleetPage {
             .iter()
             .map(|item| match item {
                 ListItem::Row(v) => v.clone().cached(style.clone()).into_any_element(),
+                ListItem::Fold { group, count } => {
+                    let label = tl_ui_base::i18n::tr_args(
+                        cx,
+                        "fleet-fold-count",
+                        &[("n", (*count as u64).into())],
+                    );
+                    let key = group.clone();
+                    let weak = page.downgrade();
+                    let id = format!("FleetFold-{}", group.as_deref().unwrap_or_default());
+                    div()
+                        .id(SharedString::from(id.clone()))
+                        .tl_selector(|| id)
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .cursor_pointer()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(height)
+                        .px(m.sp[4])
+                        .child(label)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |page, cx| {
+                                page.focus.focus(window, cx);
+                                let anchor = page.list.anchor(cx);
+                                page.list.expanded_groups.insert(key.clone());
+                                page.list.restore(anchor, cx);
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                }
                 ListItem::Header { id, group } => {
                     let label = group.as_deref().map_or_else(
                         || tr(cx, "fleet-ungrouped"),
@@ -653,6 +732,11 @@ impl FleetPage {
             .flex()
             .flex_col()
             .child(presets::PresetMenu(page.downgrade()))
+            .child(presets::FilterBar(page.downgrade()))
+            .children(
+                (this.preset.filters.trouble_only && this.list.items.is_empty())
+                    .then(|| tr(cx, "fleet-no-trouble")),
+            )
             .child(this.queue_status.clone())
             .children(this.preset.parts.table.then(|| {
                 div()
