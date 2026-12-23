@@ -443,14 +443,9 @@ impl GpuDrmSource {
     fn enumerate(&mut self, t_ns: u64) {
         let (found, complete) = scan_cards(&self.root.sys);
         if self.fleet.get() {
+            let count = tl_collect::gpu_drm::fleet_gpu_count(&self.root.sys, &found, complete);
             self.pending_extra
-                .push_back(SourceUpdate::GpuInventory(complete.then(|| {
-                    let other = found
-                        .iter()
-                        .filter(|c| c.vendor != tl_collect::gpu_drm::VENDOR_NVIDIA)
-                        .count();
-                    (other + tl_collect::gpu_drm::nvidia_slots(&self.root.sys, &found).len()) as u32
-                })));
+                .push_back(SourceUpdate::GpuInventory(count));
         }
         let (cards, state): (Vec<DrmCard>, Vec<CardState>) = found
             .into_iter()
@@ -1025,6 +1020,28 @@ fn driver_text(root: &SysRoot, driver: &str) -> Arc<str> {
 mod tests {
     use super::*;
     use tl_collect::gpu_drm::{DrmClient, GpuMetrics};
+
+    #[test]
+    fn fleet_count_is_unknown_when_a_pci_vendor_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SysRoot::at(dir.path());
+        std::fs::create_dir_all(root.sys_path("class/drm")).unwrap();
+        let device = root.sys_path("bus/pci/devices/0000:01:00.0");
+        std::fs::create_dir_all(&device).unwrap();
+        let mut source = GpuDrmSource::new(root);
+        source.fleet.set(true);
+        source.enumerate(0);
+        assert!(matches!(
+            source.pending_extra.pop_front(),
+            Some(SourceUpdate::GpuInventory(None))
+        ));
+        std::fs::write(device.join("vendor"), "0x8086").unwrap();
+        source.enumerate(1);
+        assert!(matches!(
+            source.pending_extra.pop_front(),
+            Some(SourceUpdate::GpuInventory(Some(0)))
+        ));
+    }
 
     #[test]
     fn period_rules() {

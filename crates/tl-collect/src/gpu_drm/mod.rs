@@ -79,17 +79,32 @@ fn scan_drm(sys: &Path, nvidia_only: bool) -> (Vec<DrmCard>, bool) {
     (cards, complete)
 }
 
-/// NVIDIA display controllers by PCI slot. A locked card may have no DRM node.
-/// Skip other functions on the same board, including HDMI audio.
-pub fn nvidia_slots(sys: &Path, cards: &[DrmCard]) -> std::collections::BTreeMap<String, u16> {
-    scan_nvidia_slots(sys, cards).0
+/// Count all DRM cards plus NVIDIA controllers without a DRM node.
+/// A PCI scan alone cannot account for other vendors.
+pub fn fleet_gpu_count(sys: &Path, cards: &[DrmCard], drm_complete: bool) -> Option<u32> {
+    if !drm_complete {
+        return None;
+    }
+    let (slots, complete) = inventory_from_cards(sys, cards, drm_complete);
+    complete.then(|| {
+        let other = cards.iter().filter(|c| c.vendor != VENDOR_NVIDIA).count();
+        (other + slots.len()) as u32
+    })
 }
 
 /// A partial scan can add a card but cannot confirm that another card went away.
 /// Either bus can be absent on a system with only one view of its GPUs.
 pub fn nvidia_inventory(sys: &Path) -> (std::collections::BTreeMap<String, u16>, bool) {
     let (cards, drm_complete) = scan_drm(sys, true);
-    let (slots, pci_complete) = scan_nvidia_slots(sys, &cards);
+    inventory_from_cards(sys, &cards, drm_complete)
+}
+
+fn inventory_from_cards(
+    sys: &Path,
+    cards: &[DrmCard],
+    drm_complete: bool,
+) -> (std::collections::BTreeMap<String, u16>, bool) {
+    let (slots, pci_complete) = scan_nvidia_slots(sys, cards);
     let absent = |path| matches!(sys.join(path).try_exists(), Ok(false));
     let complete = (drm_complete && (pci_complete || absent("bus/pci/devices")))
         || (pci_complete && absent("class/drm"));
@@ -272,7 +287,7 @@ mod tests {
     fn nvidia_slots_include_pci_only_cards_once_and_skip_audio() {
         let root = tempfile::tempdir().unwrap();
         let sys = root.path();
-        assert!(nvidia_slots(sys, &[]).is_empty());
+        assert!(nvidia_inventory(sys).0.is_empty());
         for (slot, class) in [
             ("0000:2D:00.0", "0x030000"),
             ("0000:01:00.0", "0x030200"),
@@ -284,7 +299,10 @@ mod tests {
             fs::write(path.join("class"), class).unwrap();
             fs::write(path.join("device"), "0x2882").unwrap();
         }
-        let slots = nvidia_slots(sys, &discover_cards(&fixture_sys()));
+        let cards = discover_cards(&fixture_sys());
+        let (slots, complete) = inventory_from_cards(sys, &cards, true);
+        assert!(complete);
+        assert_eq!(fleet_gpu_count(sys, &cards, true), Some(3));
         assert_eq!(slots.len(), 2);
         assert_eq!(slots["0000:01:00.0"], 0x2882);
         assert!(slots.contains_key("0000:2d:00.0"));
