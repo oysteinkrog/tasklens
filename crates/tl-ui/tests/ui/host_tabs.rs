@@ -1590,7 +1590,22 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     assert_eq!(count(&mut rig), before);
     assert_eq!(rig.bar_draws(), bars);
     let selection = selected(&rig);
-    fleet_click(&mut rig, "FleetHeat");
+    // Mouse down focuses the checkbox and refreshes the window. The mode changes on release.
+    let at = rig.vcx.debug_bounds("FleetHeat").unwrap().center();
+    rig.vcx
+        .simulate_mouse_down(at, gpui_kit::MouseButton::Left, Modifiers::none());
+    rig.draw();
+    let heat = |r: &Rig| {
+        r.vcx
+            .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).preset().heat)
+    };
+    assert!(!heat(&rig));
+    let before = count(&mut rig);
+    let previous = drawn(&mut rig);
+    rig.vcx
+        .simulate_mouse_up(at, gpui_kit::MouseButton::Left, Modifiers::none());
+    rig.draw();
+    assert!(heat(&rig));
     assert_eq!(selected(&rig), selection);
     assert_eq!(count(&mut rig), before + 1);
     let heated = drawn(&mut rig);
