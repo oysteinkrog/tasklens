@@ -31,7 +31,7 @@ impl VisibleList {
 
     pub(super) fn anchor(&self, cx: &App) -> Anchor {
         // All rows have the same height. At an exact boundary the next row is visible.
-        let height = TlTreeTableHeader::<Column>::height(HeaderLines::One, metrics(cx));
+        let height = TlTreeTableHeader::<TableField>::height(HeaderLines::One, metrics(cx));
         let y = self.scroll.offset().y;
         let index = (-f32::from(y) / f32::from(height)).floor() as usize;
         let row = self.rows().nth(index).map(|view| view.read(cx));
@@ -72,7 +72,7 @@ impl VisibleList {
                         .position(|v| v.read(cx).device.as_ref() == Some(key))
                 });
             let index = child.map_or(parent, |i| parent + 1 + i);
-            let h = TlTreeTableHeader::<Column>::height(HeaderLines::One, metrics(cx));
+            let h = TlTreeTableHeader::<TableField>::height(HeaderLines::One, metrics(cx));
             let mut offset = self.scroll.offset();
             offset.y = anchor.offset - h * index as f32;
             self.scroll.set_offset(offset);
@@ -264,7 +264,14 @@ impl FleetPage {
                             .sort
                             .as_ref()
                             .filter(|s| s.0 == col)
-                            .map_or(matches!(col, Column::Host | Column::State), |s| !s.1);
+                            .map_or(matches!(col.0, Column::Host | Column::State), |s| !s.1);
+                        page.preset.sort = FleetSort::Column {
+                            column: col.0,
+                            ascending: asc,
+                        };
+                        TlSettings::update(cx, |d| {
+                            d.settings.fleet.presets.edit().sort = page.preset.sort
+                        });
                         page.sort_by(Sort(col, asc), cx);
                     });
                 }
@@ -281,7 +288,7 @@ impl FleetPage {
             let right = b.view.read(cx);
             let x = left.state.read(cx);
             let y = right.state.read(cx);
-            let metric = |s: &FleetHostState| match sort.0 {
+            let metric = |s: &FleetHostState| match sort.0.0 {
                 Column::Cpu => s.cpu_pct.map(f64::from),
                 Column::Ram => s.ram_pct(),
                 Column::Gpu => s.gpu.as_ref()?.busiest.as_ref().map(|(_, n)| f64::from(*n)),
@@ -289,7 +296,7 @@ impl FleetPage {
                 Column::Workload => s.unit_count.map(f64::from),
                 _ => None,
             };
-            let order = match sort.0 {
+            let order = match sort.0.0 {
                 Column::Host => left.name.cmp(&right.name),
                 Column::State => {
                     let key = |s: &FleetHostState| {
@@ -328,7 +335,7 @@ impl FleetPage {
     /// Apply a preset once. The registry order remains the order of the host tabs.
     pub(super) fn apply_table_preset(
         &mut self,
-        sort: Option<(&str, bool)>,
+        sort: Option<(TableField, bool)>,
         low_first: bool,
         expand_all: bool,
         cx: &mut Context<Self>,
@@ -353,9 +360,7 @@ impl FleetPage {
             self.expand(&id, expand_all, cx);
         }
         self.list.restore(anchor, cx);
-        if let Some((key, asc)) = sort
-            && let Some(col) = Column::parse(TableId::Fleet, key)
-        {
+        if let Some((col, asc)) = sort {
             self.sort_by(Sort(col, asc), cx);
         }
         cx.notify();

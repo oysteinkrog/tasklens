@@ -1,5 +1,8 @@
 //! Cached host rows and a shared header for All machines.
 mod interaction;
+mod presets;
+use tl_ui_base::settings_global::TlSettings;
+use tl_ui_settings::fleet::{FleetColumn as Column, FleetLayout, FleetSort, PresetId};
 mod queue_status;
 mod values;
 pub use queue_status::Workloads;
@@ -27,52 +30,37 @@ use tl_ui_table::table::{
 use values::Values;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum Column {
-    Host,
-    State,
-    Cpu,
-    Ram,
-    Gpu,
-    Vram,
-    Workload,
-}
-const COLUMNS: [Column; 7] = [
-    Column::Host,
-    Column::State,
-    Column::Cpu,
-    Column::Ram,
-    Column::Gpu,
-    Column::Vram,
-    Column::Workload,
-];
+struct TableField(Column);
 
-impl TableColumn for Column {
+impl TableColumn for TableField {
     fn key(self) -> &'static str {
-        match self {
-            Self::Host => "shell-fleet-host",
-            Self::State => "shell-fleet-state",
-            Self::Cpu => "shell-fleet-cpu",
-            Self::Ram => "shell-fleet-ram",
-            Self::Gpu => "shell-fleet-gpu",
-            Self::Vram => "shell-fleet-vram",
-            Self::Workload => "shell-fleet-workload",
+        match self.0 {
+            Column::Host => "shell-fleet-host",
+            Column::State => "shell-fleet-state",
+            Column::Cpu => "shell-fleet-cpu",
+            Column::Ram => "shell-fleet-ram",
+            Column::Gpu => "shell-fleet-gpu",
+            Column::Vram => "shell-fleet-vram",
+            Column::Workload => "shell-fleet-workload",
         }
     }
     fn parse(table: TableId, key: &str) -> Option<Self> {
-        COLUMNS
+        Column::ALL
             .into_iter()
+            .map(TableField)
             .find(|c| table == TableId::Fleet && c.key() == key)
     }
     fn pinned_first(self) -> bool {
-        self == Self::Host
+        self.0 == Column::Host
     }
 }
 
-fn columns(cx: &App) -> ColumnLayout<Column> {
-    let specs: Vec<_> = COLUMNS
+fn columns(visible: &[Column], cx: &App) -> ColumnLayout<TableField> {
+    let specs: Vec<_> = Column::ALL
         .into_iter()
         .zip([136., 260., 96., 310., 230., 272., 200.])
-        .map(|(id, width)| {
+        .map(|(column, width)| {
+            let id = TableField(column);
             let label = tr(cx, id.key());
             ColumnSpec {
                 id,
@@ -90,12 +78,16 @@ fn columns(cx: &App) -> ColumnLayout<Column> {
             }
         })
         .collect();
-    ColumnLayout::defaults(TableId::Fleet, &specs, &COLUMNS, &COLUMNS)
+    let order: Vec<_> = std::iter::once(Column::Host)
+        .chain(visible.iter().copied().filter(|c| *c != Column::Host))
+        .map(TableField)
+        .collect();
+    ColumnLayout::defaults(TableId::Fleet, &specs, &order, &order)
 }
 
-struct Sort(Column, bool);
-impl TableSort<Column> for Sort {
-    fn column(&self) -> Column {
+struct Sort(TableField, bool);
+impl TableSort<TableField> for Sort {
+    fn column(&self) -> TableField {
         self.0
     }
     fn ascending(&self) -> bool {
@@ -112,7 +104,7 @@ struct HostRow {
     disclosure: bool,
     state: Entity<FleetHostState>,
     name: Arc<str>,
-    columns: Rc<ColumnLayout<Column>>,
+    columns: Rc<ColumnLayout<TableField>>,
     values: Values,
     language: u64,
     pulse_low: bool,
@@ -130,7 +122,7 @@ impl HostRow {
         device: Option<Arc<str>>,
         name: Arc<str>,
         state: Entity<FleetHostState>,
-        columns: Rc<ColumnLayout<Column>>,
+        columns: Rc<ColumnLayout<TableField>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut row = Self {
@@ -258,7 +250,7 @@ impl Render for HostRow {
         }
         *row.text_style() = numeric_style(&m, m.text.sm);
         for &col in self.columns.visible_columns().iter() {
-            let cell = &self.values.cells[col as usize];
+            let cell = &self.values.cells[col.0 as usize];
             let mut element = div()
                 .flex()
                 .flex_none()
@@ -268,10 +260,10 @@ impl Render for HostRow {
                 .px(m.sp[4])
                 .gap(m.sp[2])
                 .overflow_hidden();
-            if col == Column::Host && self.device.is_some() {
+            if col.0 == Column::Host && self.device.is_some() {
                 element = element.pl(px(24. * m.ui_scale));
             }
-            if col == Column::Host && self.disclosure {
+            if col.0 == Column::Host && self.disclosure {
                 let page = self.page.clone();
                 let id = self.id.clone();
                 element = element.child(
@@ -297,7 +289,7 @@ impl Render for HostRow {
                         }),
                 );
             }
-            if col == Column::State && self.values.connecting {
+            if col.0 == Column::State && self.values.connecting {
                 element = element.child(
                     div()
                         .flex_none()
@@ -306,7 +298,7 @@ impl Render for HostRow {
                         .bg(theme.status.warning)
                         .opacity(if self.pulse_low { 0.35 } else { 1. }),
                 );
-            } else if self.values.dim && !matches!(col, Column::Host | Column::State) {
+            } else if self.values.dim && !matches!(col.0, Column::Host | Column::State) {
                 element = element.opacity(0.6);
             }
             if let Some(pct) = cell.percent {
@@ -387,12 +379,13 @@ pub struct ApplyFleetTablePreset {
 }
 
 pub struct FleetPage {
+    preset: FleetLayout,
     header_listener: header::HeaderListener,
     queue_status: Entity<Workloads>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
     hosts: Entity<FleetList>,
-    columns: Rc<ColumnLayout<Column>>,
+    columns: Rc<ColumnLayout<TableField>>,
     list: VisibleList,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub draws: u64,
@@ -401,18 +394,21 @@ pub struct FleetPage {
 impl FleetPage {
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
         let queues = hosts.read(cx).queues.clone();
+        let preset = TlSettings::settings(cx).fleet.presets.current();
         let mut page = Self {
             header_listener: Self::header_listener(cx),
             queue_status: cx.new(|cx| Workloads::failures(hosts.clone(), cx)),
             queues,
             focus: cx.focus_handle(),
             hosts,
-            columns: Rc::new(columns(cx)),
+            columns: Rc::new(columns(&preset.columns, cx)),
+            preset,
             list: VisibleList::default(),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             draws: 0,
         };
         page.sync_rows(cx);
+        page.apply_order(cx);
         page
     }
 
@@ -500,7 +496,7 @@ impl FleetPage {
     /// Sibling caches keep a row notification out of the header and other rows.
     pub(super) fn layout(page: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
         let m = metrics(cx);
-        let height = TlTreeTableHeader::<Column>::height(HeaderLines::One, m);
+        let height = TlTreeTableHeader::<TableField>::height(HeaderLines::One, m);
         let style = StyleRefinement::default().w_full().h(height).flex_none();
         let this = page.read(cx);
         let rows = this
@@ -515,7 +511,9 @@ impl FleetPage {
             .on_action(move |preset: &ApplyFleetTablePreset, _, cx| {
                 let _ = preset_target.update(cx, |page, cx| {
                     page.apply_table_preset(
-                        preset.sort.as_ref().map(|(key, asc)| (key.as_str(), *asc)),
+                        preset.sort.as_ref().and_then(|(key, asc)| {
+                            TableField::parse(TableId::Fleet, key).map(|col| (col, *asc))
+                        }),
                         preset.low_first,
                         preset.expand_all,
                         cx,
@@ -528,26 +526,40 @@ impl FleetPage {
             .tl_selector(|| "FleetPage".into())
             .track_focus(&this.focus)
             .size_full()
-            .overflow_x_scroll()
-            .child(
+            .flex()
+            .flex_col()
+            .child(presets::PresetMenu(page.downgrade()))
+            .children(this.preset.parts.table.then(|| {
                 div()
-                    .flex()
-                    .flex_col()
-                    .h_full()
-                    .w(this.columns.total_width() * m.ui_scale)
-                    .child(this.queue_status.clone())
-                    .child(page.clone().cached(style))
+                    .id("FleetScroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_x_scroll()
                     .child(
                         div()
-                            .id("FleetRows")
-                            .tl_selector(|| "FleetRows".into())
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&this.list.scroll)
-                            .children(rows),
-                    ),
-            )
+                            .flex()
+                            .flex_col()
+                            .h_full()
+                            .w(this.columns.total_width() * m.ui_scale)
+                            .children(
+                                this.preset
+                                    .parts
+                                    .queue_line
+                                    .then(|| this.queue_status.clone()),
+                            )
+                            .child(page.clone().cached(style))
+                            .child(
+                                div()
+                                    .id("FleetRows")
+                                    .tl_selector(|| "FleetRows".into())
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&this.list.scroll)
+                                    .children(rows),
+                            ),
+                    )
+            }))
     }
 }
 

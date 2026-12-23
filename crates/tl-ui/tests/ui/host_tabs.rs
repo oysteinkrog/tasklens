@@ -1681,6 +1681,42 @@ fn fleet_selection_after_removal(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn fleet_preset_menu_restores_sort_and_resets(cx: &mut TestAppContext) {
+    use tl_ui_settings::fleet::{FleetColumn, FleetSort, PresetId};
+    let mut rig = boot(cx, &["first", "second"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    let pick = |r: &mut Rig, item| {
+        fleet_click(r, "TlSelect-FleetPreset");
+        fleet_click(r, item);
+    };
+    let layout = |r: &Rig| {
+        r.vcx
+            .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).preset().clone())
+    };
+    assert_eq!(layout(&rig), PresetId::Overview.layout());
+    fleet_click(&mut rig, "TlTreeTableHeader-label-shell-fleet-cpu");
+    let edited = layout(&rig);
+    assert_eq!(
+        edited.sort,
+        FleetSort::Column {
+            column: FleetColumn::Cpu,
+            ascending: false
+        }
+    );
+    pick(&mut rig, "FleetPreset-fleet-preset-trouble");
+    assert_eq!(layout(&rig), PresetId::Trouble.layout());
+    pick(&mut rig, "FleetPreset-fleet-preset-capacity");
+    assert_eq!(layout(&rig), PresetId::Capacity.layout());
+    pick(&mut rig, "FleetPreset-fleet-preset-gpu");
+    assert_eq!(layout(&rig), PresetId::Gpu.layout());
+    pick(&mut rig, "FleetPreset-fleet-preset-overview");
+    assert_eq!(layout(&rig), edited);
+    pick(&mut rig, "FleetPreset-reset");
+    assert_eq!(layout(&rig), PresetId::Overview.layout());
+}
+
+#[gpui_kit::test]
 fn fleet_sort_once_and_open_by_id(cx: &mut TestAppContext) {
     let mut rig = boot(cx, &["first", "second"]);
     rig.press("ctrl-shift-a");
