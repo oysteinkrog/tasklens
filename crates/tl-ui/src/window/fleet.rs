@@ -1,4 +1,5 @@
 //! Cached host rows and a shared header for All machines.
+mod attention;
 mod filters;
 mod heat;
 mod interaction;
@@ -487,6 +488,7 @@ pub struct ApplyFleetTablePreset {
 pub struct FleetPage {
     preset: FleetLayout,
     header_listener: header::HeaderListener,
+    attention: Entity<attention::Strip>,
     queue_status: Entity<Workloads>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
@@ -512,6 +514,8 @@ impl FleetPage {
         let queues = hosts.read(cx).queues.clone();
         let preset = TlSettings::settings(cx).fleet.presets.current();
         let mut page = Self {
+            attention: cx
+                .new(|strip| attention::Strip::new(hosts.clone(), cx.weak_entity(), strip)),
             header_listener: Self::header_listener(cx),
             queue_status: Self::queue_view(&hosts, preset.parts.queue_line, cx),
             queues,
@@ -750,7 +754,14 @@ impl FleetPage {
             .child(presets::PresetMenu(page.downgrade()))
             .child(presets::FilterBar(page.downgrade()))
             .children(
+                this.preset
+                    .parts
+                    .strip
+                    .then(|| this.attention.clone().cached(style.clone())),
+            )
+            .children(
                 this.empty_message()
+                    .filter(|key| !this.preset.parts.strip || *key != "fleet-no-trouble")
                     .map(|key| div().tl_selector(|| key.into()).child(tr(cx, key))),
             )
             .child(this.queue_status.clone())

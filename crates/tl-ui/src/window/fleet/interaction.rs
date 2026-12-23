@@ -4,6 +4,30 @@ use std::cmp::{Ordering, Reverse};
 use tl_ui_kit::actions::SelectHost;
 use tl_ui_table::table::header::{HeaderEvent, HeaderListener};
 
+type StateKey = (
+    tl_ui_base::fleet::Tone,
+    Reverse<Duration>,
+    Option<(u8, Option<Arc<str>>)>,
+);
+
+pub(super) fn state_key(s: &FleetHostState, now: std::time::Instant) -> StateKey {
+    let (tone, age) = s.tone_and_age(now);
+    (
+        tone,
+        Reverse(age),
+        s.display().reason.as_ref().map(|(src, k)| {
+            use tl_model::fleet::RuleSource::*;
+            let rank = match src {
+                MemPressure | GpuTemp => 1,
+                SwapIn | CpuThrottle => 2,
+                GpuThrottle => 3,
+                _ => 0,
+            };
+            (rank, k.clone())
+        }),
+    )
+}
+
 pub(super) struct Anchor {
     order: Vec<Arc<str>>,
     top: Option<Arc<str>>,
@@ -127,13 +151,40 @@ impl FleetPage {
         self.list.selected.as_deref()
     }
 
-    fn open(&self, window: &mut Window, cx: &mut App) {
+    pub(super) fn open(&self, window: &mut Window, cx: &mut App) {
         if let Some(i) = self
             .rows(cx)
             .iter()
             .position(|e| Some(&e.id) == self.list.selected.as_ref())
         {
             window.dispatch_action(Box::new(SelectHost(i)), cx);
+        }
+    }
+
+    pub(super) fn select_row(
+        &mut self,
+        id: &Arc<str>,
+        reveal: bool,
+        scroll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.list.blocks.iter().any(|b| b.id == *id) {
+            return;
+        }
+        let mut changed = false;
+        for block in &mut self.list.blocks {
+            let pinned = block.id == *id && (reveal || block.revealed);
+            changed |= block.revealed != pinned;
+            block.revealed = pinned;
+        }
+        if changed {
+            let anchor = self.list.anchor(cx);
+            self.list.restore(anchor, cx);
+            cx.notify();
+        }
+        self.list.select(Some(id.clone()), cx);
+        if scroll && let Some(index) = self.list.index(id) {
+            self.list.scroll.scroll_to_item(index);
         }
     }
 
@@ -146,7 +197,7 @@ impl FleetPage {
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
-        self.list.select(Some(id.clone()), cx);
+        self.select_row(id, false, false, cx);
         if disclosure {
             let expanded = self
                 .list
@@ -178,9 +229,8 @@ impl FleetPage {
                 } else {
                     i + 1
                 };
-                if let Some((target, index)) = self.list.order.get(next) {
-                    self.list.scroll.scroll_to_item(*index);
-                    self.list.select(Some(target.clone()), cx);
+                if let Some((target, _)) = self.list.order.get(next).cloned() {
+                    self.select_row(&target, false, true, cx);
                 }
             }
             _ => return,
@@ -306,26 +356,9 @@ impl FleetPage {
             };
             let order = match sort.0.0 {
                 Column::Host => a.name.cmp(&b.name),
-                Column::State => {
-                    let key = |s: &FleetHostState| {
-                        let (tone, age) = s.tone_and_age(now);
-                        (
-                            tone,
-                            Reverse(age),
-                            s.display().reason.as_ref().map(|(src, k)| {
-                                use tl_model::fleet::RuleSource::*;
-                                let rank = match src {
-                                    MemPressure | GpuTemp => 1,
-                                    SwapIn | CpuThrottle => 2,
-                                    GpuThrottle => 3,
-                                    _ => 0,
-                                };
-                                (rank, k.clone())
-                            }),
-                        )
-                    };
-                    key(x).cmp(&key(y)).then_with(|| a.id.cmp(&b.id))
-                }
+                Column::State => state_key(x, now)
+                    .cmp(&state_key(y, now))
+                    .then_with(|| a.id.cmp(&b.id)),
                 _ => match (metric(x), metric(y)) {
                     (Some(a), Some(b)) => a.total_cmp(&b),
                     (Some(_), None) => return Ordering::Less,

@@ -149,6 +149,121 @@ fn health(s: &mut Snapshot, source: Option<RuleSource>, tone: FleetTone) {
     }));
 }
 
+fn strip(rig: &Rig) -> Vec<gpui_kit::SharedString> {
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.fleet_page.read(cx).attention_labels(cx)
+    })
+}
+
+#[gpui_kit::test]
+fn attention_orders_all_hosts_and_times_links_without_samples(cx: &mut TestAppContext) {
+    use FleetTone::*;
+    use RuleSource::*;
+    let mut rig = fixture(
+        cx,
+        &["down", "old", "short", "long", "a", "b", "c", "legacy"],
+    );
+    assert!(rig.vcx.debug_bounds("fleet-no-trouble").is_some());
+    for (name, source, age) in [
+        ("short", MemStall, 10),
+        ("long", MemPressure, 20),
+        ("a", CpuTemp, 30),
+        ("b", CpuTemp, 30),
+        ("c", CpuThrottle, 30),
+    ] {
+        rig.remotes[name].publish_with(|s| {
+            health(
+                s,
+                Some(source),
+                if name.len() == 1 { Hot } else { Saturated },
+            );
+            Arc::make_mut(s.fleet.as_mut().unwrap()).sample_ns = age * 1_000_000_000;
+        });
+    }
+    rig.remotes["legacy"].set_capabilities(Default::default());
+    rig.remotes["legacy"].restart(tl_ui_testkit::fake_engine::empty_snapshot());
+    rig.draw();
+    assert!(strip(&rig).last().unwrap().contains("update engine"));
+    let draws = |r: &Rig| {
+        r.vcx
+            .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).draws)
+    };
+    let before = draws(&rig);
+    {
+        let mut statuses = rig.statuses.lock().unwrap();
+        statuses.insert("down".into(), HostLinkStatus::Failed("timeout".into()));
+        statuses.insert(
+            "old".into(),
+            HostLinkStatus::Incompatible {
+                engine: tl_model::remote_proto::BootPrefix {
+                    proto: 4,
+                    app_version: "1.6.8".into(),
+                    flags: 0,
+                },
+                needs: 5,
+            },
+        );
+    }
+    rig.tick();
+    let ids = fleet_ids(&rig);
+    let tied = if ids[5] < ids[6] {
+        ["a", "b"]
+    } else {
+        ["b", "a"]
+    };
+    let lines = strip(&rig);
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    for (line, name) in lines
+        .iter()
+        .zip(["down", "old", "long", "short", tied[0], tied[1]])
+    {
+        assert!(line.starts_with(name), "{lines:?}");
+    }
+    assert!(lines[3].contains("stall 10 s"));
+    assert_eq!(lines[6].as_ref(), "+2 more");
+    advance(&mut rig, 10);
+    assert!(strip(&rig)[0].contains("offline 10 s"));
+    assert_eq!(strip(&rig)[3], lines[3]);
+    assert_eq!(draws(&rig), before);
+}
+
+#[gpui_kit::test]
+fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["warm"]);
+    rig.local.publish_with(|s| health(s, None, FleetTone::Calm));
+    let hot = |s: &mut Snapshot| {
+        health(s, Some(RuleSource::CpuTemp), FleetTone::Hot);
+        Arc::make_mut(s.fleet.as_mut().unwrap()).cpu_pct = Some(95.);
+    };
+    rig.remotes["warm"].publish_with(hot);
+    rig.draw();
+    fleet_click(&mut rig, "fleet-low-cpu");
+    assert_eq!(labels(&rig).len(), 1);
+    assert!(strip(&rig)[0].contains("warm · hot"));
+    let id = fleet_ids(&rig)[1].clone();
+    let button: &'static str = format!("FleetAttention-{id}").leak();
+    fleet_click(&mut rig, button);
+    assert_eq!(selected(&rig).as_deref(), Some(id.as_ref()));
+    rig.remotes["warm"].publish_with(hot);
+    rig.draw();
+    advance(&mut rig, 11);
+    assert_eq!(labels(&rig).len(), 2);
+    rig.press("up");
+    assert_eq!(selected(&rig).as_deref(), Some("local"));
+    assert_eq!(labels(&rig).len(), 1);
+    let position = rig.vcx.debug_bounds(button).unwrap().center();
+    rig.vcx
+        .simulate_mouse_down(position, gpui_kit::MouseButton::Left, Modifiers::none());
+    rig.vcx.simulate_event(gpui_kit::MouseUpEvent {
+        position,
+        button: gpui_kit::MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    rig.draw();
+    assert_eq!(rig.shown(), 1);
+}
+
 #[gpui_kit::test]
 fn trouble_uses_primary_reason_without_delay(cx: &mut TestAppContext) {
     use FleetTone::*;
@@ -168,6 +283,9 @@ fn trouble_uses_primary_reason_without_delay(cx: &mut TestAppContext) {
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
     let rows = labels(&rig);
     assert_eq!(rows.len(), 2, "{rows:?}");
+    let attention = strip(&rig);
+    assert_eq!(attention.len(), 2, "{attention:?}");
+    assert!(attention[0].contains("stall") && attention[1].contains("update engine"));
     assert!(rows[0].contains("stall") && rows[1].contains("legacy"));
     rig.remotes["stall"].publish_with(|s| health(s, None, Calm));
     rig.draw();

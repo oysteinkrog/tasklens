@@ -80,8 +80,7 @@ fn first_engine_version(protocol: u16) -> Option<&'static str> {
     }
 }
 
-fn state_cell(state: &FleetHostState, age: u64, cx: &App) -> Cell {
-    let d = state.display();
+pub(super) fn primary_text(d: &FleetDisplay, age: u64, cx: &App) -> String {
     let mut text = match &d.failure {
         Some(HostLinkStatus::Incompatible { engine, needs }) => tr_args(
             cx,
@@ -132,6 +131,12 @@ fn state_cell(state: &FleetHostState, age: u64, cx: &App) -> Cell {
         };
         text.push_str(&format!(" {}", tr_args(cx, key, &[("n", n.into())])));
     }
+    text
+}
+
+fn state_cell(state: &FleetHostState, age: u64, cx: &App) -> Cell {
+    let d = state.display();
+    let mut text = primary_text(d, age, cx);
     if d.link == HostLinkStatus::Connected && d.tone != Tone::Legacy {
         for (missing, key) in [
             (!d.window_complete, "fleet-partial"),
