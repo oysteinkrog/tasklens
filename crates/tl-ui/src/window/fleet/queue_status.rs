@@ -99,7 +99,7 @@ impl Workloads {
         for index in 0..self.hosts.read(cx).entries.len() {
             let state = self.hosts.read(cx).entries[index].state.clone();
             self.samples.push(
-                cx.subscribe(&state, move |view, state, _: &FleetEvent, cx| {
+                cx.subscribe(&state, move |view, state, event: &FleetEvent, cx| {
                     let fleet = view.hosts.read(cx);
                     if !fleet.queues.read(cx).is_visible() {
                         return;
@@ -107,9 +107,15 @@ impl Workloads {
                     let Some(entry) = fleet.entries.get(index).filter(|e| e.state == state) else {
                         return;
                     };
-                    if let Some(block) = view.running.blocks.get_mut(index)
-                        && block.update(&Host::read(entry, cx), cx)
-                    {
+                    let Some(block) = view.running.blocks.get_mut(index) else {
+                        return;
+                    };
+                    // Queue changes also emit Freshness for each host. Only unit
+                    // coverage can change a running row without a new sample.
+                    if *event == FleetEvent::Freshness && block.total == state.read(cx).unit_count {
+                        return;
+                    }
+                    if block.update(&Host::read(entry, cx), cx) {
                         cx.notify();
                     }
                 }),
@@ -328,6 +334,7 @@ struct Running {
 
 #[derive(Default)]
 struct HostRows {
+    total: Option<u32>,
     #[cfg(test)]
     updates: usize,
     by_id: HashMap<String, usize>,
@@ -409,6 +416,10 @@ impl Running {
 
 impl HostRows {
     fn update(&mut self, host: &Host<'_>, cx: &App) -> bool {
+        self.total = match host.units {
+            UnitCoverage::Known { total, .. } => Some(total),
+            UnitCoverage::Unknown => None,
+        };
         #[cfg(test)]
         {
             self.updates += 1;
@@ -536,7 +547,9 @@ impl Render for Workloads {
             .flex_col()
             .text_color(current(cx).text_primary)
             .text_size(m.text.sm)
-            .children(self.messages.iter().map(|line| div().child(line.clone())));
+            .children(self.messages.iter().enumerate().map(|(i, line)| {
+                div().child(gpui_kit::text!(id = ("queue-summary", i), line.clone()))
+            }));
         if self.part == Part::Panel {
             let running_count = self.running.rows().count();
             let list = uniform_list(
@@ -550,19 +563,22 @@ impl Render for Workloads {
                         .skip(range.start)
                         .take(range.len())
                         .map(|(i, row)| {
-                            let mut el = div()
-                                .h(height)
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().min_w_0().truncate().child(row.text.clone()));
+                            let mut el = div().h(height).flex().items_center().gap_2().child(
+                                div().min_w_0().truncate().child(gpui_kit::text!(
+                                    id = ("workload-row", i),
+                                    row.text.clone()
+                                )),
+                            );
                             if let Some(reason) = &row.reason {
                                 let tip = HoverTooltip::state(("fleet-reason", i), window, cx);
                                 let reason_el = div()
                                     .tl_selector(|| format!("FleetReason-{}", i - running_count))
                                     .min_w_0()
                                     .truncate()
-                                    .child(clip(reason));
+                                    .child(gpui_kit::text!(
+                                        id = ("workload-reason", i),
+                                        clip(reason)
+                                    ));
                                 el = el.child(HoverTooltip::attach(
                                     &tip,
                                     reason_el,

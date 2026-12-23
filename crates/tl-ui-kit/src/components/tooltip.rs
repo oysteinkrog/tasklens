@@ -186,7 +186,7 @@ impl Render for TlTooltip {
             .line_clamp(MAX_LINES)
             .text_ellipsis()
             .when(max_width.is_none(), |text| text.whitespace_nowrap())
-            .child(self.body_text());
+            .child(gpui_kit::text!(self.body_text()));
 
         let mut panel = BaseTooltip::new("tl-tooltip")
             .flex()
