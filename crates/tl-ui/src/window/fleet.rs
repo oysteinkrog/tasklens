@@ -367,6 +367,7 @@ struct HostBlock {
     view: Entity<HostRow>,
     _inventory: Subscription,
     group: Option<Arc<str>>,
+    group_rank: usize,
     name: Arc<str>,
     member: bool,
     folded: bool,
@@ -382,56 +383,53 @@ struct VisibleList {
     sort: Option<Sort>,
     grouped: bool,
     blocks: Vec<HostBlock>,
+    // Host IDs and their row positions skip headers and device rows for navigation.
+    order: Vec<(Arc<str>, usize)>,
+    items: Vec<ListItem>,
 }
 
-enum ListItem<'a> {
-    Header(&'a HostBlock),
-    Row(&'a Entity<HostRow>),
+enum ListItem {
+    Header {
+        id: Arc<str>,
+        group: Option<Arc<str>>,
+    },
+    Row(Entity<HostRow>),
 }
 
 impl VisibleList {
-    fn visible(&self) -> impl Iterator<Item = &HostBlock> {
+    fn rebuild(&mut self) {
         let mut blocks: Vec<_> = self
             .blocks
             .iter()
             .filter(|b| b.revealed || b.member && !b.folded)
             .collect();
         if self.grouped {
-            // Keep the underlying sort intact when grouping is switched off.
-            let mut roles = Vec::new();
-            for role in blocks.iter().filter_map(|b| b.group.as_deref()) {
-                if !roles.contains(&role) {
-                    roles.push(role);
-                }
-            }
-            blocks.sort_by_key(|b| {
-                roles
-                    .iter()
-                    .position(|role| Some(*role) == b.group.as_deref())
-                    .unwrap_or(roles.len())
-            });
+            // Stable sorting preserves the active sort within each configured role.
+            blocks.sort_by_key(|b| b.group_rank);
         }
-        blocks.into_iter()
-    }
-
-    fn items(&self) -> impl Iterator<Item = ListItem<'_>> {
+        self.order.clear();
+        self.items.clear();
         let mut previous = None;
-        self.visible().flat_map(move |b| {
-            let header = self.grouped && previous != Some(&b.group);
-            previous = Some(&b.group);
-            header.then_some(ListItem::Header(b)).into_iter().chain(
-                std::iter::once(&b.view)
-                    .chain(&b.children)
-                    .map(ListItem::Row),
-            )
-        })
+        for b in blocks {
+            if self.grouped && previous != Some(b.group_rank) {
+                self.items.push(ListItem::Header {
+                    id: b.id.clone(),
+                    group: b.group.clone(),
+                });
+                previous = Some(b.group_rank);
+            }
+            self.order.push((b.id.clone(), self.items.len()));
+            self.items.push(ListItem::Row(b.view.clone()));
+            self.items
+                .extend(b.children.iter().cloned().map(ListItem::Row));
+        }
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     fn rows(&self) -> impl Iterator<Item = &Entity<HostRow>> {
-        self.items().filter_map(|item| match item {
+        self.items.iter().filter_map(|item| match item {
             ListItem::Row(row) => Some(row),
-            ListItem::Header(_) => None,
+            ListItem::Header { .. } => None,
         })
     }
 }
@@ -507,6 +505,8 @@ impl FleetPage {
                 .iter()
                 .any(|e| e.id == b.id && e.state == b.view.read(cx).state)
         });
+        // Fleet entries follow tab order, including hosts hidden by filters or folds.
+        let mut ranks = std::collections::HashMap::new();
         for i in 0..self.rows(cx).len() {
             let entry = &self.rows(cx)[i];
             let id = entry.id.clone();
@@ -525,6 +525,9 @@ impl FleetPage {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(Arc::<str>::from);
+            let group_rank = group
+                .as_ref()
+                .map_or(usize::MAX, |role| *ranks.entry(role.clone()).or_insert(i));
             let host_name = entry.name.clone();
             let name = match &group {
                 Some(role) => Arc::from(format!("{host_name} ({role})")),
@@ -532,6 +535,7 @@ impl FleetPage {
             };
             if let Some(block) = self.list.blocks.iter_mut().find(|b| b.id == id) {
                 block.group = group;
+                block.group_rank = group_rank;
                 block.name = host_name;
                 if block.view.read(cx).name != name {
                     block.view.update(cx, |row, cx| {
@@ -560,6 +564,7 @@ impl FleetPage {
                     view,
                     _inventory: inventory,
                     group,
+                    group_rank,
                     name: host_name,
                     member: true,
                     folded: false,
@@ -599,11 +604,12 @@ impl FleetPage {
         let this = page.read(cx);
         let rows = this
             .list
-            .items()
+            .items
+            .iter()
             .map(|item| match item {
                 ListItem::Row(v) => v.clone().cached(style.clone()).into_any_element(),
-                ListItem::Header(block) => {
-                    let label = block.group.as_deref().map_or_else(
+                ListItem::Header { id, group } => {
+                    let label = group.as_deref().map_or_else(
                         || tr(cx, "fleet-ungrouped"),
                         |role| SharedString::from(role.to_owned()),
                     );
@@ -615,7 +621,7 @@ impl FleetPage {
                         .px(m.sp[4])
                         .bg(current(cx).header)
                         .overflow_hidden()
-                        .tl_selector(|| format!("FleetGroup-{}", block.id))
+                        .tl_selector(|| format!("FleetGroup-{id}"))
                         .child(label);
                     *header.text_style() = tl_ui_base::text::style::t_sm(m);
                     header.into_any_element()

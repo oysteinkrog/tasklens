@@ -1711,6 +1711,48 @@ fn fleet_click(rig: &mut Rig, selector: &'static str) {
 }
 
 #[gpui_kit::test]
+fn fleet_cpu_sort_keeps_configured_group_order(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["first", "second", "third"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            for (host, role) in d.settings.hosts.iter_mut().zip(["Zulu", "Alpha", "Zulu"]) {
+                host.group = Some(role.into());
+            }
+        })
+    });
+    for name in ["first", "second", "third"] {
+        reconnect_fleet(&rig.remotes[name]);
+    }
+    rig.draw();
+    for (name, value) in [("first", 20.), ("second", 90.), ("third", 50.)] {
+        rig.remotes[name].publish_with(|s| fleet_cpu(s, value));
+    }
+    rig.draw();
+    let ids = fleet_ids(&rig);
+    let rows = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetRow-{id}-host").leak() })
+        .collect::<Vec<_>>();
+    let headers = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetGroup-{id}").leak() })
+        .collect::<Vec<_>>();
+    fleet_click(&mut rig, "FleetGrouping");
+    let y = |rig: &mut Rig, key: &'static str| rig.vcx.debug_bounds(key).expect(key).origin.y;
+    let first = y(&mut rig, headers[1]);
+    let second = y(&mut rig, headers[2]);
+    assert!(first < second);
+    fleet_click(&mut rig, "TlTreeTableHeader-label-shell-fleet-cpu");
+    assert_eq!(y(&mut rig, headers[3]), first);
+    assert_eq!(y(&mut rig, headers[2]), second);
+    let positions =
+        [rows[3], rows[1], headers[2], rows[2], headers[0], rows[0]].map(|key| y(&mut rig, key));
+    assert!(positions.windows(2).all(|p| p[0] < p[1]), "{positions:?}");
+}
+
+#[gpui_kit::test]
 fn fleet_role_groups_follow_edits_and_presets(cx: &mut TestAppContext) {
     let mut rig = boot(cx, &["first", "second", "third"]);
     rig.press("ctrl-shift-a");

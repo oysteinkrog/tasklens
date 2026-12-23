@@ -14,9 +14,10 @@ pub(super) struct Anchor {
 
 impl VisibleList {
     fn index(&self, id: &str) -> Option<usize> {
-        let block = self.blocks.iter().find(|b| b.id.as_ref() == id)?;
-        self.items()
-            .position(|item| matches!(item,ListItem::Row(view) if view == &block.view))
+        self.order
+            .iter()
+            .find(|(key, _)| key.as_ref() == id)
+            .map(|(_, index)| *index)
     }
 
     pub(super) fn anchor(&self, cx: &App) -> Anchor {
@@ -24,22 +25,25 @@ impl VisibleList {
         let height = TlTreeTableHeader::<TableField>::height(HeaderLines::One, metrics(cx));
         let y = self.scroll.offset().y;
         let index = (-f32::from(y) / f32::from(height)).floor() as usize;
-        let item = self.items().nth(index);
-        let header = matches!(item, Some(ListItem::Header(_)));
-        let row = item.map(|item| match item {
-            ListItem::Header(block) => block.view.read(cx),
-            ListItem::Row(view) => view.read(cx),
-        });
+        let (top, device, header) = match self.items.get(index) {
+            Some(ListItem::Header { id, .. }) => (Some(id.clone()), None, true),
+            Some(ListItem::Row(view)) => {
+                let row = view.read(cx);
+                (Some(row.id.clone()), row.device.clone(), false)
+            }
+            None => (None, None, false),
+        };
         Anchor {
-            order: self.visible().map(|b| b.id.clone()).collect(),
-            top: row.map(|r| r.id.clone()),
+            order: self.order.iter().map(|(id, _)| id.clone()).collect(),
+            top,
             header,
-            device: row.and_then(|r| r.device.clone()),
+            device,
             offset: y + height * index as f32,
         }
     }
 
     pub(super) fn restore(&mut self, anchor: Anchor, cx: &mut App) {
+        self.rebuild();
         let resolve = |id: &Arc<str>| {
             let at = anchor.order.iter().position(|k| k == id)?;
             anchor.order[at..]
@@ -52,7 +56,7 @@ impl VisibleList {
             .selected
             .as_ref()
             .and_then(resolve)
-            .or_else(|| self.visible().next().map(|b| b.id.clone()));
+            .or_else(|| self.order.first().map(|(id, _)| id.clone()));
         if let Some(top) = &anchor.top
             && let Some(id) = resolve(top)
             && let Some(parent) = self.index(&id)
@@ -71,7 +75,7 @@ impl VisibleList {
                 });
             let index = if anchor.header
                 && parent > 0
-                && matches!(self.items().nth(parent - 1), Some(ListItem::Header(_)))
+                && matches!(self.items.get(parent - 1), Some(ListItem::Header { .. }))
             {
                 parent - 1
             } else {
@@ -146,7 +150,8 @@ impl FleetPage {
         if disclosure {
             let expanded = self
                 .list
-                .visible()
+                .blocks
+                .iter()
                 .any(|b| b.id == *id && b.view.read(cx).expanded);
             self.expand(id, !expanded, cx);
         } else if count == 2 {
@@ -165,7 +170,7 @@ impl FleetPage {
             "enter" => self.open(window, cx),
             "left" | "right" => self.expand(&id, ev.keystroke.key == "right", cx),
             "up" | "down" => {
-                let Some(i) = self.list.visible().position(|b| b.id == id) else {
+                let Some(i) = self.list.order.iter().position(|(key, _)| *key == id) else {
                     return;
                 };
                 let next = if ev.keystroke.key == "up" {
@@ -173,12 +178,9 @@ impl FleetPage {
                 } else {
                     i + 1
                 };
-                let target = self.list.visible().nth(next).map(|b| b.id.clone());
-                if let Some(target) = target
-                    && let Some(index) = self.list.index(&target)
-                {
-                    self.list.scroll.scroll_to_item(index);
-                    self.list.select(Some(target), cx);
+                if let Some((target, index)) = self.list.order.get(next) {
+                    self.list.scroll.scroll_to_item(*index);
+                    self.list.select(Some(target.clone()), cx);
                 }
             }
             _ => return,
