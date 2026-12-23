@@ -70,6 +70,9 @@ impl FleetPage {
 
     fn apply_preset(&mut self, cx: &mut Context<Self>) {
         let next = TlSettings::settings(cx).fleet.presets.current();
+        if self.preset.parts.queue_line != next.parts.queue_line {
+            self.queue_status = Self::queue_view(&self.hosts, next.parts.queue_line, cx);
+        }
         if self.preset.columns != next.columns {
             self.columns = Rc::new(columns(&next.columns, cx));
             for block in &self.list.blocks {

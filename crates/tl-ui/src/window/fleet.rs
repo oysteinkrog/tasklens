@@ -392,12 +392,22 @@ pub struct FleetPage {
 }
 
 impl FleetPage {
+    fn queue_view(hosts: &Entity<FleetList>, line: bool, cx: &mut App) -> Entity<Workloads> {
+        cx.new(|cx| {
+            if line {
+                Workloads::queue_line(hosts.clone(), cx)
+            } else {
+                Workloads::failures(hosts.clone(), cx)
+            }
+        })
+    }
+
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
         let queues = hosts.read(cx).queues.clone();
         let preset = TlSettings::settings(cx).fleet.presets.current();
         let mut page = Self {
             header_listener: Self::header_listener(cx),
-            queue_status: cx.new(|cx| Workloads::failures(hosts.clone(), cx)),
+            queue_status: Self::queue_view(&hosts, preset.parts.queue_line, cx),
             queues,
             focus: cx.focus_handle(),
             hosts,
@@ -529,6 +539,7 @@ impl FleetPage {
             .flex()
             .flex_col()
             .child(presets::PresetMenu(page.downgrade()))
+            .child(this.queue_status.clone())
             .children(this.preset.parts.table.then(|| {
                 div()
                     .id("FleetScroll")
@@ -541,12 +552,6 @@ impl FleetPage {
                             .flex_col()
                             .h_full()
                             .w(this.columns.total_width() * m.ui_scale)
-                            .children(
-                                this.preset
-                                    .parts
-                                    .queue_line
-                                    .then(|| this.queue_status.clone()),
-                            )
                             .child(page.clone().cached(style))
                             .child(
                                 div()

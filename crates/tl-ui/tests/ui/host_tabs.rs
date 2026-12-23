@@ -1680,21 +1680,41 @@ fn fleet_selection_after_removal(cx: &mut TestAppContext) {
     }
 }
 
+fn pick_fleet_preset(rig: &mut Rig, item: &'static str) {
+    fleet_click(rig, "TlSelect-FleetPreset");
+    fleet_click(rig, item);
+}
+
 #[gpui_kit::test]
 fn fleet_preset_menu_restores_sort_and_resets(cx: &mut TestAppContext) {
     use tl_ui_settings::fleet::{FleetColumn, FleetSort, PresetId};
     let mut rig = boot(cx, &["first", "second"]);
     rig.press("ctrl-shift-a");
     rig.settle();
-    let pick = |r: &mut Rig, item| {
-        fleet_click(r, "TlSelect-FleetPreset");
-        fleet_click(r, item);
+    for name in ["first", "second"] {
+        reconnect_fleet(&rig.remotes[name]);
+    }
+    rig.draw();
+    rig.remotes["first"].publish_with(|s| fleet_cpu(s, 20.));
+    rig.remotes["second"].publish_with(|s| fleet_cpu(s, 80.));
+    rig.draw();
+    let rows: Vec<&'static str> = fleet_ids(&rig)
+        .iter()
+        .map(|id| -> &'static str { format!("FleetRow-{id}-host").leak() })
+        .collect();
+    let assert_order = |r: &mut Rig, order: [usize; 3]| {
+        let y = order.map(|i| r.vcx.debug_bounds(rows[i]).expect("visible host").origin.y);
+        assert!(
+            y[0] < y[1] && y[1] < y[2],
+            "expected {order:?}, got y positions {y:?}"
+        );
     };
     let layout = |r: &Rig| {
         r.vcx
             .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).preset().clone())
     };
     assert_eq!(layout(&rig), PresetId::Overview.layout());
+    assert_order(&mut rig, [0, 1, 2]);
     fleet_click(&mut rig, "TlTreeTableHeader-label-shell-fleet-cpu");
     let edited = layout(&rig);
     assert_eq!(
@@ -1704,16 +1724,21 @@ fn fleet_preset_menu_restores_sort_and_resets(cx: &mut TestAppContext) {
             ascending: false
         }
     );
-    pick(&mut rig, "FleetPreset-fleet-preset-trouble");
+    assert_order(&mut rig, [2, 1, 0]);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
     assert_eq!(layout(&rig), PresetId::Trouble.layout());
-    pick(&mut rig, "FleetPreset-fleet-preset-capacity");
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     assert_eq!(layout(&rig), PresetId::Capacity.layout());
-    pick(&mut rig, "FleetPreset-fleet-preset-gpu");
+    assert_order(&mut rig, [0, 1, 2]);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-gpu");
     assert_eq!(layout(&rig), PresetId::Gpu.layout());
-    pick(&mut rig, "FleetPreset-fleet-preset-overview");
+    assert_order(&mut rig, [0, 1, 2]);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
     assert_eq!(layout(&rig), edited);
-    pick(&mut rig, "FleetPreset-reset");
+    assert_order(&mut rig, [2, 1, 0]);
+    pick_fleet_preset(&mut rig, "FleetPreset-reset");
     assert_eq!(layout(&rig), PresetId::Overview.layout());
+    assert_order(&mut rig, [0, 1, 2]);
 }
 
 #[gpui_kit::test]
@@ -2331,9 +2356,19 @@ print(json.dumps(snapshot))"#
     rig.draw();
     assert!(!calls.exists());
 
-    // Capacity with the panel hidden uses only the All table's Low activity data.
     rig.press("ctrl-shift-a");
     rig.assert_all(2);
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |data| {
+            use tl_ui_settings::fleet::PresetId;
+            let presets = &mut data.settings.fleet.presets;
+            presets.selected = PresetId::Capacity;
+            presets.edit().parts.workloads = false;
+            presets.selected = PresetId::Overview;
+            presets.edit().parts.table = false;
+        });
+    });
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     let wait = |rig: &mut Rig, fresh: bool| {
         let until = Instant::now() + Duration::from_secs(8);
         loop {
@@ -2356,6 +2391,16 @@ print(json.dumps(snapshot))"#
         })
     };
     assert!(wait(&mut rig, true).is_empty());
+    assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
+    assert!(rig.vcx.debug_bounds("FleetRows").is_some());
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
+    assert!(rig.vcx.debug_bounds("FleetQueueLine").is_some());
+    assert!(rig.vcx.debug_bounds("FleetRows").is_none());
+    pick_fleet_preset(&mut rig, "FleetPreset-reset");
+    assert!(rig.vcx.debug_bounds("FleetQueueLine").is_some());
+    assert!(rig.vcx.debug_bounds("FleetRows").is_some());
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
     let diagnostics = rig
         .vcx
         .read_entity(&information, |page, _| page.copy_all_text());

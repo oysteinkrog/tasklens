@@ -550,6 +550,9 @@ impl Render for Workloads {
             .children(self.messages.iter().enumerate().map(|(i, line)| {
                 div().child(gpui_kit::text!(id = ("queue-summary", i), line.clone()))
             }));
+        if self.part == Part::Line && !self.messages.is_empty() {
+            view = view.tl_selector(|| "FleetQueueLine".into());
+        }
         if self.part == Part::Panel {
             let running_count = self.running.rows().count();
             let list = uniform_list(
