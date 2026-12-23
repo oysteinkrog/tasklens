@@ -3757,6 +3757,29 @@ shell-fleet-vram = VRAM
 shell-fleet-workload = Workload
 fleet-queue-unavailable = { $source } · Queue unavailable
 fleet-queue-last-good = { $source } · Queue unavailable · Last updated { $age } ago
+fleet-queue-scope = Build queue ({ $scope }), { $waiting } waiting. { $shown } of { $total } workers shown here
+fleet-queue-jobs = { $n ->
+    [one] 1 job waiting
+   *[other] { $n } jobs waiting
+    }
+fleet-queue-oldest = oldest { $age }
+fleet-queue-updated = updated { $age } ago
+fleet-queue-starts = { $n } starting
+fleet-queue-empty = Queue empty
+fleet-running = Running
+fleet-waiting = Waiting
+fleet-unit-count = { $n ->
+    [one] 1 active unit
+   *[other] { $n } active units
+    }
+fleet-duplicate = duplicate attempt
+fleet-unmatched = unmatched attempt
+fleet-unmapped = unmapped worker
+fleet-more = { $n } more
+fleet-request = { $cores } cores · { $ram } GiB RAM
+fleet-request-vram = { $vram } GiB VRAM
+fleet-starting = starting
+fleet-reason-age = reason from { $age } ago
 fleet-network = network
 fleet-disk = disk
 fleet-pressure = pressure
