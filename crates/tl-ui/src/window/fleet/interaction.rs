@@ -88,6 +88,24 @@ impl VisibleList {
     }
 }
 
+#[cfg(test)]
+#[gpui_kit::test]
+fn last_visible_host_removed(cx: &mut gpui_kit::TestAppContext) {
+    let id: Arc<str> = "local".into();
+    let mut list = VisibleList {
+        selected: Some(id.clone()),
+        ..Default::default()
+    };
+    let anchor = Anchor {
+        order: vec![id.clone()],
+        top: Some(id),
+        old_top: 0,
+        offset: px(0.),
+    };
+    cx.update(|cx| list.restore(anchor, cx));
+    assert!(list.selected.is_none());
+}
+
 impl FleetPage {
     pub fn selected_host(&self) -> Option<&str> {
         self.list.selected.as_deref()

@@ -1716,6 +1716,19 @@ fn fleet_sort_once_and_open_by_id(cx: &mut TestAppContext) {
     rig.press("up");
     rig.press("enter");
     assert_eq!(rig.shown(), 2);
+    rig.press("ctrl-shift-a");
+    assert_eq!(selected(&rig).as_deref(), Some(ids[2].as_ref()));
+    let position = rig.vcx.debug_bounds(row).unwrap().center();
+    rig.vcx
+        .simulate_mouse_down(position, gpui_kit::MouseButton::Left, Modifiers::none());
+    rig.vcx.simulate_event(gpui_kit::MouseUpEvent {
+        position,
+        button: gpui_kit::MouseButton::Left,
+        modifiers: Modifiers::none(),
+        click_count: 2,
+    });
+    rig.draw();
+    assert_eq!(rig.shown(), 1);
 }
 
 #[gpui_kit::test]

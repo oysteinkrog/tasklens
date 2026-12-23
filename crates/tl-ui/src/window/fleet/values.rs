@@ -171,7 +171,14 @@ fn devices(d: &FleetDisplay, device: Option<&str>, cx: &App) -> [Cell; 2] {
         .devices
         .iter()
         .find(|g| Some(g.device.key.as_ref()) == device);
-    let busy = single.or_else(|| winner(&d.busiest));
+    let pick = |key| {
+        if device.is_some() {
+            single
+        } else {
+            winner(key)
+        }
+    };
+    let busy = pick(&d.busiest);
     let load = busy.and_then(|g| g.load);
     let mut gpu = load.map_or_else(|| unknown.to_string(), |n| format!("{n}%"));
     for card in d
@@ -218,7 +225,7 @@ fn devices(d: &FleetDisplay, device: Option<&str>, cx: &App) -> [Cell; 2] {
     {
         gpu.push_str(&format!(" · {} {}", g.device.index.0, g.device.label));
     }
-    let vram = if let Some(g) = single.or_else(|| winner(&d.fullest))
+    let vram = if let Some(g) = pick(&d.fullest)
         && let (Some(p), Some([used, total, free])) = (g.vram_pct, g.amounts)
     {
         let label = format!("{} {}", g.device.index.0, g.device.label);
@@ -262,6 +269,20 @@ impl Values {
         let percent = |p: Option<u8>| p.map_or_else(|| unknown.to_string(), |n| format!("{n}%"));
         let amount =
             |v: Option<u64>| v.map_or_else(|| unknown.to_string(), |n| format!("{} GiB", gib(n)));
+        let [gpu, vram] = devices(d, device, cx);
+        if let Some(key) = device {
+            let mut cells = std::array::from_fn(|_| Cell::new("", None));
+            let label = d
+                .devices
+                .iter()
+                .find(|g| g.device.key.as_ref() == key)
+                .map(|g| g.device.label.to_string())
+                .unwrap_or_default();
+            cells[0] = Cell::new(label, None);
+            cells[Column::Gpu as usize] = gpu;
+            cells[Column::Vram as usize] = vram;
+            return Self::from_cells(cells, d, false, cx);
+        }
         let age = if state.failure.is_some() || state.legacy_since.is_some() {
             state
                 .tone_and_age(cx.background_executor().now())
@@ -272,7 +293,6 @@ impl Values {
         } else {
             d.elapsed_secs
         };
-        let [gpu, vram] = devices(d, device, cx);
         let ram = tr_args(
             cx,
             "fleet-ram-values",
@@ -296,19 +316,7 @@ impl Values {
             vram,
             Cell::new(units, None),
         ];
-        if let Some(key) = device {
-            for i in [1, 2, 3, 6] {
-                cells[i] = Cell::new("", None);
-            }
-            cells[0] = Cell::new(
-                d.devices
-                    .iter()
-                    .find(|g| g.device.key.as_ref() == key)
-                    .map(|g| g.device.label.to_string())
-                    .unwrap_or_default(),
-                None,
-            );
-        } else if d.tone == Tone::Incompatible {
+        if d.tone == Tone::Incompatible {
             for cell in &mut cells[2..] {
                 *cell = Cell::new("", None);
             }
@@ -317,6 +325,10 @@ impl Values {
                 *cell = Cell::new(unknown.clone(), None);
             }
         }
+        Self::from_cells(cells, d, d.tone == Tone::Connecting, cx)
+    }
+
+    fn from_cells(mut cells: [Cell; 7], d: &FleetDisplay, connecting: bool, cx: &App) -> Self {
         let mut labels = Vec::new();
         for (col, cell) in COLUMNS.into_iter().zip(&mut cells) {
             if !cell.detail.is_empty() {
@@ -328,7 +340,7 @@ impl Values {
             label: labels.join(", ").into(),
             cells,
             dim: d.link != HostLinkStatus::Connected,
-            connecting: device.is_none() && d.tone == Tone::Connecting,
+            connecting,
         }
     }
 }
