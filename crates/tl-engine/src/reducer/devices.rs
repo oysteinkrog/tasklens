@@ -190,7 +190,7 @@ impl Catalog {
         }
         let mut removed = false;
         for (entry, &seen) in self.entries.iter_mut().zip(&seen) {
-            if seen || !entry.present || !covered(list.kinds, entry) {
+            if seen || !entry.present || !covered(list, entry) {
                 continue;
             }
             entry.present = false;
@@ -317,8 +317,20 @@ impl Catalog {
     }
 }
 
-/// Whether a list for `kinds` is complete for this identity.
-fn covered(kinds: DeviceKinds, entry: &DeviceEntry) -> bool {
+/// Whether this list can retire an unseen identity.
+fn covered(list: &DeviceList, entry: &DeviceEntry) -> bool {
+    let kinds = list.kinds;
+    // A partial scan confirms the change of access only for slots it found.
+    if kinds.is_empty()
+        && let DeviceIdentity::Gpu { uuid, pci_bus_id } = &entry.identity
+        && *uuid != [0; 16]
+    {
+        return list.entries.iter().any(|desc| {
+            matches!(&desc.identity, DeviceIdentity::Gpu { pci_bus_id: slot, .. }
+                if tl_model::devices::gpu_access_error(&desc.persistent_key).is_some()
+                    && tl_collect::gpu_drm::same_pci_slot(slot, pci_bus_id))
+        });
+    }
     let kind = match &entry.identity {
         DeviceIdentity::Disk { .. } => DeviceKinds::DISKS,
         DeviceIdentity::Net { .. } => DeviceKinds::NETS,
@@ -395,6 +407,38 @@ mod tests {
     fn entry(c: &Catalog, id: &DeviceIdentity) -> DeviceEntry {
         let idx = c.idx(id).expect("device is in the catalog");
         c.entry(idx).expect("entry exists").clone()
+    }
+
+    #[test]
+    fn partial_permission_scan_replaces_only_the_confirmed_slot() {
+        let mut c = Catalog::new();
+        let gpu = |uuid, slot: &str| DeviceIdentity::Gpu {
+            uuid,
+            pci_bus_id: slot.into(),
+        };
+        let live = gpu([1; 16], "00000000:2D:00.0");
+        let other = gpu([2; 16], "00000000:2E:00.0");
+        c.apply_list(&list(
+            DeviceKinds::NVIDIA,
+            vec![
+                desc(live.clone(), "gpu:GPU-1"),
+                desc(other.clone(), "gpu:GPU-2"),
+            ],
+        ))
+        .unwrap();
+        let slot = "0000:2d:00.0";
+        let locked = gpu([0; 16], slot);
+        let key = tl_model::devices::restricted_gpu_key(slot);
+        let changes = c
+            .apply_list(&list(
+                DeviceKinds::empty(),
+                vec![desc(locked.clone(), &key)],
+            ))
+            .unwrap();
+        assert!(changes.contains(&(c.idx(&live).unwrap(), DeviceChange::Removed)));
+        assert!(!entry(&c, &live).present);
+        assert!(entry(&c, &locked).present);
+        assert!(entry(&c, &other).present);
     }
 
     #[test]
