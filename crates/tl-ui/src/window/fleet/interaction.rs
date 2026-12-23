@@ -1,0 +1,340 @@
+use super::*;
+use gpui_kit::{KeyDownEvent, Modifiers};
+use std::cmp::{Ordering, Reverse};
+use tl_ui_kit::actions::SelectHost;
+use tl_ui_table::table::header::{HeaderEvent, HeaderListener};
+
+struct Anchor {
+    order: Vec<Arc<str>>,
+    top: Option<Arc<str>>,
+    old_top: usize,
+    offset: gpui_kit::Pixels,
+}
+
+impl VisibleList {
+    fn visible(&self) -> impl Iterator<Item = &HostBlock> {
+        self.blocks
+            .iter()
+            .filter(|b| b.revealed || b.member && !b.folded)
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        let mut i = 0;
+        for b in self.visible() {
+            if b.id.as_ref() == id {
+                return Some(i);
+            }
+            i += 1 + b.children.len();
+        }
+        None
+    }
+
+    fn anchor(&self) -> Anchor {
+        let mut i = self.scroll.top_item();
+        let top = self
+            .visible()
+            .find(|b| {
+                if i <= b.children.len() {
+                    return true;
+                }
+                i -= 1 + b.children.len();
+                false
+            })
+            .map(|b| b.id.clone());
+        Anchor {
+            old_top: self.scroll.top_item() - i,
+            order: self.visible().map(|b| b.id.clone()).collect(),
+            top,
+            offset: self.scroll.offset().y,
+        }
+    }
+
+    fn restore(&mut self, anchor: Anchor, cx: &mut App) {
+        let resolve = |id: &Arc<str>| {
+            let at = anchor.order.iter().position(|k| k == id)?;
+            anchor.order[at..]
+                .iter()
+                .chain(anchor.order[..at].iter().rev())
+                .find(|key| self.index(key).is_some())
+                .cloned()
+        };
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(resolve)
+            .or_else(|| self.visible().next().map(|b| b.id.clone()));
+        if let Some(top) = &anchor.top
+            && let Some(id) = resolve(top)
+        {
+            let h = TlTreeTableHeader::<Column>::height(HeaderLines::One, metrics(cx));
+            let mut offset = self.scroll.offset();
+            offset.y =
+                anchor.offset + h * (anchor.old_top as f32 - self.index(&id).unwrap() as f32);
+            self.scroll.set_offset(offset);
+        }
+        self.select(selected, cx);
+    }
+
+    fn select(&mut self, id: Option<Arc<str>>, cx: &mut App) {
+        self.selected = id;
+        for b in &self.blocks {
+            let selected = Some(&b.id) == self.selected.as_ref();
+            if b.view.read(cx).selected != selected {
+                b.view.update(cx, |row, cx| {
+                    row.selected = selected;
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
+
+impl FleetPage {
+    pub fn selected_host(&self) -> Option<&str> {
+        self.list.selected.as_deref()
+    }
+
+    fn open(&self, window: &mut Window, cx: &mut App) {
+        if let Some(i) = self
+            .rows(cx)
+            .iter()
+            .position(|e| Some(&e.id) == self.list.selected.as_ref())
+        {
+            window.dispatch_action(Box::new(SelectHost(i)), cx);
+        }
+    }
+
+    fn click(
+        &mut self,
+        id: &Arc<str>,
+        disclosure: bool,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        self.list.select(Some(id.clone()), cx);
+        if disclosure {
+            let expanded = self
+                .list
+                .visible()
+                .any(|b| b.id == *id && b.view.read(cx).expanded);
+            self.expand(id, !expanded, cx);
+        } else if count == 2 {
+            self.open(window, cx);
+        }
+    }
+
+    fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers != Modifiers::none() || !self.focus.is_focused(window) {
+            return;
+        }
+        let Some(id) = self.list.selected.clone() else {
+            return;
+        };
+        match ev.keystroke.key.as_str() {
+            "enter" => self.open(window, cx),
+            "left" | "right" => self.expand(&id, ev.keystroke.key == "right", cx),
+            "up" | "down" => {
+                let Some(i) = self.list.visible().position(|b| b.id == id) else {
+                    return;
+                };
+                let next = if ev.keystroke.key == "up" {
+                    i.saturating_sub(1)
+                } else {
+                    i + 1
+                };
+                let target = self.list.visible().nth(next).map(|b| b.id.clone());
+                if let Some(target) = target {
+                    self.list
+                        .scroll
+                        .scroll_to_item(self.list.index(&target).unwrap());
+                    self.list.select(Some(target), cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn expand(&mut self, id: &Arc<str>, expand: bool, cx: &mut Context<Self>) {
+        let Some(block) = self.list.blocks.iter().find(|b| b.id == *id) else {
+            return;
+        };
+        let row = block.view.read(cx);
+        if row.expanded == expand || (expand && !row.disclosure && !self.list.expand_all) {
+            return;
+        }
+        block.view.update(cx, |row, cx| {
+            row.expanded = expand;
+            cx.notify();
+        });
+        self.sync_devices(id, cx);
+    }
+
+    fn sync_devices(&mut self, id: &Arc<str>, cx: &mut Context<Self>) {
+        let Some(i) = self.list.blocks.iter().position(|b| b.id == *id) else {
+            return;
+        };
+        let b = &self.list.blocks[i];
+        let row = b.view.read(cx);
+        if !row.expanded && b.children.is_empty() {
+            return;
+        }
+        let state = row.state.clone();
+        let devices = if row.expanded {
+            &state.read(cx).display().devices[..]
+        } else {
+            &[]
+        };
+        if devices
+            .iter()
+            .map(|g| &g.device.key)
+            .eq(b.children.iter().filter_map(|v| v.read(cx).device.as_ref()))
+        {
+            return;
+        }
+        let keys: Vec<_> = devices.iter().map(|g| g.device.key.clone()).collect();
+        let anchor = self.list.anchor();
+        let page = cx.weak_entity();
+        let b = &mut self.list.blocks[i];
+        b.children = keys
+            .into_iter()
+            .map(|key| {
+                b.children
+                    .iter()
+                    .find(|v| v.read(cx).device.as_ref() == Some(&key))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        cx.new(|cx| {
+                            HostRow::new(
+                                page.clone(),
+                                id.clone(),
+                                Some(key),
+                                id.clone(),
+                                state.clone(),
+                                self.columns.clone(),
+                                cx,
+                            )
+                        })
+                    })
+            })
+            .collect();
+        self.list.restore(anchor, cx);
+        cx.notify();
+    }
+
+    fn header_listener(&self, cx: &Context<Self>) -> HeaderListener {
+        let page = cx.weak_entity();
+        let pressed = std::cell::Cell::new(None);
+        Rc::new(move |event, window, cx| match event {
+            HeaderEvent::Down { pos, .. } => pressed.set(Some(pos)),
+            HeaderEvent::Up { hovered, .. } => {
+                if let Some(pos) = pressed.take()
+                    && hovered == Some(pos)
+                {
+                    let _ = page.update(cx, |page, cx| {
+                        page.focus.focus(window, cx);
+                        let col = page.columns.visible_columns()[pos];
+                        let asc = page
+                            .list
+                            .sort
+                            .as_ref()
+                            .filter(|s| s.0 == col)
+                            .map_or(matches!(col, Column::Host | Column::State), |s| !s.1);
+                        page.sort_by(Sort(col, asc), cx);
+                    });
+                }
+            }
+            _ => {}
+        })
+    }
+
+    fn sort_by(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        let anchor = self.list.anchor();
+        let now = cx.background_executor().now();
+        self.list.blocks.sort_by(|a, b| {
+            let left = a.view.read(cx);
+            let right = b.view.read(cx);
+            let x = left.state.read(cx);
+            let y = right.state.read(cx);
+            let metric = |s: &FleetHostState| match sort.0 {
+                Column::Cpu => s.cpu_pct.map(f64::from),
+                Column::Ram => s.ram_pct(),
+                Column::Gpu => s.gpu.as_ref()?.busiest.as_ref().map(|(_, n)| f64::from(*n)),
+                Column::Vram => s.gpu.as_ref()?.fullest.as_ref().map(|(_, v)| v.percent()),
+                Column::Workload => s.unit_count.map(f64::from),
+                _ => None,
+            };
+            let order = match sort.0 {
+                Column::Host => left.name.cmp(&right.name),
+                Column::State => {
+                    let key = |s: &FleetHostState| {
+                        let (tone, age) = s.tone_and_age(now);
+                        (
+                            tone,
+                            Reverse(age),
+                            s.display().reason.as_ref().map(|(src, k)| {
+                                use tl_model::fleet::RuleSource::*;
+                                let rank = match src {
+                                    MemPressure | GpuTemp => 1,
+                                    SwapIn | CpuThrottle => 2,
+                                    GpuThrottle => 3,
+                                    _ => 0,
+                                };
+                                (rank, k.clone())
+                            }),
+                        )
+                    };
+                    key(x).cmp(&key(y)).then_with(|| a.id.cmp(&b.id))
+                }
+                _ => match (metric(x), metric(y)) {
+                    (Some(a), Some(b)) => a.total_cmp(&b),
+                    (Some(_), None) => return Ordering::Less,
+                    (None, Some(_)) => return Ordering::Greater,
+                    _ => Ordering::Equal,
+                },
+            };
+            if sort.1 { order } else { order.reverse() }
+        });
+        self.list.sort = Some(sort);
+        self.list.restore(anchor, cx);
+        cx.notify();
+    }
+
+    /// Apply a preset once. The registry order remains the order of the host tabs.
+    pub fn apply_table_preset(
+        &mut self,
+        sort: Option<(&str, bool)>,
+        low_first: bool,
+        expand_all: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self.list.anchor();
+        let entries = &self.hosts.read(cx).entries;
+        self.list.blocks.sort_by_key(|b| {
+            (
+                low_first && b.view.read(cx).state.read(cx).low_since.is_none(),
+                entries.iter().position(|e| e.id == b.id),
+            )
+        });
+        self.list.sort = None;
+        self.list.expand_all = expand_all;
+        for id in self
+            .list
+            .blocks
+            .iter()
+            .map(|b| b.id.clone())
+            .collect::<Vec<_>>()
+        {
+            self.expand(&id, expand_all, cx);
+        }
+        self.list.restore(anchor, cx);
+        if let Some((key, asc)) = sort
+            && let Some(col) = Column::parse(TableId::Fleet, key)
+        {
+            self.sort_by(Sort(col, asc), cx);
+        }
+        cx.notify();
+    }
+}

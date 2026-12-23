@@ -1638,6 +1638,151 @@ fn all_keeps_offline_rows_and_renamed_host_identity(cx: &mut TestAppContext) {
     });
 }
 
+fn selected(rig: &Rig) -> Option<String> {
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.fleet_page.read(cx).selected_host().map(str::to_owned)
+    })
+}
+
+fn fleet_ids(rig: &Rig) -> Vec<Arc<str>> {
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.fleet_page
+            .read(cx)
+            .rows(cx)
+            .iter()
+            .map(|r| r.id.clone())
+            .collect()
+    })
+}
+
+fn fleet_click(rig: &mut Rig, selector: &str) {
+    let at = rig
+        .vcx
+        .debug_bounds(selector)
+        .expect("fleet control")
+        .center();
+    rig.vcx.simulate_click(at, Modifiers::none());
+    rig.draw();
+}
+
+#[gpui_kit::test]
+fn fleet_selection_after_removal(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["first", "last"]);
+    rig.press("ctrl-shift-a");
+    let ids = fleet_ids(&rig);
+    rig.press("down");
+    assert_eq!(selected(&rig).as_deref(), Some(ids[1].as_ref()));
+    for (index, target) in [(0, 2), (1, 0)] {
+        rig.vcx
+            .update(|_, cx| TlSettings::update(cx, |d| d.settings.hosts[index].enabled = false));
+        rig.draw();
+        assert_eq!(selected(&rig).as_deref(), Some(ids[target].as_ref()));
+    }
+}
+
+#[gpui_kit::test]
+fn fleet_sort_once_and_open_by_id(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["first", "second"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    let ids = fleet_ids(&rig);
+    for name in ["first", "second"] {
+        reconnect_fleet(&rig.remotes[name]);
+    }
+    rig.draw();
+    rig.remotes["first"].publish_with(|s| fleet_cpu(s, 30.1));
+    rig.remotes["second"].publish_with(|s| fleet_cpu(s, 30.2));
+    rig.draw();
+    let header = "TlTreeTableHeader-label-shell-fleet-cpu";
+    fleet_click(&mut rig, header);
+    let labels = |r: &Rig| {
+        r.vcx
+            .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).row_labels(cx))
+    };
+    assert!(labels(&rig)[0].contains("second"));
+    rig.press("up");
+    assert_eq!(selected(&rig).as_deref(), Some(ids[1].as_ref()));
+    let row = format!("FleetRow-{}-host", ids[1]);
+    let y = rig.vcx.debug_bounds(&row).unwrap().origin.y;
+    for n in 1..=60 {
+        rig.remotes["first"].publish_with(|s| fleet_cpu(s, n as f32));
+        rig.draw();
+        assert!(labels(&rig)[0].contains("second"));
+        assert_eq!(rig.vcx.debug_bounds(&row).unwrap().origin.y, y);
+        assert_eq!(selected(&rig).as_deref(), Some(ids[1].as_ref()));
+    }
+    fleet_click(&mut rig, header);
+    assert!(labels(&rig)[0].contains("second"));
+    rig.press("up");
+    rig.press("enter");
+    assert_eq!(rig.shown(), 2);
+}
+
+#[gpui_kit::test]
+fn fleet_device_disclosure(cx: &mut TestAppContext) {
+    use tl_model::fleet::{FleetGpu, MemoryKind};
+    let mut rig = boot(cx, &["pair"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    let id = fleet_ids(&rig)[1].clone();
+    reconnect_fleet(&rig.remotes["pair"]);
+    rig.draw();
+    let publish = |rig: &mut Rig, count: u32, order: &[u16]| {
+        rig.remotes["pair"].publish_with(|s| {
+            fleet_cpu(s, 25.);
+            let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+            f.inventory_complete = count as usize == order.len();
+            f.installed_count = Some(count);
+            f.devices = order
+                .iter()
+                .map(|&i| FleetGpu {
+                    key: format!("key{i}").into(),
+                    index: tl_model::ids::DeviceIdx(i),
+                    label: format!("card{i}").into(),
+                    utilization_pct: Some(90. - f32::from(i) * 10.),
+                    memory_kind: MemoryKind::Dedicated,
+                    vram_used_bytes: Some((u64::from(i) + 1) << 30),
+                    vram_total_bytes: Some(8 << 30),
+                })
+                .collect::<Vec<_>>()
+                .into();
+        });
+        rig.draw();
+    };
+    let rows = |r: &Rig| {
+        r.vcx
+            .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).row_labels(cx))
+    };
+    publish(&mut rig, 2, &[0, 1]);
+    rig.press("down");
+    rig.press("right");
+    let pair = rows(&rig);
+    assert_eq!(pair.len(), 4);
+    assert!(
+        pair[2].contains("90%") && pair[2].contains("card0") && pair[2].contains("1.0 GiB used")
+    );
+    assert!(
+        pair[3].contains("80%") && pair[3].contains("card1") && pair[3].contains("2.0 GiB used")
+    );
+    publish(&mut rig, 2, &[1, 0]);
+    assert_eq!(rows(&rig), pair);
+    publish(&mut rig, 1, &[1]);
+    assert_eq!(rows(&rig)[2], pair[3]);
+    rig.press("left");
+    assert_eq!(rows(&rig).len(), 2);
+    publish(&mut rig, 10, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let toggle = format!("FleetDisclosure-{id}");
+    fleet_click(&mut rig, &toggle);
+    let expanded = rows(&rig);
+    assert_eq!(expanded.len(), 10);
+    assert!(expanded[1].contains("+9") && expanded[1].contains("+2 not listed"));
+    assert!(expanded[9].contains("+2 not listed"));
+    fleet_click(&mut rig, &toggle);
+    assert_eq!(rows(&rig).len(), 2);
+    assert_eq!(selected(&rig).as_deref(), Some(id.as_ref()));
+    rig.assert_all(2);
+}
+
 #[gpui_kit::test]
 fn all_six_host_table(cx: &mut TestAppContext) {
     use tl_model::fleet::{FleetDemand, FleetGpu, FleetUnit, FleetUnits, MemoryKind};

@@ -1498,6 +1498,7 @@ impl MainWindow {
             .map(|(hub, demand)| machine_status::status_bar(&hub, &demand, cx));
 
         let mut subs = SmallVec::new();
+        subs.push(cx.observe(&fleet_page, |_: &mut Self, _, cx| cx.notify()));
         subs.push(cx.observe_global::<TlSettings>(|this: &mut Self, cx| {
             let placement = machine_status::placement(cx);
             if placement != this.status_placement {

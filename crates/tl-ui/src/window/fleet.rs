@@ -1,4 +1,5 @@
 //! Cached host rows and a shared header for All machines.
+mod interaction;
 mod queue_status;
 mod values;
 pub use queue_status::Workloads;
@@ -103,6 +104,12 @@ impl TableSort<Column> for Sort {
 }
 
 struct HostRow {
+    page: gpui_kit::WeakEntity<FleetPage>,
+    id: Arc<str>,
+    device: Option<Arc<str>>,
+    selected: bool,
+    expanded: bool,
+    disclosure: bool,
     state: Entity<FleetHostState>,
     name: Arc<str>,
     columns: Rc<ColumnLayout<Column>>,
@@ -118,13 +125,22 @@ struct HostRow {
 
 impl HostRow {
     fn new(
+        page: gpui_kit::WeakEntity<FleetPage>,
+        id: Arc<str>,
+        device: Option<Arc<str>>,
         name: Arc<str>,
         state: Entity<FleetHostState>,
         columns: Rc<ColumnLayout<Column>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut row = Self {
-            values: Values::new(&name, state.read(cx), cx),
+            values: Values::new(&name, device.as_deref(), state.read(cx), cx),
+            disclosure: device.is_none() && !state.read(cx).display().devices.is_empty(),
+            page,
+            id,
+            device,
+            selected: false,
+            expanded: false,
             language: cx.global::<Strings>().strings_version,
             name,
             columns,
@@ -141,8 +157,10 @@ impl HostRow {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let next = Values::new(&self.name, self.state.read(cx), cx);
-        if next != self.values {
+        let next = Values::new(&self.name, self.device.as_deref(), self.state.read(cx), cx);
+        let disclosure = self.device.is_none() && !self.state.read(cx).display().devices.is_empty();
+        if next != self.values || disclosure != self.disclosure {
+            self.disclosure = disclosure;
             self.values = next;
             cx.notify();
         }
@@ -150,6 +168,9 @@ impl HostRow {
     }
 
     fn schedule(&mut self, cx: &mut Context<Self>) {
+        if self.device.is_some() {
+            return;
+        }
         let state = self.state.read(cx);
         if self.values.connecting && animations_on(cx) {
             self.timer = None;
@@ -198,7 +219,7 @@ impl Render for HostRow {
         let language = cx.global::<Strings>().strings_version;
         if self.language != language {
             self.language = language;
-            self.values = Values::new(&self.name, self.state.read(cx), cx);
+            self.values = Values::new(&self.name, self.device.as_deref(), self.state.read(cx), cx);
         }
         #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
         {
@@ -209,14 +230,32 @@ impl Render for HostRow {
         }
         let m = *metrics(cx);
         let theme = current(cx).clone();
+        let entity = cx.entity_id();
+        let page = self.page.clone();
+        let id = self.id.clone();
         let mut row = div()
-            .id(("FleetRow", self.state.entity_id()))
+            .id(("FleetRow", entity))
+            .tl_selector(|| {
+                format!(
+                    "FleetRow-{}-{}",
+                    self.id,
+                    self.device.as_deref().unwrap_or("host")
+                )
+            })
+            .on_click(move |ev, window, cx| {
+                let _ = page.update(cx, |page, cx| {
+                    page.click(&id, false, ev.click_count(), window, cx)
+                });
+            })
             .role(Role::Row)
             .aria_label(self.values.label.clone())
             .size_full()
             .flex()
             .items_center()
             .text_color(theme.text_primary);
+        if self.selected {
+            row = row.bg(theme.row_selected);
+        }
         *row.text_style() = numeric_style(&m, m.text.sm);
         for &col in self.columns.visible_columns().iter() {
             let cell = &self.values.cells[col as usize];
@@ -229,6 +268,35 @@ impl Render for HostRow {
                 .px(m.sp[4])
                 .gap(m.sp[2])
                 .overflow_hidden();
+            if col == Column::Host && self.device.is_some() {
+                element = element.pl(px(24. * m.ui_scale));
+            }
+            if col == Column::Host && self.disclosure {
+                let page = self.page.clone();
+                let id = self.id.clone();
+                element = element.child(
+                    div()
+                        .id("disclose")
+                        .tl_selector(|| format!("FleetDisclosure-{}", self.id))
+                        .role(Role::Button)
+                        .aria_expanded(self.expanded)
+                        .aria_label(self.values.label.clone())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(20. * m.ui_scale))
+                        .h_full()
+                        .cursor_pointer()
+                        .child(if self.expanded { "▾" } else { "▸" })
+                        .on_click(move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let _ = page.update(cx, |page, cx| {
+                                page.click(&id, true, ev.click_count(), window, cx)
+                            });
+                        }),
+                );
+            }
             if col == Column::State && self.values.connecting {
                 element = element.child(
                     div()
@@ -265,7 +333,7 @@ impl Render for HostRow {
                 );
             }
             element = element.child(div().min_w_0().truncate().child(cell.text.clone()));
-            let tip = HoverTooltip::state((col.key(), self.state.entity_id()), window, cx);
+            let tip = HoverTooltip::state((col.key(), entity), window, cx);
             row = row.child(HoverTooltip::attach(
                 &tip,
                 element,
@@ -283,6 +351,7 @@ impl Render for HostRow {
 struct HostBlock {
     id: Arc<str>,
     view: Entity<HostRow>,
+    _inventory: Subscription,
     _group: Option<Arc<str>>,
     member: bool,
     folded: bool,
@@ -292,6 +361,9 @@ struct HostBlock {
 
 #[derive(Default)]
 struct VisibleList {
+    selected: Option<Arc<str>>,
+    scroll: gpui_kit::ScrollHandle,
+    expand_all: bool,
     sort: Option<Sort>,
     blocks: Vec<HostBlock>,
 }
@@ -343,6 +415,7 @@ impl FleetPage {
     }
 
     pub(super) fn sync_rows(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.list.anchor();
         self.list.blocks.retain(|b| {
             self.hosts
                 .read(cx)
@@ -363,18 +436,37 @@ impl FleetPage {
             } else {
                 let state = entry.state.clone();
                 let id = entry.id.clone();
-                let view = cx.new(|cx| HostRow::new(name, state, self.columns.clone(), cx));
+                let page = cx.weak_entity();
+                let host_id = id.clone();
+                let inventory =
+                    cx.observe(&state, move |page, _, cx| page.sync_devices(&host_id, cx));
+                let view = cx.new(|cx| {
+                    HostRow::new(
+                        page,
+                        id.clone(),
+                        None,
+                        name,
+                        state,
+                        self.columns.clone(),
+                        cx,
+                    )
+                });
                 self.list.blocks.push(HostBlock {
-                    id,
+                    id: id.clone(),
                     view,
+                    _inventory: inventory,
                     _group: None,
                     member: true,
                     folded: false,
                     revealed: false,
                     children: Vec::new(),
                 });
+                if self.list.expand_all {
+                    self.expand(&id, true, cx);
+                }
             }
         }
+        self.list.restore(anchor, cx);
         cx.notify();
     }
 
@@ -405,8 +497,12 @@ impl FleetPage {
             .rows()
             .map(|v| v.clone().cached(style.clone()))
             .collect::<Vec<_>>();
+        let weak = page.downgrade();
         div()
             .id("FleetTable")
+            .on_key_down(move |ev, window, cx| {
+                let _ = weak.update(cx, |page, cx| page.key(ev, window, cx));
+            })
             .tl_selector(|| "FleetPage".into())
             .track_focus(&this.focus)
             .size_full()
@@ -425,6 +521,7 @@ impl FleetPage {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&this.list.scroll)
                             .children(rows),
                     ),
             )
@@ -468,7 +565,7 @@ impl Render for FleetPage {
             theme: &theme,
             hairline: UiMetrics::hairline(window),
             state: &state,
-            listener: Rc::new(|_, _, _| {}),
+            listener: self.header_listener(cx),
         }
         .render(None, window, cx)
     }

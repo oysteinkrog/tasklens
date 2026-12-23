@@ -157,7 +157,7 @@ fn gib(n: u64) -> String {
     format!("{}.{}", n / 10, n % 10)
 }
 
-fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
+fn devices(d: &FleetDisplay, device: Option<&str>, cx: &App) -> [Cell; 2] {
     if d.complete && d.installed == Some(0) {
         return [Cell::new("–", None), Cell::new("–", None)];
     }
@@ -167,10 +167,18 @@ fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
             .iter()
             .find(|g| Some(&g.device.key) == key.as_ref())
     };
-    let busy = winner(&d.busiest);
+    let single = d
+        .devices
+        .iter()
+        .find(|g| Some(g.device.key.as_ref()) == device);
+    let busy = single.or_else(|| winner(&d.busiest));
     let load = busy.and_then(|g| g.load);
     let mut gpu = load.map_or_else(|| unknown.to_string(), |n| format!("{n}%"));
-    for card in &d.devices {
+    for card in d
+        .devices
+        .iter()
+        .filter(|g| device.is_none_or(|k| k == g.device.key.as_ref()))
+    {
         if tl_model::devices::gpu_access_error(&card.device.key).is_some() {
             if gpu == unknown.as_ref() {
                 gpu.clear();
@@ -184,12 +192,16 @@ fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
             ));
         }
     }
-    if let Some(n) = d.installed
+    if device.is_none()
+        && let Some(n) = d.installed
         && n > 1
     {
         gpu.push_str(&format!(" +{}", n - 1));
     }
-    if !d.complete && (d.installed.is_some() || !d.devices.is_empty() || d.tone != Tone::Legacy) {
+    if single.is_none_or(|g| Some(g) == d.devices.last())
+        && !d.complete
+        && (d.installed.is_some() || !d.devices.is_empty() || d.tone != Tone::Legacy)
+    {
         let missing = d
             .installed
             .unwrap_or_default()
@@ -201,10 +213,12 @@ fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
         };
         gpu.push_str(&format!(" · {note}"));
     }
-    if let Some(g) = busy {
+    if let Some(g) = busy
+        && tl_model::devices::gpu_access_error(&g.device.key).is_none()
+    {
         gpu.push_str(&format!(" · {} {}", g.device.index.0, g.device.label));
     }
-    let vram = if let Some(g) = winner(&d.fullest)
+    let vram = if let Some(g) = single.or_else(|| winner(&d.fullest))
         && let (Some(p), Some([used, total, free])) = (g.vram_pct, g.amounts)
     {
         let label = format!("{} {}", g.device.index.0, g.device.label);
@@ -224,12 +238,16 @@ fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
             ],
         );
         cell
-    } else if d.complete
-        && !d.devices.is_empty()
-        && d.devices
-            .iter()
-            .all(|g| g.device.memory_kind == MemoryKind::Shared)
-    {
+    } else if single.map_or_else(
+        || {
+            d.complete
+                && !d.devices.is_empty()
+                && d.devices
+                    .iter()
+                    .all(|g| g.device.memory_kind == MemoryKind::Shared)
+        },
+        |g| g.device.memory_kind == MemoryKind::Shared,
+    ) {
         Cell::new(tr(cx, "fleet-shared"), None)
     } else {
         Cell::new(unknown, None)
@@ -238,7 +256,7 @@ fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
 }
 
 impl Values {
-    pub fn new(name: &str, state: &FleetHostState, cx: &App) -> Self {
+    pub fn new(name: &str, device: Option<&str>, state: &FleetHostState, cx: &App) -> Self {
         let d = state.display();
         let unknown = tr(cx, "fleet-unknown");
         let percent = |p: Option<u8>| p.map_or_else(|| unknown.to_string(), |n| format!("{n}%"));
@@ -254,7 +272,7 @@ impl Values {
         } else {
             d.elapsed_secs
         };
-        let [gpu, vram] = devices(d, cx);
+        let [gpu, vram] = devices(d, device, cx);
         let ram = tr_args(
             cx,
             "fleet-ram-values",
@@ -278,7 +296,19 @@ impl Values {
             vram,
             Cell::new(units, None),
         ];
-        if d.tone == Tone::Incompatible {
+        if let Some(key) = device {
+            for i in [1, 2, 3, 6] {
+                cells[i] = Cell::new("", None);
+            }
+            cells[0] = Cell::new(
+                d.devices
+                    .iter()
+                    .find(|g| g.device.key.as_ref() == key)
+                    .map(|g| g.device.label.to_string())
+                    .unwrap_or_default(),
+                None,
+            );
+        } else if d.tone == Tone::Incompatible {
             for cell in &mut cells[2..] {
                 *cell = Cell::new("", None);
             }
@@ -298,7 +328,7 @@ impl Values {
             label: labels.join(", ").into(),
             cells,
             dim: d.link != HostLinkStatus::Connected,
-            connecting: d.tone == Tone::Connecting,
+            connecting: device.is_none() && d.tone == Tone::Connecting,
         }
     }
 }
