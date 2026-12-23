@@ -11,6 +11,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::DeviceIdx;
 
+/// A denied probe has no UUID. Both the catalog and fleet v1 carry this
+/// PCI key as an opaque string, so older peers can still show the name.
+const RESTRICTED_GPU: &str = "gpu:nvidia-restricted:";
+
+pub fn restricted_gpu_key(slot: &str) -> Arc<str> {
+    format!("{RESTRICTED_GPU}{slot}").into()
+}
+
+pub fn gpu_access_error(key: &str) -> Option<crate::gpu_proto::InitFailure> {
+    key.starts_with(RESTRICTED_GPU)
+        .then_some(crate::gpu_proto::InitFailure::NoPermission)
+}
+
 /// What makes a device the same device across disappear and return (ADR-003).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeviceIdentity {
@@ -20,7 +33,7 @@ pub enum DeviceIdentity {
         id: u16,
     },
     Memory,
-    /// NVML UUID, or the DRM PCI slot for non-NVIDIA cards.
+    /// NVML UUID, or the PCI slot with a zero UUID when NVML cannot supply one.
     Gpu {
         uuid: [u8; 16],
         pci_bus_id: Arc<str>,

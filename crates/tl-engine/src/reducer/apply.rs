@@ -601,6 +601,9 @@ impl Reducer {
             }
             SourceUpdate::GpuInfo(info) => {
                 let owner = gpu_update_owner(info.devices.iter().map(|d| &d.identity));
+                if owner == SourceId::GpuNvidia {
+                    self.devices.clear_restricted_gpus();
+                }
                 self.apply_state
                     .gpu_caps
                     .retain(|uuid, _| uuid_owner(uuid) != owner);

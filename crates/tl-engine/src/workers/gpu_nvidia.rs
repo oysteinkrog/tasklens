@@ -39,7 +39,7 @@ use asupersync::{Cx, Outcome};
 use tl_collect::SysRoot;
 use tl_collect::gpu_drm::{discover_cards, read_pcie_link, same_pci_slot};
 use tl_model::demand::Demand;
-use tl_model::devices::DeviceIdentity;
+use tl_model::devices::{DeviceIdentity, restricted_gpu_key};
 use tl_model::gpu_proto::{
     ApiVersions, GpuDeviceInfo, GpuDeviceSample, GpuProcessSample, InitFailure, Reading,
 };
@@ -56,7 +56,8 @@ use crate::gpu::{API_VERSIONS_DEADLINE, NOT_INSTALLED, ProbeError, VERSION_MISMA
 use crate::source::{WorkerCommand, WorkerIo};
 use crate::supervise::WorkerFactory;
 use crate::update::{
-    EngineMsg, GpuInfoUpdate, GpuSample, GpuStaticInfo, SourceUpdate, WorkerError,
+    DeviceDesc, DeviceKinds, DeviceList, EngineMsg, GpuInfoUpdate, GpuSample, GpuStaticInfo,
+    SourceUpdate, WorkerError,
 };
 use crate::workers::WorkerSpec;
 use crate::workers::gpu_drm::HistoryRows;
@@ -197,7 +198,31 @@ pub async fn run(
     locate: fn() -> Option<PathBuf>,
 ) -> Outcome<(), WorkerError> {
     let root = cfg.sys_root.clone();
-    run_with::<ProbeClient>(cx, io, locate, root, &ONCE_PER_PROCESS).await
+    run_with::<ProbeClient>(cx, io, locate, root.clone(), root, &ONCE_PER_PROCESS).await
+}
+
+fn restricted_devices(root: &SysRoot) -> DeviceList {
+    let cards = discover_cards(&root.sys);
+    let mut props = tl_collect::parse::udev::UdevProps::default();
+    let entries = tl_collect::gpu_drm::nvidia_slots(&root.sys, &cards)
+        .into_iter()
+        .map(|(slot, id)| DeviceDesc {
+            display_name: super::gpu_drm::display_name(root, &slot, id, "NVIDIA", &mut props),
+            persistent_key: restricted_gpu_key(&slot),
+            identity: DeviceIdentity::Gpu {
+                uuid: [0; 16],
+                pci_bus_id: slot.into(),
+            },
+            parent: None,
+            net_kind: None,
+            hot_c: None,
+        })
+        .collect();
+    DeviceList {
+        t_ns: now_boot_ns(),
+        kinds: DeviceKinds::NVIDIA,
+        entries,
+    }
 }
 
 /// The worker body over any [`ProbeLink`]. `locate` is called once. `--api-versions` runs only
@@ -207,6 +232,7 @@ pub async fn run_with<L: ProbeLink>(
     io: WorkerIo,
     locate: impl FnOnce() -> Option<PathBuf>,
     starter: L::Starter,
+    root: SysRoot,
     api_once: &'static AtomicBool,
 ) -> Outcome<(), WorkerError> {
     let Some(probe) = locate() else {
@@ -226,12 +252,19 @@ pub async fn run_with<L: ProbeLink>(
         Ok((link, HelloOutcome::Ready(info))) => (link, info),
         Ok((link, HelloOutcome::InitFailed { kind, message })) => {
             tracing::debug!(?kind, "GPU probe init failed");
-            if let Err(stop) = blocking(&cx, "gpu_nvidia.shutdown", move |cancel| {
+            let fallback = blocking(&cx, "gpu_nvidia.shutdown", move |cancel| {
                 stop_link(link, cancel());
+                (kind == InitFailure::NoPermission && !cancel()).then(|| restricted_devices(&root))
             })
-            .await
-            {
-                return stop;
+            .await;
+            match fallback {
+                Err(stop) => return stop,
+                Ok(Some(list)) => {
+                    if let Some(stop) = send(&cx, &io, SourceUpdate::Devices(list)).await {
+                        return stop;
+                    }
+                }
+                Ok(None) => {}
             }
             return match kind {
                 InitFailure::LibraryNotFound | InitFailure::DriverNotLoaded => {
@@ -1361,7 +1394,15 @@ mod tests {
         rt.handle()
             .try_spawn_with_cx(move |cx| async move {
                 let locate = || Some(PathBuf::from("/fake/tl-gpu-probe"));
-                let outcome = run_with::<SlowLink>(cx, io, locate, starter, fresh_once()).await;
+                let outcome = run_with::<SlowLink>(
+                    cx,
+                    io,
+                    locate,
+                    starter,
+                    SysRoot::at(Path::new("/fake")),
+                    fresh_once(),
+                )
+                .await;
                 *sink.lock().expect("slot lock") = Some(outcome);
             })
             .expect("worker spawns");
@@ -1459,7 +1500,18 @@ mod tests {
                 .state
                 .create_task(root, Budget::INFINITE, async move {
                     let cx = Cx::current().expect("task has a Cx");
-                    let outcome = run_with::<FakeLink>(cx, io, locate, fake, api_once).await;
+                    let outcome = run_with::<FakeLink>(
+                        cx,
+                        io,
+                        locate,
+                        fake,
+                        SysRoot::at(
+                            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("../tl-collect/tests/fixtures/drm-basic"),
+                        ),
+                        api_once,
+                    )
+                    .await;
                     *sink.lock().expect("slot lock") = Some(outcome);
                 })
                 .expect("task is created");
@@ -1587,7 +1639,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_init_failed_no_permission_is_err() {
+    fn worker_init_failed_no_permission_reports_card_before_backoff() {
         let mut rig = Rig::start(
             true,
             Hello::InitFailed(InitFailure::NoPermission),
@@ -1601,7 +1653,26 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(rig.calls.shutdowns.load(Ordering::SeqCst), 1);
-        assert!(rig.drain().is_empty());
+        let updates = rig.drain();
+        let [SourceUpdate::Devices(list)] = updates.as_slice() else {
+            panic!("{updates:?}")
+        };
+        assert_eq!(list.entries.len(), 1);
+        let card = &list.entries[0];
+        assert_eq!(&*card.display_name, "NVIDIA GPU 2684");
+        assert_eq!(
+            tl_model::devices::gpu_access_error(&card.persistent_key),
+            Some(InitFailure::NoPermission)
+        );
+        assert!(rig.calls.samples().is_empty());
+    }
+
+    #[test]
+    fn permission_denial_without_nvidia_adds_no_card() {
+        let root = SysRoot::at(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures/drm-intel"),
+        );
+        assert!(restricted_devices(&root).entries.is_empty());
     }
 
     #[test]

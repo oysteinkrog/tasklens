@@ -122,6 +122,7 @@ pub struct CardWords {
     pub commit_tip: SharedString,
     pub unknown_processor: SharedString,
     pub unknown_gpu: SharedString,
+    pub gpu_restricted: SharedString,
     /// PERF-054 state words.
     pub disconnected: SharedString,
     pub testing: SharedString,
@@ -172,6 +173,7 @@ impl CardWords {
             commit_tip: t("perf-card-commit-tooltip"),
             unknown_processor: t("perf-unknown-processor"),
             unknown_gpu: t("perf-unknown-gpu"),
+            gpu_restricted: t("perf-gpu-restricted"),
             disconnected: t("perf-net-state-disconnected"),
             testing: t("perf-net-state-testing"),
             dormant: t("perf-net-state-dormant"),
@@ -562,6 +564,11 @@ fn write_line2(
                     );
                 });
             });
+        }
+        DeviceKind::Gpu
+            if tl_model::devices::gpu_access_error(&input.entry.persistent_key).is_some() =>
+        {
+            out.push_str(&w.gpu_restricted);
         }
         DeviceKind::Gpu => {
             let temp = sys
@@ -2733,6 +2740,28 @@ mod tests {
         assert_eq!(strs(&l), ("Aggregate storage", "2 disks", "Multiple"));
         let l = lines(&input(DeviceKind::AggregateGpu, &agg, &s));
         assert_eq!(l.line2, "Multiple");
+    }
+
+    #[test]
+    fn restricted_gpu_has_a_name_and_reason_without_usage() {
+        let mut gpu = gpu_entry(9, "NVIDIA GeForce RTX 4060");
+        gpu.persistent_key = tl_model::devices::restricted_gpu_key("0000:01:00.0");
+        let s = Snapshot::empty(BootId(1), 1);
+        let l = lines(&input(DeviceKind::Gpu, &gpu, &s));
+        assert_eq!(
+            strs(&l),
+            (
+                "GPU 0",
+                "NVIDIA GeForce RTX 4060",
+                "no permission to read usage"
+            )
+        );
+        let header =
+            super::super::page::header_text(&Default::default(), DeviceKind::Gpu, 0, &gpu, &s);
+        assert_eq!(
+            header.1.as_ref(),
+            "NVIDIA GeForce RTX 4060 · no permission to read usage"
+        );
     }
 
     #[test]

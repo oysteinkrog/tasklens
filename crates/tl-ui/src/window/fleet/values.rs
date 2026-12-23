@@ -164,6 +164,20 @@ fn devices(d: &FleetDisplay, cx: &App) -> [Cell; 2] {
     let busy = winner(&d.busiest);
     let load = busy.and_then(|g| g.load);
     let mut gpu = load.map_or_else(|| unknown.to_string(), |n| format!("{n}%"));
+    for card in &d.devices {
+        if tl_model::devices::gpu_access_error(&card.device.key).is_some() {
+            if gpu == unknown.as_ref() {
+                gpu.clear();
+            } else {
+                gpu.push_str(" · ");
+            }
+            gpu.push_str(&format!(
+                "{} · {}",
+                card.device.label,
+                tr(cx, "perf-gpu-restricted")
+            ));
+        }
+    }
     if let Some(n) = d.installed
         && n > 1
     {

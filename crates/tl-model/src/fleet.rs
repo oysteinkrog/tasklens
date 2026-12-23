@@ -275,6 +275,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restricted_gpu_round_trips_with_a_fleet_v1_peer() {
+        use crate::devices::{gpu_access_error, restricted_gpu_key};
+        use crate::gpu_proto::InitFailure;
+        use crate::remote_proto::{HEADER_LEN, decode_payload, encode_message};
+        // Freeze the original v1 field order independently of FleetGpu.
+        type OldGpu = (
+            String,
+            u16,
+            String,
+            Option<f32>,
+            MemoryKind,
+            Option<u64>,
+            Option<u64>,
+        );
+        let gpu = FleetGpu {
+            key: restricted_gpu_key("0000:01:00.0"),
+            index: DeviceIdx(4),
+            label: "NVIDIA GPU 2882".into(),
+            utilization_pct: None,
+            memory_kind: MemoryKind::Unknown,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+        };
+        let mut frame = Vec::new();
+        encode_message(&gpu, &mut frame).unwrap();
+        let mut old: OldGpu = decode_payload(&frame[HEADER_LEN..]).unwrap();
+        assert_eq!(old.2, "NVIDIA GPU 2882");
+        assert_eq!((old.3, old.5, old.6), (None, None, None));
+        assert_eq!(gpu_access_error(&old.0), Some(InitFailure::NoPermission));
+        old.0 = "gpu:0000:01:00.0".into();
+        old.3 = Some(0.);
+        frame.clear();
+        encode_message(&old, &mut frame).unwrap();
+        let current: FleetGpu = decode_payload(&frame[HEADER_LEN..]).unwrap();
+        assert_eq!(gpu_access_error(&current.key), None);
+        assert_eq!(current.utilization_pct, Some(0.));
+    }
+
+    #[test]
     fn demand_limits() {
         let mut d = FleetDemand::default();
         assert!(d.is_valid());

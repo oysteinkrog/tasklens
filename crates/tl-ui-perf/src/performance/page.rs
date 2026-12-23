@@ -166,6 +166,7 @@ pub struct PageWords {
     pub adapters_count: Template,
     pub unknown_processor: SharedString,
     pub unknown_gpu: SharedString,
+    pub gpu_restricted: SharedString,
     pub unknown_adapter: SharedString,
     pub details: SharedString,
     /// The header's range switch.
@@ -241,6 +242,7 @@ impl PageWords {
             adapters_count: template("perf-header-adapters-count", &["k"]),
             unknown_processor: t("perf-unknown-processor"),
             unknown_gpu: t("perf-unknown-gpu"),
+            gpu_restricted: t("perf-gpu-restricted"),
             unknown_adapter: t("perf-unknown-adapter"),
             details: t("perf-details-heading"),
             range: SwitchWords::build(&t),
@@ -296,7 +298,12 @@ pub fn header_text(
         DeviceKind::Gpu => {
             let name =
                 shown(&entry.display_name, Validity::Valid).unwrap_or(w.unknown_gpu.as_ref());
-            (w.gpu.clone(), name.to_owned().into())
+            let label = if tl_model::devices::gpu_access_error(&entry.persistent_key).is_some() {
+                format!("{name} · {}", w.gpu_restricted)
+            } else {
+                name.to_owned()
+            };
+            (w.gpu.clone(), label.into())
         }
         DeviceKind::Disk => {
             let kernel = match &entry.identity {

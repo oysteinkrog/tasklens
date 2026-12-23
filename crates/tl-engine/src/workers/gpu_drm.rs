@@ -443,9 +443,14 @@ impl GpuDrmSource {
     fn enumerate(&mut self, t_ns: u64) {
         let (found, complete) = scan_cards(&self.root.sys);
         if self.fleet.get() {
-            self.pending_extra.push_back(SourceUpdate::GpuInventory(
-                complete.then_some(found.len() as u32),
-            ));
+            self.pending_extra
+                .push_back(SourceUpdate::GpuInventory(complete.then(|| {
+                    let other = found
+                        .iter()
+                        .filter(|c| c.vendor != tl_collect::gpu_drm::VENDOR_NVIDIA)
+                        .count();
+                    (other + tl_collect::gpu_drm::nvidia_slots(&self.root.sys, &found).len()) as u32
+                })));
         }
         let (cards, state): (Vec<DrmCard>, Vec<CardState>) = found
             .into_iter()
@@ -478,7 +483,13 @@ impl GpuDrmSource {
                 state,
                 read_pcie_link(&self.root.sys, card),
             ));
-            let name = display_name(&self.root, card, vendor, &mut props);
+            let name = display_name(
+                &self.root,
+                &card.pci_slot,
+                card.device_id,
+                vendor,
+                &mut props,
+            );
             let key: Arc<str> = Arc::from(format!("gpu:{}", card.pci_slot));
             entries.push(DeviceDesc {
                 identity: identity(card),
@@ -975,8 +986,14 @@ fn opt<T: Copy + Default>(v: Option<T>) -> Metric<T> {
 }
 
 /// `ID_MODEL_FROM_DATABASE` of the card's PCI udev entry, else "<vendor> GPU <device id>".
-fn display_name(root: &SysRoot, card: &DrmCard, vendor: &str, props: &mut UdevProps) -> Arc<str> {
-    let path = root.run_path(&format!("udev/data/{}", pci_entry(&card.pci_slot)));
+pub(super) fn display_name(
+    root: &SysRoot,
+    slot: &str,
+    device_id: u16,
+    vendor: &str,
+    props: &mut UdevProps,
+) -> Arc<str> {
+    let path = root.run_path(&format!("udev/data/{}", pci_entry(slot)));
     let mut clean = String::new();
     if read_udev_props(&path, &GPU_UDEV_KEYS, props).is_ok()
         && let Some(model) = props.get("ID_MODEL_FROM_DATABASE")
@@ -984,7 +1001,7 @@ fn display_name(root: &SysRoot, card: &DrmCard, vendor: &str, props: &mut UdevPr
         sanitize_text(model.as_bytes(), NAME_MAX, &mut clean);
     }
     if clean.is_empty() {
-        return Arc::from(format!("{vendor} GPU {:04x}", card.device_id));
+        return Arc::from(format!("{vendor} GPU {device_id:04x}"));
     }
     Arc::from(clean)
 }

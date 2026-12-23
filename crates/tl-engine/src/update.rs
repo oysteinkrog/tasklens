@@ -273,6 +273,8 @@ bitflags::bitflags! {
         const FANS = 16;
         const GPUS = 32;
         const BATTERIES = 64;
+        /// Complete PCI inventory after NVML denied access.
+        const NVIDIA = 128;
     }
 }
 

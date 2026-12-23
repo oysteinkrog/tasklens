@@ -121,6 +121,7 @@ Check each entry in light and dark themes on a private display.
 - **Anatomy**: Show device label, percent and used / total GiB inline. Show the label and used, total and free GiB in the tooltip. Capacity also shows free GiB inline.
 - **States**: Shared memory and missing or zero totals give no dedicated percentage. Show unknown for missing dedicated readings. Never count shared RAM as free VRAM.
 - **Interaction**: Hover for the full breakdown. Include free space in the accessible name.
+- **Access denied**: Show the card name and “no permission to read usage” in the GPU cell. Exclude its absent readings from both winners.
 - **Data binding**: Use the highest valid dedicated used / total ratio. Free bytes equal total minus used on that device. Pick the busiest GPU independently by highest valid utilization. Break either tie by lowest stable key.
 - **Build**: Use `tl_model::fleet::multigpu` for both winners and labels. Keep the engine index as display ordinal across reorder and dropouts.
 - **Tests**: With GPU 0 busiest and GPU 1 fullest, check that all VRAM amounts refer to GPU 1. Check equal ratios, shared memory and a zero total.

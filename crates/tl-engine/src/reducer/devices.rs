@@ -190,7 +190,7 @@ impl Catalog {
         }
         let mut removed = false;
         for (entry, &seen) in self.entries.iter_mut().zip(&seen) {
-            if seen || !entry.present || !covered(list.kinds, &entry.identity) {
+            if seen || !entry.present || !covered(list.kinds, entry) {
                 continue;
             }
             entry.present = false;
@@ -201,6 +201,21 @@ impl Catalog {
             self.touch();
         }
         Ok(changes)
+    }
+
+    /// A successful NVML handshake replaces PCI placeholders with UUID devices.
+    pub(super) fn clear_restricted_gpus(&mut self) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.present && tl_model::devices::gpu_access_error(&entry.persistent_key).is_some()
+            {
+                entry.present = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.touch();
+        }
     }
 
     /// Syncs the `CpuLogical` devices with `online`; offline CPUs become present=false.
@@ -299,12 +314,18 @@ impl Catalog {
 }
 
 /// Whether a list for `kinds` is complete for this identity.
-fn covered(kinds: DeviceKinds, identity: &DeviceIdentity) -> bool {
-    let kind = match identity {
+fn covered(kinds: DeviceKinds, entry: &DeviceEntry) -> bool {
+    let kind = match &entry.identity {
         DeviceIdentity::Disk { .. } => DeviceKinds::DISKS,
         DeviceIdentity::Net { .. } => DeviceKinds::NETS,
         DeviceIdentity::Sensor { .. } => DeviceKinds::SENSORS,
         DeviceIdentity::Fan { .. } => DeviceKinds::FANS,
+        DeviceIdentity::Gpu { uuid, .. }
+            if tl_model::devices::gpu_access_error(&entry.persistent_key).is_some()
+                || (*uuid != [0; 16] && kinds.contains(DeviceKinds::NVIDIA)) =>
+        {
+            DeviceKinds::NVIDIA
+        }
         DeviceIdentity::Gpu { .. } => DeviceKinds::GPUS,
         DeviceIdentity::Battery { .. } => DeviceKinds::BATTERIES,
         DeviceIdentity::CpuLogical { .. } => DeviceKinds::CPUS,

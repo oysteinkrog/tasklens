@@ -67,6 +67,31 @@ pub fn scan_cards(sys: &Path) -> (Vec<DrmCard>, bool) {
     (cards, complete)
 }
 
+/// NVIDIA display controllers by PCI slot. A locked card may have no DRM node.
+/// Skip other functions on the same board, including HDMI audio.
+pub fn nvidia_slots(sys: &Path, cards: &[DrmCard]) -> std::collections::BTreeMap<String, u16> {
+    let mut slots: std::collections::BTreeMap<_, _> = cards
+        .iter()
+        .filter(|card| card.vendor == VENDOR_NVIDIA)
+        .map(|card| (card.pci_slot.to_ascii_lowercase(), card.device_id))
+        .collect();
+    if let Ok(entries) = fs::read_dir(sys.join("bus/pci/devices")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if read_hex_u16(&path.join("vendor")) == Some(VENDOR_NVIDIA)
+                && let Some(class) = read_trimmed(&path.join("class"))
+                && class.starts_with("0x03")
+                && class.len() == 8
+                && let Some(id) = read_hex_u16(&path.join("device"))
+                && let Some(slot) = entry.file_name().to_str()
+            {
+                slots.insert(slot.to_ascii_lowercase(), id);
+            }
+        }
+    }
+    slots
+}
+
 /// `card` followed by decimal digits only, so connectors like `card1-DP-2` give `None`.
 fn card_number(name: &str) -> Option<u32> {
     let digits = name.strip_prefix("card")?;
@@ -192,6 +217,28 @@ mod tests {
 
     fn fixture_sys() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drm-basic/sys")
+    }
+
+    #[test]
+    fn nvidia_slots_include_pci_only_cards_once_and_skip_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let sys = root.path();
+        assert!(nvidia_slots(sys, &[]).is_empty());
+        for (slot, class) in [
+            ("0000:2D:00.0", "0x030000"),
+            ("0000:01:00.0", "0x030200"),
+            ("0000:01:00.1", "0x040300"),
+        ] {
+            let path = sys.join("bus/pci/devices").join(slot);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("vendor"), "0x10de").unwrap();
+            fs::write(path.join("class"), class).unwrap();
+            fs::write(path.join("device"), "0x2882").unwrap();
+        }
+        let slots = nvidia_slots(sys, &discover_cards(&fixture_sys()));
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots["0000:01:00.0"], 0x2882);
+        assert!(slots.contains_key("0000:2d:00.0"));
     }
 
     #[test]

@@ -306,6 +306,7 @@ perf-card-commit = Commit {$pct} of limit
 perf-card-commit-tooltip = Memory the system has promised to programs, as a share of the commit limit. It can pass 100% because Linux allows overcommit.
 perf-unknown-processor = Unknown processor
 perf-unknown-gpu = Unknown GPU
+perf-gpu-restricted = no permission to read usage
 perf-unknown-adapter = Unknown adapter
 perf-net-state-connected = Connected
 perf-net-state-disconnected = Disconnected
