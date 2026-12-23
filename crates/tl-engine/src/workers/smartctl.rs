@@ -717,7 +717,9 @@ exit 8
         let dir = scratch();
         let sbin = dir.path().join("usr/sbin");
         fs::create_dir_all(&sbin).expect("create usr/sbin");
-        let echo = ["/usr/bin/echo", "/bin/echo"]
+        // Ubuntu 26.04's `echo` is from the Rust coreutils and refuses to run under another
+        // name. Its GNU version is installed as `gnuecho`.
+        let echo = ["/usr/bin/gnuecho", "/usr/bin/echo", "/bin/echo"]
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .expect("echo installed");
