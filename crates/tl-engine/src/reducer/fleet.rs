@@ -205,6 +205,67 @@ mod tests {
     use tl_model::ids::DeviceIdx;
 
     #[test]
+    fn restricted_gpu_in_fleet_disappears_only_after_confirmed_removal() {
+        use crate::reducer::devices::Catalog;
+        use crate::update::SourceUpdate;
+        use crate::workers::gpu_nvidia::failed_inventory;
+        use tl_collect::SysRoot;
+        use tl_model::devices::gpu_access_error;
+        use tl_model::gpu_proto::InitFailure;
+
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures");
+        let present = SysRoot::at(&fixtures.join("drm-basic"));
+        let removed = SysRoot::at(&fixtures.join("drm-intel"));
+        let unknown = tempfile::tempdir().unwrap();
+        let unreadable = SysRoot::at(unknown.path());
+        let Some(SourceUpdate::Devices(list)) =
+            failed_inventory(&present, Some(InitFailure::NoPermission))
+        else {
+            panic!("expected the restricted device list");
+        };
+        for failure in [
+            InitFailure::DriverNotLoaded,
+            InitFailure::LibraryNotFound,
+            InitFailure::Other,
+        ] {
+            let mut catalog = Catalog::new();
+            catalog.apply_list(&list).unwrap();
+            let mut s = Snapshot::empty(BootId(1), 1);
+            s.devices = catalog.publish().unwrap();
+            let host = host_identity(s.boot_id);
+            let fleet = sample(&s, Some(1), &host);
+            assert!(fleet.inventory_complete);
+            let [card] = fleet.devices.as_ref() else {
+                panic!("expected exactly one card")
+            };
+            assert_eq!(card.label.as_ref(), "NVIDIA GPU 2684");
+            assert_eq!(gpu_access_error(&card.key), Some(InitFailure::NoPermission));
+            assert_eq!(
+                (
+                    card.utilization_pct,
+                    card.vram_used_bytes,
+                    card.vram_total_bytes
+                ),
+                (None, None, None)
+            );
+
+            assert!(failed_inventory(&unreadable, Some(failure)).is_none());
+            let retry = |root| {
+                let Some(SourceUpdate::NvidiaSlots(slots)) = failed_inventory(root, Some(failure))
+                else {
+                    panic!("expected a slot check after {failure:?}");
+                };
+                slots
+            };
+            assert!(!catalog.retain_restricted_gpus(&retry(&present)));
+            assert!(catalog.retain_restricted_gpus(&retry(&removed)));
+            s.devices = catalog.publish().unwrap();
+            assert!(sample(&s, Some(0), &host).devices.is_empty());
+        }
+    }
+
+    #[test]
     fn history_setting_does_not_change_fleet_maxima_or_shorten_warmup() {
         use tl_model::{demand::Demand, fleet::FleetDemand, settings::EngineSettings};
         let mut s = Snapshot::empty(BootId(1), 1);

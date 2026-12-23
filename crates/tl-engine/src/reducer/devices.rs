@@ -203,11 +203,14 @@ impl Catalog {
         Ok(changes)
     }
 
-    /// A successful NVML handshake replaces PCI placeholders with UUID devices.
-    pub(super) fn clear_restricted_gpus(&mut self) {
+    /// A successful NVML handshake passes an empty list to retire all PCI placeholders.
+    pub(crate) fn retain_restricted_gpus(&mut self, slots: &[String]) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
-            if entry.present && tl_model::devices::gpu_access_error(&entry.persistent_key).is_some()
+            if entry.present
+                && tl_model::devices::gpu_access_error(&entry.persistent_key).is_some()
+                && let DeviceIdentity::Gpu { pci_bus_id, .. } = &entry.identity
+                && !slots.iter().any(|slot| slot == pci_bus_id.as_ref())
             {
                 entry.present = false;
                 changed = true;
@@ -216,6 +219,7 @@ impl Catalog {
         if changed {
             self.touch();
         }
+        changed
     }
 
     /// Syncs the `CpuLogical` devices with `online`; offline CPUs become present=false.
@@ -408,7 +412,7 @@ mod tests {
         c.apply_list(&denied).unwrap();
         c.apply_list(&list(DeviceKinds::GPUS, vec![])).unwrap();
         assert!(entry(&c, &locked).present);
-        c.clear_restricted_gpus();
+        c.retain_restricted_gpus(&[]);
         c.ensure(&live, "NVIDIA", None, "gpu:GPU-1", None, None)
             .unwrap();
         assert!(!entry(&c, &locked).present);

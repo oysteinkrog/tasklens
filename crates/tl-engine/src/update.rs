@@ -124,6 +124,8 @@ pub enum SourceUpdate {
     Gpu(GpuSample),
     /// Number of cards across all vendors, or unknown after an incomplete scan.
     GpuInventory(Option<u32>),
+    /// A failed probe can retire missing PCI entries but cannot infer a new denial.
+    NvidiaSlots(Vec<String>),
     /// Static per-device GPU info.
     GpuInfo(GpuInfoUpdate),
     /// E13, once at start.
@@ -503,6 +505,7 @@ pub fn source_of(update: &SourceUpdate) -> Option<SourceId> {
         SourceUpdate::Sensors(_) => Some(SourceId::Sensors),
         SourceUpdate::Devices(list) => devices_source(list.kinds),
         SourceUpdate::GpuInventory(_) => Some(SourceId::GpuDrm),
+        SourceUpdate::NvidiaSlots(_) => None,
         SourceUpdate::Gpu(sample) => gpu_source(sample.devices.iter().map(|(id, _)| id)),
         SourceUpdate::GpuInfo(info) => gpu_source(info.devices.iter().map(|d| &d.identity)),
         // The one-shot API versions probe is not a supervised source.
@@ -734,6 +737,7 @@ mod tests {
             (devices(DeviceKinds::empty()), None),
             (gpu_info([7; 16]), Some(SourceId::GpuNvidia)),
             (SourceUpdate::GpuInventory(None), Some(SourceId::GpuDrm)),
+            (SourceUpdate::NvidiaSlots(Vec::new()), None),
             (gpu_info([0; 16]), Some(SourceId::GpuDrm)),
             (
                 SourceUpdate::Gpu(GpuSample {
@@ -857,6 +861,7 @@ mod tests {
                 | SourceUpdate::Sensors(_)
                 | SourceUpdate::Devices(_)
                 | SourceUpdate::GpuInventory(_)
+                | SourceUpdate::NvidiaSlots(_)
                 | SourceUpdate::Gpu(_)
                 | SourceUpdate::GpuInfo(_)
                 | SourceUpdate::GpuApiVersions(_)

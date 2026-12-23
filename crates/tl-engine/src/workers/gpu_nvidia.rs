@@ -201,10 +201,16 @@ pub async fn run(
     run_with::<ProbeClient>(cx, io, locate, root.clone(), root, &ONCE_PER_PROCESS).await
 }
 
-fn restricted_devices(root: &SysRoot) -> DeviceList {
-    let cards = discover_cards(&root.sys);
+pub(crate) fn failed_inventory(
+    root: &SysRoot,
+    failure: Option<InitFailure>,
+) -> Option<SourceUpdate> {
+    let (slots, complete) = tl_collect::gpu_drm::nvidia_inventory(&root.sys);
+    if failure != Some(InitFailure::NoPermission) {
+        return complete.then(|| SourceUpdate::NvidiaSlots(slots.into_keys().collect()));
+    }
     let mut props = tl_collect::parse::udev::UdevProps::default();
-    let entries = tl_collect::gpu_drm::nvidia_slots(&root.sys, &cards)
+    let entries = slots
         .into_iter()
         .map(|(slot, id)| DeviceDesc {
             display_name: super::gpu_drm::display_name(root, &slot, id, "NVIDIA", &mut props),
@@ -218,10 +224,31 @@ fn restricted_devices(root: &SysRoot) -> DeviceList {
             hot_c: None,
         })
         .collect();
-    DeviceList {
+    Some(SourceUpdate::Devices(DeviceList {
         t_ns: now_boot_ns(),
-        kinds: DeviceKinds::NVIDIA,
+        kinds: if complete {
+            DeviceKinds::NVIDIA
+        } else {
+            DeviceKinds::empty()
+        },
         entries,
+    }))
+}
+
+async fn refresh_after_failure(
+    cx: &Cx,
+    io: &WorkerIo,
+    root: SysRoot,
+    failure: Option<InitFailure>,
+) -> Option<Outcome<(), WorkerError>> {
+    match blocking(cx, "gpu_nvidia.inventory", move |_| {
+        failed_inventory(&root, failure)
+    })
+    .await
+    {
+        Err(stop) => Some(stop),
+        Ok(Some(update)) => send(cx, io, update).await,
+        Ok(None) => None,
     }
 }
 
@@ -236,6 +263,9 @@ pub async fn run_with<L: ProbeLink>(
     api_once: &'static AtomicBool,
 ) -> Outcome<(), WorkerError> {
     let Some(probe) = locate() else {
+        if let Some(stop) = refresh_after_failure(&cx, &io, root, None).await {
+            return stop;
+        }
         return park(&cx, &io, SourceState::Unsupported, NOT_INSTALLED.into()).await;
     };
 
@@ -252,19 +282,15 @@ pub async fn run_with<L: ProbeLink>(
         Ok((link, HelloOutcome::Ready(info))) => (link, info),
         Ok((link, HelloOutcome::InitFailed { kind, message })) => {
             tracing::debug!(?kind, "GPU probe init failed");
-            let fallback = blocking(&cx, "gpu_nvidia.shutdown", move |cancel| {
+            if let Err(stop) = blocking(&cx, "gpu_nvidia.shutdown", move |cancel| {
                 stop_link(link, cancel());
-                (kind == InitFailure::NoPermission && !cancel()).then(|| restricted_devices(&root))
             })
-            .await;
-            match fallback {
-                Err(stop) => return stop,
-                Ok(Some(list)) => {
-                    if let Some(stop) = send(&cx, &io, SourceUpdate::Devices(list)).await {
-                        return stop;
-                    }
-                }
-                Ok(None) => {}
+            .await
+            {
+                return stop;
+            }
+            if let Some(stop) = refresh_after_failure(&cx, &io, root, Some(kind)).await {
+                return stop;
             }
             return match kind {
                 InitFailure::LibraryNotFound | InitFailure::DriverNotLoaded => {
@@ -276,13 +302,17 @@ pub async fn run_with<L: ProbeLink>(
                 }
             };
         }
-        // The client already killed and reaped the child. No restart until the app restarts.
-        Err(ProbeError::VersionMismatch(proto)) => {
-            tracing::debug!(proto, "GPU probe version mismatch");
-            return park(&cx, &io, SourceState::Failed, VERSION_MISMATCH.into()).await;
-        }
         Err(ProbeError::Cancelled) => return Outcome::Ok(()),
-        Err(e) => return Outcome::Err(e.into()),
+        Err(e) => {
+            if let Some(stop) = refresh_after_failure(&cx, &io, root, None).await {
+                return stop;
+            }
+            if let ProbeError::VersionMismatch(proto) = e {
+                tracing::debug!(proto, "GPU probe version mismatch");
+                return park(&cx, &io, SourceState::Failed, VERSION_MISMATCH.into()).await;
+            }
+            return Outcome::Err(e.into());
+        }
     };
     for device in info.devices.iter() {
         tracing::debug!(name = %device.name, "GPU probe device");
@@ -1596,9 +1626,10 @@ mod tests {
     fn worker_not_installed_parks() {
         let mut rig = Rig::start(false, Hello::Ready, Rows::Supported, false, visible_gpus());
         let got = rig.drain();
-        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(matches!(&got[0], SourceUpdate::NvidiaSlots(_)));
         assert!(
-            is_health(&got[0], SourceState::Unsupported, Some(NOT_INSTALLED)),
+            is_health(&got[1], SourceState::Unsupported, Some(NOT_INSTALLED)),
             "{got:?}"
         );
         for _ in 0..10 {
@@ -1622,9 +1653,12 @@ mod tests {
             );
             let text = format!("{kind:?}");
             let got = rig.drain();
-            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got.len(), 2, "{got:?}");
             assert!(
-                is_health(&got[0], SourceState::Unsupported, Some(&text)),
+                matches!(&got[0], SourceUpdate::NvidiaSlots(slots) if slots.len() == 1 && slots[0] == "0000:2d:00.0")
+            );
+            assert!(
+                is_health(&got[1], SourceState::Unsupported, Some(&text)),
                 "{got:?}"
             );
             assert_eq!(rig.calls.shutdowns.load(Ordering::SeqCst), 1);
@@ -1679,10 +1713,12 @@ mod tests {
             "E:ID_MODEL_FROM_DATABASE=AD102 [GeForce RTX 4090]\n",
         )
         .unwrap();
-        assert_eq!(
-            &*restricted_devices(&root).entries[0].display_name,
-            "AD102 [GeForce RTX 4090]"
-        );
+        let Some(SourceUpdate::Devices(list)) =
+            failed_inventory(&root, Some(InitFailure::NoPermission))
+        else {
+            panic!("missing device list")
+        };
+        assert_eq!(&*list.entries[0].display_name, "AD102 [GeForce RTX 4090]");
     }
 
     #[test]
@@ -1690,7 +1726,9 @@ mod tests {
         let root = SysRoot::at(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures/drm-intel"),
         );
-        assert!(restricted_devices(&root).entries.is_empty());
+        assert!(
+            matches!(failed_inventory(&root, Some(InitFailure::NoPermission)), Some(SourceUpdate::Devices(list)) if list.entries.is_empty())
+        );
     }
 
     #[test]

@@ -936,9 +936,10 @@ fn worker_not_installed_parks() {
     let (mut lab, mut rx, _demand, mut handle) =
         lab_worker_with(Arc::clone(&link), visible_gpus(), false, fresh_once());
     let got = drain(&mut rx);
-    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(matches!(&got[0], SourceUpdate::NvidiaSlots(_)));
     assert!(
-        is_health(&got[0], SourceState::Unsupported, Some(NOT_INSTALLED)),
+        is_health(&got[1], SourceState::Unsupported, Some(NOT_INSTALLED)),
         "{got:?}"
     );
     for _ in 0..10 {
@@ -965,9 +966,10 @@ fn worker_init_retry_300s() {
         let (mut lab, mut rx, _demand, mut handle) = lab_worker(Arc::clone(&link), visible_gpus());
         let text = format!("{kind:?}");
         let got = drain(&mut rx);
-        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(matches!(&got[0], SourceUpdate::NvidiaSlots(_)));
         assert!(
-            is_health(&got[0], SourceState::Unsupported, Some(&text)),
+            is_health(&got[1], SourceState::Unsupported, Some(&text)),
             "{got:?}"
         );
         for _ in 0..6 {
@@ -1004,7 +1006,7 @@ fn worker_init_retry_300s() {
             assert!(matches!(updates.as_slice(), [SourceUpdate::Devices(list)]
                 if list.entries.len() == 1 && tl_model::devices::gpu_access_error(&list.entries[0].persistent_key) == Some(kind)));
         } else {
-            assert!(updates.is_empty());
+            assert!(matches!(updates.as_slice(), [SourceUpdate::NvidiaSlots(_)]));
         }
     }
 }
@@ -1091,7 +1093,10 @@ fn worker_sample_error_restarts() {
         "{out:?}"
     );
     assert_eq!(link.calls(), vec![LinkCall::Start(1)]);
-    assert!(drain(&mut rx).is_empty());
+    assert!(matches!(
+        drain(&mut rx).as_slice(),
+        [SourceUpdate::NvidiaSlots(_)]
+    ));
 }
 
 #[test]

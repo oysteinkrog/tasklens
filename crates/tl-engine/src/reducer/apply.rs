@@ -596,13 +596,18 @@ impl Reducer {
                 self.mark(ComponentMask::DEVICES);
             }
             SourceUpdate::GpuInventory(count) => self.fleet.installed = count,
+            SourceUpdate::NvidiaSlots(slots) => {
+                if self.devices.retain_restricted_gpus(&slots) {
+                    self.mark(ComponentMask::DEVICES);
+                }
+            }
             SourceUpdate::Gpu(s) => {
                 self.record_system(s.t_ns, |r| r.apply_gpu(s, source, settings))?;
             }
             SourceUpdate::GpuInfo(info) => {
                 let owner = gpu_update_owner(info.devices.iter().map(|d| &d.identity));
                 if owner == SourceId::GpuNvidia {
-                    self.devices.clear_restricted_gpus();
+                    self.devices.retain_restricted_gpus(&[]);
                 }
                 self.apply_state
                     .gpu_caps

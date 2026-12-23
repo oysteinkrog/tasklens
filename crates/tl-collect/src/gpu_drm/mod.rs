@@ -44,6 +44,10 @@ pub fn discover_cards(sys: &Path) -> Vec<DrmCard> {
 /// Return readable cards and whether the scan accounted for every card.
 /// An unreadable directory cannot establish that the host has zero GPUs.
 pub fn scan_cards(sys: &Path) -> (Vec<DrmCard>, bool) {
+    scan_drm(sys, false)
+}
+
+fn scan_drm(sys: &Path, nvidia_only: bool) -> (Vec<DrmCard>, bool) {
     let Ok(entries) = fs::read_dir(sys.join("class/drm")) else {
         return (Vec::new(), false);
     };
@@ -57,7 +61,15 @@ pub fn scan_cards(sys: &Path) -> (Vec<DrmCard>, bool) {
         let Some(card) = entry.file_name().to_str().and_then(card_number) else {
             continue;
         };
-        if let Some(info) = read_card(&entry.path(), card) {
+        let path = entry.path();
+        let Some(vendor) = read_hex_u16(&path.join("device/vendor")) else {
+            complete = false;
+            continue;
+        };
+        if nvidia_only && vendor != VENDOR_NVIDIA {
+            continue;
+        }
+        if let Some(info) = read_card(&path, card, vendor) {
             cards.push(info);
         } else {
             complete = false;
@@ -70,26 +82,64 @@ pub fn scan_cards(sys: &Path) -> (Vec<DrmCard>, bool) {
 /// NVIDIA display controllers by PCI slot. A locked card may have no DRM node.
 /// Skip other functions on the same board, including HDMI audio.
 pub fn nvidia_slots(sys: &Path, cards: &[DrmCard]) -> std::collections::BTreeMap<String, u16> {
+    scan_nvidia_slots(sys, cards).0
+}
+
+/// A partial scan can add a card but cannot confirm that another card went away.
+/// Either bus can be absent on a system with only one view of its GPUs.
+pub fn nvidia_inventory(sys: &Path) -> (std::collections::BTreeMap<String, u16>, bool) {
+    let (cards, drm_complete) = scan_drm(sys, true);
+    let (slots, pci_complete) = scan_nvidia_slots(sys, &cards);
+    let absent = |path| matches!(sys.join(path).try_exists(), Ok(false));
+    let complete = (drm_complete && (pci_complete || absent("bus/pci/devices")))
+        || (pci_complete && absent("class/drm"));
+    (slots, complete)
+}
+
+fn scan_nvidia_slots(
+    sys: &Path,
+    cards: &[DrmCard],
+) -> (std::collections::BTreeMap<String, u16>, bool) {
     let mut slots: std::collections::BTreeMap<_, _> = cards
         .iter()
         .filter(|card| card.vendor == VENDOR_NVIDIA)
         .map(|card| (card.pci_slot.to_ascii_lowercase(), card.device_id))
         .collect();
-    if let Ok(entries) = fs::read_dir(sys.join("bus/pci/devices")) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if read_hex_u16(&path.join("vendor")) == Some(VENDOR_NVIDIA)
-                && let Some(class) = read_trimmed(&path.join("class"))
-                && class.starts_with("0x03")
-                && class.len() == 8
-                && let Some(id) = read_hex_u16(&path.join("device"))
-                && let Some(slot) = entry.file_name().to_str()
-            {
-                slots.insert(slot.to_ascii_lowercase(), id);
-            }
+    let Ok(entries) = fs::read_dir(sys.join("bus/pci/devices")) else {
+        return (slots, false);
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        let Some(vendor) = read_hex_u16(&path.join("vendor")) else {
+            complete = false;
+            continue;
+        };
+        if vendor != VENDOR_NVIDIA {
+            continue;
+        }
+        let Some(class) = read_trimmed(&path.join("class"))
+            .and_then(|s| u32::from_str_radix(s.strip_prefix("0x")?, 16).ok())
+        else {
+            complete = false;
+            continue;
+        };
+        if class >> 16 != 3 {
+            continue;
+        }
+        if let Some(slot) = entry.file_name().to_str()
+            && let Some(id) = read_hex_u16(&path.join("device"))
+        {
+            slots.insert(slot.to_ascii_lowercase(), id);
+        } else {
+            complete = false;
         }
     }
-    slots
+    (slots, complete)
 }
 
 /// `card` followed by decimal digits only, so connectors like `card1-DP-2` give `None`.
@@ -101,9 +151,8 @@ fn card_number(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn read_card(dir: &Path, card: u32) -> Option<DrmCard> {
+fn read_card(dir: &Path, card: u32, vendor: u16) -> Option<DrmCard> {
     let device = dir.join("device");
-    let vendor = read_hex_u16(&device.join("vendor"))?;
     if !matches!(vendor, VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL) {
         return None;
     }
