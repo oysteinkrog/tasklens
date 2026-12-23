@@ -7,26 +7,16 @@ use tl_ui_table::table::header::{HeaderEvent, HeaderListener};
 pub(super) struct Anchor {
     order: Vec<Arc<str>>,
     top: Option<Arc<str>>,
+    header: bool,
     device: Option<Arc<str>>,
     offset: gpui_kit::Pixels,
 }
 
 impl VisibleList {
-    fn visible(&self) -> impl Iterator<Item = &HostBlock> {
-        self.blocks
-            .iter()
-            .filter(|b| b.revealed || b.member && !b.folded)
-    }
-
     fn index(&self, id: &str) -> Option<usize> {
-        let mut i = 0;
-        for b in self.visible() {
-            if b.id.as_ref() == id {
-                return Some(i);
-            }
-            i += 1 + b.children.len();
-        }
-        None
+        let block = self.blocks.iter().find(|b| b.id.as_ref() == id)?;
+        self.items()
+            .position(|item| matches!(item,ListItem::Row(view) if view == &block.view))
     }
 
     pub(super) fn anchor(&self, cx: &App) -> Anchor {
@@ -34,10 +24,16 @@ impl VisibleList {
         let height = TlTreeTableHeader::<TableField>::height(HeaderLines::One, metrics(cx));
         let y = self.scroll.offset().y;
         let index = (-f32::from(y) / f32::from(height)).floor() as usize;
-        let row = self.rows().nth(index).map(|view| view.read(cx));
+        let item = self.items().nth(index);
+        let header = matches!(item, Some(ListItem::Header(_)));
+        let row = item.map(|item| match item {
+            ListItem::Header(block) => block.view.read(cx),
+            ListItem::Row(view) => view.read(cx),
+        });
         Anchor {
             order: self.visible().map(|b| b.id.clone()).collect(),
             top: row.map(|r| r.id.clone()),
+            header,
             device: row.and_then(|r| r.device.clone()),
             offset: y + height * index as f32,
         }
@@ -66,12 +62,21 @@ impl VisibleList {
                 .as_ref()
                 .filter(|_| &id == top)
                 .and_then(|key| {
-                    self.rows()
-                        .skip(parent + 1)
-                        .take_while(|v| v.read(cx).id == id)
+                    self.blocks
+                        .iter()
+                        .find(|b| b.id == id)?
+                        .children
+                        .iter()
                         .position(|v| v.read(cx).device.as_ref() == Some(key))
                 });
-            let index = child.map_or(parent, |i| parent + 1 + i);
+            let index = if anchor.header
+                && parent > 0
+                && matches!(self.items().nth(parent - 1), Some(ListItem::Header(_)))
+            {
+                parent - 1
+            } else {
+                child.map_or(parent, |i| parent + 1 + i)
+            };
             let h = TlTreeTableHeader::<TableField>::height(HeaderLines::One, metrics(cx));
             let mut offset = self.scroll.offset();
             offset.y = anchor.offset - h * index as f32;
@@ -105,6 +110,7 @@ fn last_visible_host_removed(cx: &mut gpui_kit::TestAppContext) {
     let anchor = Anchor {
         order: vec![id.clone()],
         top: Some(id),
+        header: false,
         device: None,
         offset: px(0.),
     };
@@ -297,7 +303,7 @@ impl FleetPage {
                 _ => None,
             };
             let order = match sort.0.0 {
-                Column::Host => left.name.cmp(&right.name),
+                Column::Host => a.name.cmp(&b.name),
                 Column::State => {
                     let key = |s: &FleetHostState| {
                         let (tone, age) = s.tone_and_age(now);
@@ -341,6 +347,7 @@ impl FleetPage {
         cx: &mut Context<Self>,
     ) {
         let anchor = self.list.anchor(cx);
+        self.list.grouped = self.preset.group_by_role;
         let entries = &self.hosts.read(cx).entries;
         self.list.blocks.sort_by_key(|b| {
             (

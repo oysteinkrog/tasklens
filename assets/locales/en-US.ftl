@@ -3818,3 +3818,6 @@ fleet-preset-capacity = Capacity
 fleet-preset-gpu = GPU
 fleet-preset-reset = Reset preset
 fleet-heat = Heat cells
+fleet-group-by-role = Group by role
+fleet-ungrouped = Ungrouped
+settings-hosts-role = Group (optional)

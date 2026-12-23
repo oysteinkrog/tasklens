@@ -31,10 +31,11 @@ fn write(list: Vec<HostEntry>, cx: &mut App) {
 /// Sets this PC's tab name (`[local] name`). An empty name goes back to the kernel's host
 /// name. A name that a remote host already uses, or one with a control character, writes
 /// nothing.
-pub fn rename_local(name: &str, cx: &mut App) -> Result<(), HostError> {
+pub fn edit_local(name: &str, group: Option<String>, cx: &mut App) -> Result<(), HostError> {
     let name = name.trim();
     let local = LocalHostSettings {
         name: name.to_owned(),
+        group,
     };
     local.validate()?;
     let key = if name.is_empty() {
@@ -58,9 +59,10 @@ pub fn local_setting(cx: &App) -> String {
 }
 
 /// Appends a new, enabled host. The name and target are stored without spaces at the ends.
-pub fn add(name: &str, target: &str, cx: &mut App) -> Result<(), HostError> {
+pub fn add(name: &str, target: &str, group: Option<String>, cx: &mut App) -> Result<(), HostError> {
     let mut list = hosts(cx);
     list.push(HostEntry {
+        group,
         name: name.trim().to_owned(),
         target: target.trim().to_owned(),
         ..HostEntry::default()
@@ -73,11 +75,18 @@ pub fn add(name: &str, target: &str, cx: &mut App) -> Result<(), HostError> {
 }
 
 /// Changes the name and target of entry `index`. Nothing for an index past the list.
-pub fn edit(index: usize, name: &str, target: &str, cx: &mut App) -> Result<(), HostError> {
+pub fn edit(
+    index: usize,
+    name: &str,
+    target: &str,
+    group: Option<String>,
+    cx: &mut App,
+) -> Result<(), HostError> {
     let mut list = hosts(cx);
     let Some(entry) = list.get_mut(index) else {
         return Ok(());
     };
+    entry.group = group;
     entry.name = name.trim().to_owned();
     entry.target = target.trim().to_owned();
     if let Some(why) = problem(&list, index, cx) {

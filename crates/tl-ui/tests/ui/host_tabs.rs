@@ -1711,6 +1711,72 @@ fn fleet_click(rig: &mut Rig, selector: &'static str) {
 }
 
 #[gpui_kit::test]
+fn fleet_role_groups_follow_edits_and_presets(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["first", "second", "third"]);
+    rig.press("ctrl-shift-a");
+    let ids = fleet_ids(&rig);
+    let rows = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetRow-{id}-host").leak() })
+        .collect::<Vec<_>>();
+    let headers = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetGroup-{id}").leak() })
+        .collect::<Vec<_>>();
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            d.settings.local.group = Some("Zulu".into());
+            d.settings.hosts[1].group = Some("Alpha".into());
+            d.settings.hosts[2].group = Some("Zulu".into());
+        })
+    });
+    rig.draw();
+    assert!(rig.vcx.debug_bounds(headers[0]).is_none());
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        let labels = m.fleet_page.read(cx).row_labels(cx);
+        assert!(labels[0].contains("(Zulu)"));
+        assert!(labels[2].contains("second (Alpha)"));
+    });
+    fleet_click(&mut rig, "FleetGrouping");
+    let check = |rig: &mut Rig, order: &[&'static str]| {
+        let y = order
+            .iter()
+            .map(|key| rig.vcx.debug_bounds(key).expect(key).origin.y)
+            .collect::<Vec<_>>();
+        assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    };
+    check(
+        &mut rig,
+        &[
+            headers[0], rows[0], rows[3], headers[2], rows[2], headers[1], rows[1],
+        ],
+    );
+    assert!(rig.vcx.debug_bounds(headers[3]).is_none());
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| d.settings.hosts[2].group = Some("Alpha".into()))
+    });
+    rig.draw();
+    assert_eq!(fleet_ids(&rig), ids);
+    check(
+        &mut rig,
+        &[
+            headers[0], rows[0], headers[2], rows[2], rows[3], headers[1], rows[1],
+        ],
+    );
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    assert!(rig.vcx.debug_bounds(headers[0]).is_none());
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
+    assert!(rig.vcx.debug_bounds(headers[0]).is_some());
+    rig.vcx
+        .update(|_, cx| TlSettings::update(cx, |d| d.settings.local.group = None));
+    rig.draw();
+    check(
+        &mut rig,
+        &[headers[2], rows[2], rows[3], headers[0], rows[0], rows[1]],
+    );
+}
+
+#[gpui_kit::test]
 fn fleet_selection_after_removal(cx: &mut TestAppContext) {
     let mut rig = boot(cx, &["first", "last"]);
     rig.press("ctrl-shift-a");

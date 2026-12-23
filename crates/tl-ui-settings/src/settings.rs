@@ -1614,6 +1614,7 @@ pub struct DebugSettings {
 pub struct LocalHostSettings {
     /// This PC's tab name. Empty means the kernel's host name.
     pub name: String,
+    pub group: Option<String>,
 }
 
 impl LocalHostSettings {
@@ -1635,6 +1636,7 @@ pub struct HostEntry {
     pub id: String,
     /// The tab name. Unique in the list, compared without regard to case.
     pub name: String,
+    pub group: Option<String>,
     /// The ssh destination: `user@host`, a host name or an ssh config alias.
     pub target: String,
     /// A disabled host keeps its entry but gets no tab and no connection.
@@ -1661,6 +1663,7 @@ impl Default for HostEntry {
     fn default() -> Self {
         Self {
             id: new_host_id(),
+            group: None,
             name: String::new(),
             target: String::new(),
             enabled: true,
@@ -3209,6 +3212,18 @@ mod tests {
 
     /// `[local]` round trips, is left out of the file while empty, and a name with a control
     /// character is cleared on load.
+    #[test]
+    fn host_groups_round_trip() {
+        let mut settings = Settings::default();
+        settings.local.group = Some("Desk".into());
+        settings.hosts = vec![host("one", "one"), host("two", "two")];
+        settings.hosts[0].group = Some("Builders".into());
+        let (back, changed) = load_toml(&toml::to_string(&settings).unwrap());
+        assert!(changed.is_empty());
+        assert_eq!(back.local, settings.local);
+        assert_eq!(back.hosts, settings.hosts);
+    }
+
     #[test]
     fn local_name_round_trips_and_clamps() {
         let mut s = Settings::default();

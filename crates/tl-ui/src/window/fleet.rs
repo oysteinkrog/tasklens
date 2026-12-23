@@ -366,7 +366,8 @@ struct HostBlock {
     id: Arc<str>,
     view: Entity<HostRow>,
     _inventory: Subscription,
-    _group: Option<Arc<str>>,
+    group: Option<Arc<str>>,
+    name: Arc<str>,
     member: bool,
     folded: bool,
     revealed: bool,
@@ -379,15 +380,59 @@ struct VisibleList {
     scroll: gpui_kit::ScrollHandle,
     expand_all: bool,
     sort: Option<Sort>,
+    grouped: bool,
     blocks: Vec<HostBlock>,
 }
 
+enum ListItem<'a> {
+    Header(&'a HostBlock),
+    Row(&'a Entity<HostRow>),
+}
+
 impl VisibleList {
-    fn rows(&self) -> impl Iterator<Item = &Entity<HostRow>> {
-        self.blocks
+    fn visible(&self) -> impl Iterator<Item = &HostBlock> {
+        let mut blocks: Vec<_> = self
+            .blocks
             .iter()
             .filter(|b| b.revealed || b.member && !b.folded)
-            .flat_map(|b| std::iter::once(&b.view).chain(&b.children))
+            .collect();
+        if self.grouped {
+            // Keep the underlying sort intact when grouping is switched off.
+            let mut roles = Vec::new();
+            for role in blocks.iter().filter_map(|b| b.group.as_deref()) {
+                if !roles.contains(&role) {
+                    roles.push(role);
+                }
+            }
+            blocks.sort_by_key(|b| {
+                roles
+                    .iter()
+                    .position(|role| Some(*role) == b.group.as_deref())
+                    .unwrap_or(roles.len())
+            });
+        }
+        blocks.into_iter()
+    }
+
+    fn items(&self) -> impl Iterator<Item = ListItem<'_>> {
+        let mut previous = None;
+        self.visible().flat_map(move |b| {
+            let header = self.grouped && previous != Some(&b.group);
+            previous = Some(&b.group);
+            header.then_some(ListItem::Header(b)).into_iter().chain(
+                std::iter::once(&b.view)
+                    .chain(&b.children)
+                    .map(ListItem::Row),
+            )
+        })
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    fn rows(&self) -> impl Iterator<Item = &Entity<HostRow>> {
+        self.items().filter_map(|item| match item {
+            ListItem::Row(row) => Some(row),
+            ListItem::Header(_) => None,
+        })
     }
 }
 
@@ -464,8 +509,30 @@ impl FleetPage {
         });
         for i in 0..self.rows(cx).len() {
             let entry = &self.rows(cx)[i];
-            let name = entry.name.clone();
-            if let Some(block) = self.list.blocks.iter().find(|b| b.id == entry.id) {
+            let id = entry.id.clone();
+            let state = entry.state.clone();
+            let settings = TlSettings::settings(cx);
+            let role = if id.as_ref() == "local" {
+                settings.local.group.as_deref()
+            } else {
+                settings
+                    .hosts
+                    .iter()
+                    .find(|host| host.id == id.as_ref())
+                    .and_then(|host| host.group.as_deref())
+            };
+            let group = role
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Arc::<str>::from);
+            let host_name = entry.name.clone();
+            let name = match &group {
+                Some(role) => Arc::from(format!("{host_name} ({role})")),
+                None => host_name.clone(),
+            };
+            if let Some(block) = self.list.blocks.iter_mut().find(|b| b.id == id) {
+                block.group = group;
+                block.name = host_name;
                 if block.view.read(cx).name != name {
                     block.view.update(cx, |row, cx| {
                         row.name = name;
@@ -473,8 +540,6 @@ impl FleetPage {
                     });
                 }
             } else {
-                let state = entry.state.clone();
-                let id = entry.id.clone();
                 let page = cx.weak_entity();
                 let host_id = id.clone();
                 let inventory =
@@ -494,7 +559,8 @@ impl FleetPage {
                     id: id.clone(),
                     view,
                     _inventory: inventory,
-                    _group: None,
+                    group,
+                    name: host_name,
                     member: true,
                     folded: false,
                     revealed: false,
@@ -533,8 +599,28 @@ impl FleetPage {
         let this = page.read(cx);
         let rows = this
             .list
-            .rows()
-            .map(|v| v.clone().cached(style.clone()))
+            .items()
+            .map(|item| match item {
+                ListItem::Row(v) => v.clone().cached(style.clone()).into_any_element(),
+                ListItem::Header(block) => {
+                    let label = block.group.as_deref().map_or_else(
+                        || tr(cx, "fleet-ungrouped"),
+                        |role| SharedString::from(role.to_owned()),
+                    );
+                    let mut header = div()
+                        .h(height)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(m.sp[4])
+                        .bg(current(cx).header)
+                        .overflow_hidden()
+                        .tl_selector(|| format!("FleetGroup-{}", block.id))
+                        .child(label);
+                    *header.text_style() = tl_ui_base::text::style::t_sm(m);
+                    header.into_any_element()
+                }
+            })
             .collect::<Vec<_>>();
         let weak = page.downgrade();
         let preset_target = weak.clone();

@@ -41,6 +41,10 @@ impl RenderOnce for PresetMenu {
         });
         let m = metrics(cx);
         let target = self.0.clone();
+        let groups = self.0.clone();
+        let grouped = groups
+            .read_with(cx, |page, _| page.preset.group_by_role)
+            .unwrap_or(false);
         let heat = self
             .0
             .read_with(cx, |page, _| page.preset.heat)
@@ -71,6 +75,26 @@ impl RenderOnce for PresetMenu {
                             page.apply_preset(cx);
                         });
                     }),
+            )
+            .child(
+                div().tl_selector(|| "FleetGrouping".into()).child(
+                    TlCheckbox::new("fleet-group-by-role")
+                        .inline(true)
+                        .label(tr(cx, "fleet-group-by-role"))
+                        .checked(Some(grouped))
+                        .on_change(move |enabled, _, cx| {
+                            let _ = groups.update(cx, |page, cx| {
+                                let anchor = page.list.anchor(cx);
+                                TlSettings::update(cx, |d| {
+                                    d.settings.fleet.presets.edit().group_by_role = enabled
+                                });
+                                page.preset.group_by_role = enabled;
+                                page.list.grouped = enabled;
+                                page.list.restore(anchor, cx);
+                                cx.notify();
+                            });
+                        }),
+                ),
             )
             .child(
                 div().tl_selector(|| "FleetHeat".into()).child(
