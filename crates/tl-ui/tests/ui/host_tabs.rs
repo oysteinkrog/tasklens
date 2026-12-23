@@ -1892,6 +1892,39 @@ fn fleet_connecting_pulse_survives_frequent_updates(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn restricted_gpu_fleet_cell_has_no_percentage(cx: &mut TestAppContext) {
+    use tl_model::fleet::{FleetGpu, MemoryKind};
+    let mut rig = boot(cx, &["home"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    reconnect_fleet(&rig.remotes["home"]);
+    rig.draw();
+    rig.remotes["home"].publish_with(|s| {
+        fleet_cpu(s, 42.);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.inventory_complete = true;
+        f.installed_count = Some(1);
+        f.devices = Arc::from([FleetGpu {
+            key: tl_model::devices::restricted_gpu_key("0000:01:00.0"),
+            label: "NVIDIA GeForce RTX 4060".into(),
+            index: tl_model::ids::DeviceIdx(0),
+            memory_kind: MemoryKind::Unknown,
+            utilization_pct: None,
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+        }]);
+    });
+    rig.draw();
+    let rows = rig
+        .vcx
+        .read_entity(&rig.main, |m, cx| m.fleet_page.read(cx).row_labels(cx));
+    assert!(
+        rows[1].contains("GPU NVIDIA GeForce RTX 4060 · no permission to read usage, VRAM unknown"),
+        "{rows:?}"
+    );
+}
+
+#[gpui_kit::test]
 fn shared_gpu_tab_keeps_unknown_load(cx: &mut TestAppContext) {
     use tl_model::fleet::{FleetGpu, MemoryKind};
     let mut rig = boot(cx, &["home"]);

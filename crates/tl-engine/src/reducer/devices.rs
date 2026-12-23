@@ -394,6 +394,31 @@ mod tests {
     }
 
     #[test]
+    fn restricted_gpu_survives_drm_scans_and_gives_way_to_nvml() {
+        let mut c = Catalog::new();
+        let slot = "0000:01:00.0";
+        let gpu = |uuid| DeviceIdentity::Gpu {
+            uuid,
+            pci_bus_id: slot.into(),
+        };
+        let locked = gpu([0; 16]);
+        let live = gpu([1; 16]);
+        let key = tl_model::devices::restricted_gpu_key(slot);
+        let denied = list(DeviceKinds::NVIDIA, vec![desc(locked.clone(), &key)]);
+        c.apply_list(&denied).unwrap();
+        c.apply_list(&list(DeviceKinds::GPUS, vec![])).unwrap();
+        assert!(entry(&c, &locked).present);
+        c.clear_restricted_gpus();
+        c.ensure(&live, "NVIDIA", None, "gpu:GPU-1", None, None)
+            .unwrap();
+        assert!(!entry(&c, &locked).present);
+        assert!(entry(&c, &live).present);
+        c.apply_list(&denied).unwrap();
+        assert!(entry(&c, &locked).present);
+        assert!(!entry(&c, &live).present);
+    }
+
+    #[test]
     fn returning_device_keeps_idx_and_bumps_generation() {
         let mut c = Catalog::new();
         let sda = disk("sda", 0);

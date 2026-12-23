@@ -1668,6 +1668,24 @@ mod tests {
     }
 
     #[test]
+    fn restricted_gpu_uses_the_pci_database_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = SysRoot::at(dir.path());
+        root.sys = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tl-collect/tests/fixtures/drm-basic/sys");
+        std::fs::create_dir_all(root.run_path("udev/data")).unwrap();
+        std::fs::write(
+            root.run_path("udev/data/+pci:0000:2d:00.0"),
+            "E:ID_MODEL_FROM_DATABASE=AD102 [GeForce RTX 4090]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            &*restricted_devices(&root).entries[0].display_name,
+            "AD102 [GeForce RTX 4090]"
+        );
+    }
+
+    #[test]
     fn permission_denial_without_nvidia_adds_no_card() {
         let root = SysRoot::at(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../tl-collect/tests/fixtures/drm-intel"),
