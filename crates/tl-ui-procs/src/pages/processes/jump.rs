@@ -356,8 +356,9 @@ fn live_processes(host: &HostContext, cx: &App) -> std::sync::Arc<ProcessSnapsho
 ///
 /// Tree mode: every ancestor by ppid. Grouped mode: the class header; then for an app its app
 /// row and the ancestors among the app's members; for a kernel thread the Kernel threads row;
-/// else the unit row (a unit with one process does not fold, so the id is unused). Flat mode
-/// has no rows to expand.
+/// else the unit row and the ancestors in the same unit, because a unit row holds a tree of its
+/// processes (a unit with one process does not fold, so the ids are unused). Flat mode has no
+/// rows to expand.
 pub fn expand_path(
     processes: &ProcessSnapshot,
     record: &ProcessRecord,
@@ -382,7 +383,9 @@ pub fn expand_path(
                 if kthread {
                     path.push(NodeId::KernelThreads);
                 } else if let Some(unit) = unit_of(processes, record) {
-                    path.push(NodeId::Unit(unit));
+                    path.push(NodeId::Unit(unit.clone()));
+                    let same_unit = |r: &ProcessRecord| unit_of(processes, r) == Some(unit.clone());
+                    ancestors(processes, record, same_unit, &mut path);
                 }
             } else {
                 path.push(GroupHeader::Apps.node());
