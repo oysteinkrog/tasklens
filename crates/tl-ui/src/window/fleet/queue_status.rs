@@ -12,7 +12,7 @@ use tl_ui_base::{
     fleet::{FleetChange, FleetEvent, FleetList},
     hub::UnitCoverage,
     i18n::{Strings, tr, tr_args},
-    queue::{Snapshot, jobd},
+    queue::Snapshot,
     theme::{current, metrics},
 };
 use tl_ui_kit::components::tooltip::{DELAY_CONTROL, HoverTooltip, TlTooltip};
@@ -227,7 +227,11 @@ fn message(source: &str, age: Option<Duration>, cx: &App) -> SharedString {
 fn summary(s: &Snapshot, shown: usize, age: u64, part: Part, cx: &App) -> String {
     let scope = tr_args(
         cx,
-        "fleet-queue-scope",
+        if part == Part::Line {
+            "fleet-line-scope"
+        } else {
+            "fleet-queue-scope"
+        },
         &[
             ("scope", s.scope.as_str().into()),
             ("waiting", s.waiting_total.into()),
@@ -488,14 +492,52 @@ impl Render for Workloads {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{AppContext as _, TestAppContext};
     use tl_model::fleet::FleetUnit;
     use tl_ui_base::i18n::init_strings;
+    use tl_ui_base::queue::{QueueState, jobd};
 
     const FULL: &str =
         include_str!("../../../../tl-queue/tests/fixtures/jobd-snapshot-fixture.json");
     const CUT: &[u8] =
         include_bytes!("../../../../tl-queue/tests/fixtures/jobd-snapshot-fixture-truncated.json");
+
+    #[gpui_kit::test]
+    fn panel_and_line_without_provider(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init_strings(cx, "en-US");
+        });
+        for active in ["Default Dark", "Default Light"] {
+            let hosts = cx.update(|cx| {
+                let theme = tl_ui_settings::settings::ThemeSettings {
+                    active: active.into(),
+                    ..Default::default()
+                };
+                tl_ui_base::theme::store::init(cx, &theme, &Default::default(), vec![]);
+                let queues = cx.new(|_| QueueState::default());
+                cx.new(|_| FleetList {
+                    queues,
+                    entries: vec![],
+                })
+            });
+            let (_, window) = cx.add_window_view(|_, cx| {
+                let line = Workloads::queue_line(hosts.clone(), cx);
+                assert!(line.messages().is_empty());
+                line
+            });
+            window.run_until_parked();
+            let (_, window) = cx.add_window_view(|_, cx| {
+                let mut panel = Workloads::panel(hosts, cx);
+                assert!(panel.messages().is_empty() && panel.waiting.is_empty());
+                assert_eq!(panel.running[0].text, "Running");
+                let s = jobd::parse(FULL.as_bytes()).unwrap();
+                panel.waiting = waiting_rows(&s, 3, cx);
+                panel
+            });
+            window.run_until_parked();
+        }
+    }
 
     #[gpui_kit::test]
     fn totals_and_ages(cx: &mut TestAppContext) {

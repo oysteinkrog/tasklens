@@ -3758,6 +3758,7 @@ shell-fleet-workload = Workload
 fleet-queue-unavailable = { $source } · Queue unavailable
 fleet-queue-last-good = { $source } · Queue unavailable · Last updated { $age } ago
 fleet-queue-scope = Build queue ({ $scope }), { $waiting } waiting. { $shown } of { $total } workers shown here
+fleet-line-scope = Build queue ({ $scope }) · { $shown } of { $total } workers shown here
 fleet-queue-jobs = { $n ->
     [one] 1 job waiting
    *[other] { $n } jobs waiting
