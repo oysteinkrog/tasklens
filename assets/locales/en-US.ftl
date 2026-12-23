@@ -3834,4 +3834,5 @@ fleet-fold-count =
        *[other] { $n } calm machines
     }
 fleet-no-trouble = No trouble
+fleet-no-filter-match = No machines match the active filters.
 settings-hosts-role = Group (optional)

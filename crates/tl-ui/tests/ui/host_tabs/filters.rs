@@ -74,6 +74,30 @@ fn raw_boundary_and_deadline_keep_cached_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn disabled_minima_preserve_cpu_deadline(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["remote"]);
+    rig.local.publish_with(|s| fleet_cpu(s, 19.9));
+    rig.draw();
+    fleet_click(&mut rig, "fleet-low-cpu");
+    assert_eq!(labels(&rig).len(), 1);
+    rig.local.publish_with(|s| fleet_cpu(s, 20.1));
+    rig.draw();
+    advance(&mut rig, 1);
+    fleet_click(&mut rig, "TlButton-FleetMinRam-plus");
+    fleet_click(&mut rig, "TlButton-FleetMinVram-plus");
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        let filters = m.fleet_page.read(cx).preset().filters;
+        assert_eq!((filters.min_ram_gib, filters.min_vram_gib), (9, 5));
+        assert!(!filters.free_ram && !filters.free_vram);
+    });
+    assert_eq!(labels(&rig).len(), 1);
+    advance(&mut rig, 8);
+    assert_eq!(labels(&rig).len(), 1);
+    advance(&mut rig, 1);
+    assert!(labels(&rig).is_empty());
+}
+
+#[gpui_kit::test]
 fn resource_filters_use_bytes_and_each_card(cx: &mut TestAppContext) {
     let mut rig = fixture(cx, &["pair", "split", "missing"]);
     for (name, free, ram, load) in [("pair", 4_u64, 8_u64, 9.99), ("split", 2, 7, 10.)] {
@@ -151,6 +175,32 @@ fn trouble_uses_primary_reason_without_delay(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn empty_trouble_table_tracks_hidden_hosts(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["remote"]);
+    for engine in [&rig.local, &rig.remotes["remote"]] {
+        engine.publish_with(|s| health(s, None, FleetTone::Calm));
+    }
+    rig.draw();
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
+    fleet_click(&mut rig, "fleet-free-ram");
+    let check = |rig: &mut Rig, trouble: bool| {
+        assert!(labels(rig).is_empty());
+        assert_eq!(rig.vcx.debug_bounds("fleet-no-trouble").is_some(), !trouble);
+        assert_eq!(
+            rig.vcx.debug_bounds("fleet-no-filter-match").is_some(),
+            trouble
+        );
+    };
+    check(&mut rig, false);
+    rig.remotes["remote"].publish_with(|s| health(s, Some(RuleSource::CpuTemp), FleetTone::Hot));
+    rig.draw();
+    check(&mut rig, true);
+    rig.remotes["remote"].publish_with(|s| health(s, None, FleetTone::Calm));
+    rig.draw();
+    check(&mut rig, false);
+}
+
+#[gpui_kit::test]
 fn fold_by_group_then_show_hot_and_capacity(cx: &mut TestAppContext) {
     let mut rig = fixture(cx, &["one", "two"]);
     rig.vcx.update(|_, cx| {
@@ -179,7 +229,7 @@ fn fold_by_group_then_show_hot_and_capacity(cx: &mut TestAppContext) {
     });
     rig.vcx.update(|_, cx| {
         state.update(cx, |s, cx| {
-            s.low_since = Some(cx.background_executor().now() - Duration::from_secs(22 * 60));
+            s.low_since = Some(cx.background_executor().now() - Duration::from_secs(22 * 60 + 58));
             cx.notify();
         })
     });
@@ -187,7 +237,18 @@ fn fold_by_group_then_show_hot_and_capacity(cx: &mut TestAppContext) {
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     let rows = labels(&rig);
     assert_eq!(rows.len(), 3);
-    assert!(rows[0].contains("low activity 22 min"), "{rows:?}");
+    let check_badge = |rig: &Rig, expected: &str| {
+        rig.vcx.read_entity(&rig.main, |m, cx| {
+            let page = m.fleet_page.read(cx);
+            assert!(page.drawn_states(cx)[0].contains(expected));
+            assert!(page.row_labels(cx)[0].contains(expected));
+        });
+    };
+    check_badge(&rig, "low activity 22 min");
+    advance(&mut rig, 1);
+    check_badge(&rig, "low activity 22 min");
+    advance(&mut rig, 1);
+    check_badge(&rig, "low activity 23 min");
     fleet_click(&mut rig, "fleet-filter-low");
     assert_eq!(labels(&rig).len(), 1);
 }

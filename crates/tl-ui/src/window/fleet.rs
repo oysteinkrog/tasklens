@@ -115,6 +115,8 @@ struct HostRow {
     _subscription: Subscription,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn: (u64, SharedString),
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    drawn_state: SharedString,
 }
 
 impl HostRow {
@@ -144,6 +146,8 @@ impl HostRow {
             _subscription: cx.observe(&state, |row, _, cx| row.refresh(cx)),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: (0, SharedString::default()),
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+            drawn_state: SharedString::default(),
             state,
         };
         row.schedule(cx);
@@ -348,6 +352,10 @@ impl Render for HostRow {
                 element = element.tl_selector(|| format!("FleetCell-{}-{}", self.id, col.key()));
                 label = label
                     .tl_selector(|| format!("FleetValue-{}-{}-{}", self.id, col.key(), cell.text));
+            }
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+            if col.0 == Column::State {
+                self.drawn_state = cell.text.clone();
             }
             element = element.child(label.child(cell.text.clone()));
             let tip = HoverTooltip::state((col.key(), entity), window, cx);
@@ -636,6 +644,14 @@ impl FleetPage {
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub fn drawn_states(&self, cx: &App) -> Vec<SharedString> {
+        self.list
+            .rows()
+            .map(|view| view.read(cx).drawn_state.clone())
+            .collect()
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub fn row_labels(&self, cx: &App) -> Vec<SharedString> {
         self.list
             .rows()
@@ -734,8 +750,8 @@ impl FleetPage {
             .child(presets::PresetMenu(page.downgrade()))
             .child(presets::FilterBar(page.downgrade()))
             .children(
-                (this.preset.filters.trouble_only && this.list.items.is_empty())
-                    .then(|| tr(cx, "fleet-no-trouble")),
+                this.empty_message()
+                    .map(|key| div().tl_selector(|| key.into()).child(tr(cx, key))),
             )
             .child(this.queue_status.clone())
             .children(this.preset.parts.table.then(|| {

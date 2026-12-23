@@ -8,6 +8,16 @@ use tl_ui_settings::fleet::{FleetFilters, LowActivity};
 
 const HOLD: Duration = Duration::from_secs(10);
 
+fn effective(mut filters: FleetFilters) -> FleetFilters {
+    if !filters.free_ram {
+        filters.min_ram_gib = 0;
+    }
+    if !filters.free_vram {
+        filters.min_vram_gib = 0;
+    }
+    filters
+}
+
 fn matches(f: FleetFilters, low: LowActivity, s: &FleetHostState) -> bool {
     if s.link != HostLinkStatus::Connected {
         return !(f.low_cpu
@@ -49,6 +59,7 @@ fn matches(f: FleetFilters, low: LowActivity, s: &FleetHostState) -> bool {
 #[derive(Default)]
 pub(super) struct Membership {
     ordinary: bool,
+    trouble: bool,
     pending: Option<(Instant, Task<()>)>,
 }
 
@@ -78,13 +89,25 @@ impl HostBlock {
             m.pending = Some((now + HOLD, task));
         }
         let previous = (self.member, self.calm);
-        self.member = m.ordinary && (!filters.trouble_only || tone.trouble());
+        m.trouble = tone.trouble();
+        self.member = m.ordinary && (!filters.trouble_only || m.trouble);
         self.calm = tone == Tone::Calm;
         previous != (self.member, self.calm)
     }
 }
 
 impl FleetPage {
+    pub(super) fn empty_message(&self) -> Option<&'static str> {
+        if !self.preset.filters.trouble_only || !self.list.items.is_empty() {
+            return None;
+        }
+        Some(if self.list.blocks.iter().any(|b| b.membership.trouble) {
+            "fleet-no-filter-match"
+        } else {
+            "fleet-no-trouble"
+        })
+    }
+
     pub(super) fn watch_filters(
         state: &Entity<FleetHostState>,
         id: Arc<str>,
@@ -100,6 +123,7 @@ impl FleetPage {
             return;
         };
         let member = block.member;
+        let trouble = block.membership.trouble;
         if block.evaluate(self.preset.filters, false, cx)
             && !block.revealed
             && (member != block.member
@@ -112,6 +136,17 @@ impl FleetPage {
         {
             let anchor = self.list.anchor(cx);
             self.list.restore(anchor, cx);
+            cx.notify();
+        } else if trouble != block.membership.trouble
+            && self.preset.filters.trouble_only
+            && self.list.items.is_empty()
+            && !self
+                .list
+                .blocks
+                .iter()
+                .any(|b| b.id.as_ref() != id && b.membership.trouble)
+        {
+            // The first or last troubled host changed while another filter hid it.
             cx.notify();
         }
     }
@@ -127,13 +162,16 @@ impl FleetPage {
         edit: impl FnOnce(&mut FleetFilters),
         cx: &mut Context<Self>,
     ) {
-        let anchor = self.list.anchor(cx);
+        let previous = effective(self.preset.filters);
         edit(&mut self.preset.filters);
         TlSettings::update(cx, |d| {
             d.settings.fleet.presets.edit().filters = self.preset.filters
         });
-        self.reset_filters(cx);
-        self.list.restore(anchor, cx);
+        if previous != effective(self.preset.filters) {
+            let anchor = self.list.anchor(cx);
+            self.reset_filters(cx);
+            self.list.restore(anchor, cx);
+        }
         cx.notify();
     }
 }
