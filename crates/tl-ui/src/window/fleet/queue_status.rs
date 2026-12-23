@@ -4,6 +4,7 @@ use gpui_kit::{
     Task, Window, div, px, uniform_list,
 };
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -13,6 +14,7 @@ use tl_ui_base::{
     hub::UnitCoverage,
     i18n::{Strings, tr, tr_args},
     queue::Snapshot,
+    selector::TlSelector,
     theme::{current, metrics},
 };
 use tl_ui_kit::components::tooltip::{DELAY_CONTROL, HoverTooltip, TlTooltip};
@@ -33,9 +35,9 @@ pub struct Workloads {
     part: Part,
     visible: Option<Vec<Arc<str>>>,
     messages: Vec<SharedString>,
-    running: Vec<Row>,
+    running: Running,
     waiting: Vec<Row>,
-    language: u64,
+    _language: Subscription,
     timer: Option<Task<()>>,
     _queues: Subscription,
     _list: Subscription,
@@ -68,9 +70,9 @@ impl Workloads {
             part,
             visible: None,
             messages: vec![],
-            running: vec![],
+            running: Running::default(),
             waiting: vec![],
-            language: cx.global::<Strings>().strings_version,
+            _language: cx.observe_global::<Strings>(|view: &mut Self, cx| view.refresh(cx)),
             timer: None,
             samples: vec![],
         };
@@ -82,7 +84,7 @@ impl Workloads {
     /// Filtering affects only the worker count. None means all configured hosts.
     pub fn set_visible_hosts(&mut self, ids: Option<Vec<Arc<str>>>, cx: &mut Context<Self>) {
         self.visible = ids;
-        self.refresh(cx);
+        self.refresh_queue(cx);
     }
 
     pub fn messages(&self) -> &[SharedString] {
@@ -96,49 +98,59 @@ impl Workloads {
         self.samples.clear();
         for index in 0..self.hosts.read(cx).entries.len() {
             let state = self.hosts.read(cx).entries[index].state.clone();
-            self.samples
-                .push(cx.subscribe(&state, |view, _, _: &FleetEvent, cx| {
-                    view.refresh_running(cx);
-                }));
-        }
-    }
-
-    fn refresh_running(&mut self, cx: &mut Context<Self>) {
-        if self.part != Part::Panel {
-            return;
-        }
-        let fleet = self.hosts.read(cx);
-        let queues = fleet.queues.read(cx);
-        let now = Instant::now();
-        let hosts: Vec<_> = fleet
-            .entries
-            .iter()
-            .map(|entry| {
-                let state = entry.state.read(cx);
-                Host {
-                    id: &entry.id,
-                    name: &entry.name,
-                    units: state.unit_coverage(),
-                    sample: state.sample.as_ref().map_or(0, |s| s.sample_ns),
-                }
-            })
-            .collect();
-        let sources = queues
-            .queues()
-            .filter_map(|(id, q)| Some((id, q.fresh(now)?.0)));
-        let rows = running(&hosts, sources, &queues.map, cx);
-        if self.running != rows {
-            self.running = rows;
-            cx.notify();
+            self.samples.push(
+                cx.subscribe(&state, move |view, state, _: &FleetEvent, cx| {
+                    let fleet = view.hosts.read(cx);
+                    if !fleet.queues.read(cx).is_visible() {
+                        return;
+                    }
+                    let Some(entry) = fleet.entries.get(index).filter(|e| e.state == state) else {
+                        return;
+                    };
+                    if let Some(block) = view.running.blocks.get_mut(index)
+                        && block.update(&Host::read(entry, cx), cx)
+                    {
+                        cx.notify();
+                    }
+                }),
+            );
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let fleet = self.hosts.read(cx);
         let queues = fleet.queues.read(cx);
-        self.timer = None;
-        if !queues.is_visible() && self.part == Part::Failures {
+        if !queues.is_visible() {
+            self.timer = None;
             self.messages.clear();
+            self.running = Running::default();
+            self.waiting.clear();
+            return;
+        }
+        if self.part == Part::Panel {
+            let now = Instant::now();
+            let hosts: Vec<_> = fleet
+                .entries
+                .iter()
+                .map(|entry| Host::read(entry, cx))
+                .collect();
+            let sources = queues
+                .queues()
+                .filter_map(|(id, q)| Some((id, q.fresh(now)?.0)));
+            let next = Running::new(&hosts, sources, &queues.map, cx);
+            if !self.running.rows().eq(next.rows()) {
+                cx.notify();
+            }
+            self.running = next;
+        }
+        self.refresh_queue(cx);
+    }
+
+    fn refresh_queue(&mut self, cx: &mut Context<Self>) {
+        let fleet = self.hosts.read(cx);
+        let queues = fleet.queues.read(cx);
+        self.timer = None;
+        if !queues.is_visible() {
             return;
         }
         let now = Instant::now();
@@ -181,12 +193,11 @@ impl Workloads {
             self.waiting = waiting;
             cx.notify();
         }
-        self.refresh_running(cx);
         if tick {
             let timer = cx.background_executor().timer(Duration::from_secs(1));
             self.timer = Some(cx.spawn(async move |this, cx| {
                 timer.await;
-                let _ = this.update(cx, |view, cx| view.refresh(cx));
+                let _ = this.update(cx, |view, cx| view.refresh_queue(cx));
             }));
         }
     }
@@ -269,7 +280,7 @@ fn summary(s: &Snapshot, shown: usize, age: u64, part: Part, cx: &App) -> String
     format!("{scope} · {text}")
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Row {
     text: SharedString,
     reason: Option<SharedString>,
@@ -296,45 +307,153 @@ struct Host<'a> {
     sample: u64,
 }
 
-fn running<'a>(
-    hosts: &[Host<'_>],
-    sources: impl Iterator<Item = (&'a str, &'a Snapshot)>,
-    map: &WorkerMap,
-    cx: &App,
-) -> Vec<Row> {
-    let mut rows = vec![Row::plain(tr(cx, "fleet-running"))];
-    let mut attempts = std::collections::HashMap::new();
-    let sources: Vec<_> = sources.collect();
-    for (source, s) in &sources {
-        for a in s.running.iter().take(LIMIT) {
-            let key = (*source, a.worker.as_str(), a.attempt.as_str());
-            let matches = attempts.entry(key).or_insert_with(Vec::new);
-            matches.push(a);
+impl<'a> Host<'a> {
+    fn read(entry: &'a tl_ui_base::fleet::FleetEntry, cx: &'a App) -> Self {
+        let state = entry.state.read(cx);
+        Self {
+            id: &entry.id,
+            name: &entry.name,
+            units: state.unit_coverage(),
+            sample: state.sample.as_ref().map_or(0, |s| s.sample_ns),
         }
     }
-    for host in hosts {
+}
+
+#[derive(Default)]
+struct Running {
+    heading: Option<Row>,
+    blocks: Vec<HostRows>,
+    other: Vec<Row>,
+}
+
+#[derive(Default)]
+struct HostRows {
+    #[cfg(test)]
+    updates: usize,
+    by_id: HashMap<String, usize>,
+    attempts: Vec<Attempt>,
+    rows: Vec<Row>,
+}
+
+struct Attempt {
+    name: String,
+    fallback: Row,
+    duplicate: bool,
+    matched: bool,
+}
+
+impl Running {
+    fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.heading
+            .iter()
+            .chain(self.blocks.iter().flat_map(|b| &b.rows))
+            .chain(&self.other)
+    }
+
+    fn new<'a>(
+        hosts: &[Host<'_>],
+        sources: impl Iterator<Item = (&'a str, &'a Snapshot)>,
+        map: &WorkerMap,
+        cx: &App,
+    ) -> Self {
+        let mut result = Self {
+            heading: Some(Row::plain(tr(cx, "fleet-running"))),
+            blocks: hosts.iter().map(|_| HostRows::default()).collect(),
+            other: vec![],
+        };
+        let positions: HashMap<_, _> = hosts.iter().enumerate().map(|(i, h)| (h.id, i)).collect();
+        for (source, s) in sources {
+            let mut counts = HashMap::new();
+            for a in s.running.iter().take(LIMIT) {
+                *counts.entry((&a.worker, &a.attempt)).or_insert(0usize) += 1;
+            }
+            for a in s.running.iter().take(LIMIT) {
+                let host = map.host(source, &a.worker);
+                let duplicate = counts[&(&a.worker, &a.attempt)] > 1;
+                let key = if duplicate {
+                    "fleet-duplicate"
+                } else if host.is_none() {
+                    "fleet-unmapped"
+                } else {
+                    "fleet-unmatched"
+                };
+                let fallback = Row::plain(format!(
+                    "{source} · {} · {} · {} · {}",
+                    a.worker,
+                    a.name,
+                    a.attempt,
+                    tr(cx, key)
+                ));
+                if let Some(&i) = host.and_then(|id| positions.get(id)) {
+                    // WorkerMap allows only one (source, worker) for each host.
+                    let block = &mut result.blocks[i];
+                    block.by_id.insert(a.attempt.clone(), block.attempts.len());
+                    block.attempts.push(Attempt {
+                        name: a.name.clone(),
+                        fallback,
+                        duplicate,
+                        matched: false,
+                    });
+                } else {
+                    result.other.push(fallback);
+                }
+            }
+            more(&mut result.other, s.cut.running, cx);
+        }
+        for (block, host) in result.blocks.iter_mut().zip(hosts) {
+            block.update(host, cx);
+        }
+        result
+    }
+}
+
+impl HostRows {
+    fn update(&mut self, host: &Host<'_>, cx: &App) -> bool {
+        #[cfg(test)]
+        {
+            self.updates += 1;
+        }
+        for attempt in &mut self.attempts {
+            attempt.matched = false;
+        }
+        let mut rows = self.units(host, cx);
+        rows.extend(
+            self.attempts
+                .iter()
+                .filter(|a| !a.matched)
+                .map(|a| a.fallback.clone()),
+        );
+        if rows == self.rows {
+            return false;
+        }
+        self.rows = rows;
+        true
+    }
+
+    fn units(&mut self, host: &Host<'_>, cx: &App) -> Vec<Row> {
+        let mut rows = vec![];
         let UnitCoverage::Known { total, active, .. } = host.units else {
             rows.push(Row::plain(format!(
                 "{} · {}",
                 host.name,
                 tr(cx, "fleet-unknown")
             )));
-            continue;
+            return rows;
         };
         let count = tr_args(cx, "fleet-unit-count", &[("n", total.into())]);
         rows.push(Row::plain(format!("{} · {count}", host.name)));
         for unit in active.iter().take(MAX_UNITS) {
             let mut label = unit.name.to_string();
-            if let Some((source, worker)) = map.worker(host.id)
-                && let Some(id) = unit
-                    .name
-                    .strip_prefix("job-")
-                    .and_then(|v| v.strip_suffix(".service"))
-                && let Some(group) = attempts.get_mut(&(source, worker, id))
-                && let [attempt] = group.as_slice()
+            if let Some(id) = unit
+                .name
+                .strip_prefix("job-")
+                .and_then(|v| v.strip_suffix(".service"))
+                && let Some(&index) = self.by_id.get(id)
+                && let Some(attempt) = self.attempts.get_mut(index)
+                && !attempt.duplicate
             {
                 label = format!("{} · {label}", attempt.name);
-                group.clear();
+                attempt.matched = true;
             }
             let elapsed = duration(
                 host.sample.saturating_sub(unit.active_since_ns) / 1_000_000_000,
@@ -347,31 +466,9 @@ fn running<'a>(
             u64::from(total.saturating_sub(active.len().min(MAX_UNITS) as u32)),
             cx,
         );
+
+        rows
     }
-    for (source, s) in sources {
-        for a in s.running.iter().take(LIMIT) {
-            let group = &attempts[&(source, a.worker.as_str(), a.attempt.as_str())];
-            if group.is_empty() {
-                continue;
-            }
-            let key = if group.len() > 1 {
-                "fleet-duplicate"
-            } else if map.host(source, &a.worker).is_none() {
-                "fleet-unmapped"
-            } else {
-                "fleet-unmatched"
-            };
-            rows.push(Row::plain(format!(
-                "{source} · {} · {} · {} · {}",
-                a.worker,
-                a.name,
-                a.attempt,
-                tr(cx, key)
-            )));
-        }
-        more(&mut rows, s.cut.running, cx);
-    }
-    rows
 }
 
 fn waiting_rows(s: &Snapshot, age: u64, cx: &App) -> Vec<Row> {
@@ -432,11 +529,6 @@ fn clip(reason: &SharedString) -> SharedString {
 
 impl Render for Workloads {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let language = cx.global::<Strings>().strings_version;
-        if self.language != language {
-            self.language = language;
-            self.refresh(cx);
-        }
         let m = metrics(cx);
         let height = px(28. * m.ui_scale);
         let mut view = div()
@@ -446,17 +538,18 @@ impl Render for Workloads {
             .text_size(m.text.sm)
             .children(self.messages.iter().map(|line| div().child(line.clone())));
         if self.part == Part::Panel {
+            let running_count = self.running.rows().count();
             let list = uniform_list(
                 "fleet-workloads",
-                self.running.len() + self.waiting.len(),
+                running_count + self.waiting.len(),
                 cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
-                    range
-                        .map(|i| {
-                            let row = if i < view.running.len() {
-                                &view.running[i]
-                            } else {
-                                &view.waiting[i - view.running.len()]
-                            };
+                    view.running
+                        .rows()
+                        .chain(&view.waiting)
+                        .enumerate()
+                        .skip(range.start)
+                        .take(range.len())
+                        .map(|(i, row)| {
                             let mut el = div()
                                 .h(height)
                                 .flex()
@@ -465,7 +558,11 @@ impl Render for Workloads {
                                 .child(div().min_w_0().truncate().child(row.text.clone()));
                             if let Some(reason) = &row.reason {
                                 let tip = HoverTooltip::state(("fleet-reason", i), window, cx);
-                                let reason_el = div().min_w_0().truncate().child(clip(reason));
+                                let reason_el = div()
+                                    .tl_selector(|| format!("FleetReason-{}", i - running_count))
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(clip(reason));
                                 el = el.child(HoverTooltip::attach(
                                     &tip,
                                     reason_el,
@@ -515,7 +612,11 @@ mod tests {
                     ..Default::default()
                 };
                 tl_ui_base::theme::store::init(cx, &theme, &Default::default(), vec![]);
-                let queues = cx.new(|_| QueueState::default());
+                let queues = cx.new(|cx| {
+                    let mut state = QueueState::default();
+                    state.sync(&Default::default(), true, cx);
+                    state
+                });
                 cx.new(|_| FleetList {
                     queues,
                     entries: vec![],
@@ -528,11 +629,9 @@ mod tests {
             });
             window.run_until_parked();
             let (_, window) = cx.add_window_view(|_, cx| {
-                let mut panel = Workloads::panel(hosts, cx);
+                let panel = Workloads::panel(hosts, cx);
                 assert!(panel.messages().is_empty() && panel.waiting.is_empty());
-                assert_eq!(panel.running[0].text, "Running");
-                let s = jobd::parse(FULL.as_bytes()).unwrap();
-                panel.waiting = waiting_rows(&s, 3, cx);
+                assert_eq!(panel.running.heading.as_ref().unwrap().text, "Running");
                 panel
             });
             window.run_until_parked();
@@ -608,6 +707,18 @@ mod tests {
         });
     }
 
+    fn running<'a>(
+        hosts: &[Host<'_>],
+        sources: impl Iterator<Item = (&'a str, &'a Snapshot)>,
+        map: &WorkerMap,
+        cx: &App,
+    ) -> Vec<Row> {
+        Running::new(hosts, sources, map, cx)
+            .rows()
+            .cloned()
+            .collect()
+    }
+
     #[gpui_kit::test]
     fn remote_attempts_and_coverage(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -669,5 +780,114 @@ mod tests {
             );
             assert_eq!(rows.last().unwrap().text, "9 more");
         });
+    }
+    #[gpui_kit::test]
+    fn only_the_sampled_host_updates_while_visible(cx: &mut TestAppContext) {
+        let fleet = tl_ui_pagehost::fleet::FakeFleet::new(15);
+        let hosts = fleet.install(cx);
+        let queues = hosts.read_with(cx, |h, _| h.queues.clone());
+        let visible = |cx: &mut TestAppContext, on| {
+            queues.update(cx, |q, cx| q.sync(&Default::default(), on, cx))
+        };
+        visible(cx, true);
+        let panel = cx.new(|cx| Workloads::panel(hosts, cx));
+        cx.run_until_parked();
+        let updates = |cx: &TestAppContext| {
+            panel.read_with(cx, |p, _| {
+                p.running
+                    .blocks
+                    .iter()
+                    .map(|b| b.updates)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let mut expected = updates(cx);
+        fleet.publish(3, 1_000_000_000, |_| {});
+        cx.run_until_parked();
+        expected[3] += 1;
+        assert_eq!(updates(cx), expected);
+        visible(cx, false);
+        fleet.publish(4, 2_000_000_000, |_| {});
+        cx.run_until_parked();
+        assert!(updates(cx).is_empty());
+        visible(cx, true);
+        cx.run_until_parked();
+        assert_eq!(updates(cx), vec![1; 15]);
+    }
+
+    #[gpui_kit::test]
+    fn provider_panel_and_open_tooltip_exclude_private_text(cx: &mut TestAppContext) {
+        use gpui_kit::Modifiers;
+        use tl_ui_settings::fleet::{FleetSettings, WorkloadSource};
+        cx.executor().allow_parking();
+        let hosts = tl_ui_pagehost::fleet::FakeFleet::new(1).install(cx);
+        let queues = hosts.read_with(cx, |h, _| h.queues.clone());
+        let mut fixture: serde_json::Value = serde_json::from_str(FULL).unwrap();
+        fixture["observed_at"] = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs().into();
+        let suffix = format!("{} end of reason", "details ".repeat(18));
+        fixture["waiting"][0]["reason_short"] =
+            format!("/home/fixture/private/{} {suffix}", "sensitive".repeat(20)).into();
+        let settings = FleetSettings {
+            workload_sources: vec![WorkloadSource {
+                id: "office".into(),
+                command: vec!["/usr/bin/printf".into(), "%s".into(), fixture.to_string()],
+                refresh_seconds: 30,
+                timeout_seconds: 2,
+            }],
+            ..Default::default()
+        };
+        queues.update(cx, |q, cx| q.sync(&settings, true, cx));
+        let line = cx.new(|cx| Workloads::queue_line(hosts.clone(), cx));
+        let (panel, window) = cx.add_window_view(|_, cx| Workloads::panel(hosts, cx));
+        window.update(|window, _| {
+            window.activate_window();
+            window.activate_test_accessibility();
+        });
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            window.run_until_parked();
+            if panel.read_with(window, |p, _| !p.waiting.is_empty()) {
+                break;
+            }
+            assert!(Instant::now() < until, "fixture provider did not respond");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let draw = |window: &mut gpui_kit::VisualTestContext| {
+            window.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let tree = window
+                    .debug_a11y_tree_json()
+                    .expect("active AccessKit tree");
+                for forbidden in [
+                    "FAKE_CREDENTIAL_FOR_TESTS",
+                    "/home/fixture/private",
+                    "sensitive",
+                    "fits:",
+                ] {
+                    assert!(!tree.contains(forbidden));
+                }
+                tree
+            })
+        };
+        let before = draw(window);
+        assert!(before.contains("cargo:<path>") && before.contains("<path> details"));
+        assert!(!before.contains("end of reason"));
+        let trigger = window
+            .debug_bounds("FleetReason-1")
+            .expect("first reason drawn");
+        window.simulate_mouse_move(trigger.center(), None, Modifiers::none());
+        window.executor().advance_clock(DELAY_CONTROL);
+        window.run_until_parked();
+        let after = draw(window);
+        assert!(window.debug_bounds("TlTooltip-text").is_some());
+        assert!(after.contains(&format!("<path> {suffix}")));
+        for view in [&panel, &line] {
+            assert!(view.read_with(window, |v, _| v.timer.is_some()));
+        }
+        queues.update(window, |q, cx| q.sync(&settings, false, cx));
+        window.run_until_parked();
+        for view in [&panel, &line] {
+            assert!(view.read_with(window, |v, _| v.timer.is_none() && v.messages.is_empty()));
+        }
     }
 }
