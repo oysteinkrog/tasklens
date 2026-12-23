@@ -91,6 +91,7 @@ pub const ALLOWED: &[(&str, &[&str])] = &[
             "tl-collect",
             "tl-ops",
             "tl-history",
+            "tl-status",
             "asupersync",
             "arc-swap",
             "async-channel",
