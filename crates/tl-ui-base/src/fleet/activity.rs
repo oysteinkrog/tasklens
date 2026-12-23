@@ -80,18 +80,21 @@ impl FleetHostState {
     pub(super) fn update_activity(&mut self, now: Instant, cx: &mut Context<Self>) {
         let low = settings(cx);
         let window = duration(low);
-        let Some(f) = self.sample.as_ref().filter(|_| {
-            self.legacy_since.is_none()
-                && self
-                    .received_at
-                    .is_some_and(|t| now.duration_since(t) < window)
-        }) else {
+        let Some((f, received)) = self
+            .sample
+            .as_ref()
+            .zip(self.received_at)
+            .filter(|(_, t)| self.legacy_since.is_none() && now.duration_since(*t) < window)
+        else {
             self.activity = Activity::default();
             self.low_since = None;
             return;
         };
         if qualifies(f, low, false) {
-            self.activity.strict_since.get_or_insert(now);
+            // The first complete maximum already covers the preceding window.
+            if self.activity.strict_since.is_none() {
+                self.activity.strict_since = received.checked_sub(window);
+            }
         } else {
             self.activity.strict_since = None;
             if !qualifies(f, low, true) {

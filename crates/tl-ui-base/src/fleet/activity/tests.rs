@@ -48,21 +48,37 @@ fn badge_tracks_samples_and_worker_deadlines_independently(cx: &mut TestAppConte
     };
     let low = |cx: &TestAppContext| state.read_with(cx, |s, _| s.low_since);
     publish(cx, 1, 19.99);
-    let start = state.read_with(cx, |s, _| s.received_at.unwrap());
+    let received = state.read_with(cx, |s, _| s.received_at.unwrap());
     assert_eq!(low(cx), None);
+    poll(cx, 1200, false);
+    assert_eq!(
+        received.duration_since(low(cx).unwrap()),
+        Duration::from_secs(900)
+    );
+    assert_eq!(
+        state.read_with(cx, |s, _| s.display().low_minutes),
+        Some(15)
+    );
+    // A jobd restart moves eligibility one second past the load window start.
     poll(cx, 899, false);
     assert_eq!(low(cx), None);
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
-    assert_eq!(low(cx), Some(start));
+    let eligible_since = received - Duration::from_secs(899);
+    assert_eq!(low(cx), Some(eligible_since));
+    assert_eq!(
+        state.read_with(cx, |s, _| s.display().low_minutes),
+        Some(15)
+    );
     publish(cx, 2, 25.);
-    assert_eq!(low(cx), Some(start));
+    assert_eq!(low(cx), Some(eligible_since));
     publish(cx, 3, 26.);
     assert_eq!(low(cx), None);
     publish(cx, 4, 20.);
     assert_eq!(low(cx), None);
+    cx.executor().advance_clock(Duration::from_secs(1));
     publish(cx, 5, 19.);
-    assert_eq!(low(cx), Some(start + Duration::from_secs(1)));
+    assert_eq!(low(cx), Some(received - Duration::from_secs(898)));
     poll(cx, 901, true);
     assert_eq!(low(cx), None);
     poll(cx, 901, false);
