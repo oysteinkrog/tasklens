@@ -3,8 +3,9 @@ use crate::{
     host::{HostContext, HostRegistry, HostTab},
     hosts_api::HostLinkStatus,
     hub::{ComponentMask, LinkChanged, LinkCheck, SnapshotChanged, UnitCoverage, UnitsExpired},
-    settings_global::TlSettings,
+    queue::QueueState,
 };
+mod activity;
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
 use std::{
     sync::Arc,
@@ -45,14 +46,21 @@ pub struct FleetEntry {
     pub state: Entity<FleetHostState>,
 }
 
-#[derive(Default)]
 pub struct FleetList {
+    pub queues: Entity<QueueState>,
     pub entries: Vec<FleetEntry>,
 }
 
 impl EventEmitter<FleetChange> for FleetList {}
 
 impl FleetList {
+    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            queues: cx.new(|_| QueueState::default()),
+            entries: Vec::new(),
+        }
+    }
+
     pub(crate) fn sync(&mut self, tabs: Vec<HostTab>, cx: &mut Context<Self>) {
         let mut old = std::mem::take(&mut self.entries);
         for HostTab { id, name, host } in tabs {
@@ -69,7 +77,7 @@ impl FleetList {
                 entry.state
             } else {
                 cx.emit(FleetChange::Added(id.clone()));
-                cx.new(|cx| FleetHostState::new(host, cx))
+                cx.new(|cx| FleetHostState::new(host, id.clone(), self.queues.clone(), cx))
             };
             self.entries.push(FleetEntry { id, name, state });
         }
@@ -78,6 +86,8 @@ impl FleetList {
             entry.state.update(cx, |s, _| {
                 s.subscriptions.clear();
                 s.expiry = None;
+                s.activity = Default::default();
+                s.low_since = None;
                 s.host = HostContext::default();
             });
             cx.emit(FleetChange::Removed(entry.id));
@@ -150,6 +160,7 @@ fn percent(pct: f32) -> u8 {
 /// Values used by cached leaves. Sample times and activity maxima are raw inputs only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FleetDisplay {
+    pub low_minutes: Option<u64>,
     pub link: HostLinkStatus,
     pub failure: Option<HostLinkStatus>,
     pub tone: Tone,
@@ -177,6 +188,9 @@ pub enum FleetEvent {
 impl EventEmitter<FleetEvent> for FleetHostState {}
 
 pub struct FleetHostState {
+    id: Arc<str>,
+    queues: Entity<QueueState>,
+    activity: activity::Activity,
     host: HostContext,
     subscriptions: Vec<Subscription>,
     pub sample: Option<Arc<FleetSnapshot>>,
@@ -195,8 +209,16 @@ pub struct FleetHostState {
 }
 
 impl FleetHostState {
-    fn new(host: HostContext, cx: &mut Context<Self>) -> Self {
+    fn new(
+        host: HostContext,
+        id: Arc<str>,
+        queues: Entity<QueueState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut state = Self {
+            id,
+            queues,
+            activity: Default::default(),
             host: HostContext::default(),
             subscriptions: Vec::new(),
             sample: None,
@@ -254,6 +276,9 @@ impl FleetHostState {
             self.subscriptions
                 .push(cx.subscribe(hub, |s, _, _: &LinkCheck, cx| s.refresh(false, cx)));
         }
+        self.subscriptions
+            .push(cx.observe(&self.queues, |s, _, cx| s.queue_changed(cx)));
+        self.activity = Default::default();
         self.low_since = None;
         self.received_at = None;
         self.expiry = None;
@@ -309,19 +334,16 @@ impl FleetHostState {
 
     // ADR-022 §7 uses one full requested window without a fresh sample.
     fn watch_sample(&mut self, now: Instant, cx: &mut Context<Self>) {
-        let low = cx
-            .try_global::<TlSettings>()
-            .map(|_| TlSettings::settings(cx).fleet.low_activity)
-            .filter(|low| low.is_valid())
-            .unwrap_or_default();
-        let duration = Duration::from_secs(u64::from(low.for_minutes) * 60);
+        let duration = activity::duration(activity::settings(cx));
         let timer = cx.background_executor().timer(duration);
         self.received_at = Some(now);
         self.expiry = Some(cx.spawn(async move |this, cx| {
             timer.await;
             let _ = this.update(cx, |state, cx| {
                 state.received_at = None;
+                state.activity = Default::default();
                 state.low_since = None;
+                state.sync_display(cx);
                 cx.emit(FleetEvent::Freshness);
             });
         }));
@@ -372,7 +394,17 @@ impl FleetHostState {
                 (a.engine_instance, &a.machine_id, a.boot_id)
                     == (b.engine_instance, &b.machine_id, b.boot_id)
             });
-            if !same_engine {
+            let duration = activity::duration(activity::settings(cx));
+            if !same_engine
+                || previous.is_some_and(|(a, b)| {
+                    b.sample_ns < a.sample_ns
+                        || Duration::from_nanos(b.sample_ns - a.sample_ns) >= duration
+                })
+                || self
+                    .received_at
+                    .is_none_or(|t| now.duration_since(t) >= duration)
+            {
+                self.activity = Default::default();
                 self.low_since = None;
             }
             // Replaying the same engine timestamp cannot extend freshness.
@@ -396,11 +428,13 @@ impl FleetHostState {
             } else if !repeated {
                 self.watch_sample(now, cx);
             }
+            self.update_activity(now, cx);
         } else if !live {
             self.expiry = None;
             self.unit_count = None;
             self.legacy_since = None;
             self.received_at = None;
+            self.activity = Default::default();
             self.low_since = None;
             if matches!(self.link, HostLinkStatus::Incompatible { .. }) {
                 self.sample = None;
@@ -422,7 +456,11 @@ impl FleetHostState {
         } else if self.display.is_some() && self.failure.is_none() && self.legacy_since.is_none() {
             return;
         }
-        let display = self.project(now);
+        self.sync_display(cx);
+    }
+
+    fn sync_display(&mut self, cx: &mut Context<Self>) {
+        let display = self.project(cx.background_executor().now());
         if self.display.as_ref() != Some(&display) {
             self.display = Some(display);
             cx.notify();
@@ -471,6 +509,7 @@ impl FleetHostState {
             )
         });
         FleetDisplay {
+            low_minutes: self.low_since.map(|t| now.duration_since(t).as_secs() / 60),
             link: self.link.clone(),
             failure: self.failure.as_ref().map(|(f, _)| f.clone()),
             tone,

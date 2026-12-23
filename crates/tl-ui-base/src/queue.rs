@@ -22,7 +22,60 @@ struct Provider {
     expiry: Option<Task<()>>,
 }
 
+pub struct HostWorkload<'a> {
+    pub source: &'a str,
+    pub worker: &'a Worker,
+    pub receipt: Receipt,
+    pub running: Vec<&'a jobd::Attempt>,
+}
+
 impl QueueState {
+    #[cfg(test)]
+    pub(crate) fn fixture(now: Instant, edit: impl FnOnce(&mut Worker)) -> Self {
+        let mut snapshot = jobd::parse(include_bytes!(
+            "../../tl-queue/tests/fixtures/jobd-snapshot-fixture.json"
+        ))
+        .unwrap();
+        let wall = std::time::UNIX_EPOCH + Duration::from_secs(snapshot.observed_at);
+        edit(
+            snapshot
+                .workers
+                .iter_mut()
+                .find(|w| w.id == "home")
+                .unwrap(),
+        );
+        let mut queue = Queue::default();
+        queue.install(
+            std::sync::Arc::new(tl_queue::Update {
+                received: now,
+                result: Ok(snapshot),
+            }),
+            Duration::from_secs(60),
+            now,
+            wall,
+        );
+        Self {
+            sources: vec![Provider {
+                config: WorkloadSource {
+                    id: "office".into(),
+                    command: vec![],
+                    refresh_seconds: 60,
+                    timeout_seconds: 2,
+                },
+                queue,
+                pending: false,
+                runner: None,
+                _reader: None,
+                expiry: None,
+            }],
+            map: serde_json::from_str(
+                r#"[{"source_id":"office","worker_id":"home","host_id":"local"}]"#,
+            )
+            .unwrap(),
+            visible: true,
+        }
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -42,13 +95,28 @@ impl QueueState {
     }
 
     pub fn worker(&self, host: &str, now: Instant) -> Option<(&Worker, Receipt)> {
+        let (_, snapshot, id, receipt) = self.mapped(host, now)?;
+        Some((snapshot.workers.iter().find(|w| w.id == id)?, receipt))
+    }
+
+    fn mapped(&self, host: &str, now: Instant) -> Option<(&str, &Snapshot, &str, Receipt)> {
         let (source, id) = self.map.worker(host)?;
         let (snapshot, receipt) = self
             .queues()
             .find(|(key, _)| *key == source)?
             .1
             .fresh(now)?;
-        Some((snapshot.workers.iter().find(|w| w.id == id)?, receipt))
+        Some((source, snapshot, id, receipt))
+    }
+
+    pub fn workload(&self, host: &str, now: Instant) -> Option<HostWorkload<'_>> {
+        let (source, snapshot, id, receipt) = self.mapped(host, now)?;
+        Some(HostWorkload {
+            source,
+            worker: snapshot.workers.iter().find(|w| w.id == id)?,
+            receipt,
+            running: snapshot.running.iter().filter(|a| a.worker == id).collect(),
+        })
     }
 
     fn install(

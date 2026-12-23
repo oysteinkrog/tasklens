@@ -360,7 +360,7 @@ impl HostRegistry {
             .global::<Self>()
             .fleet
             .clone()
-            .unwrap_or_else(|| cx.new(|_| FleetList::default()));
+            .unwrap_or_else(|| cx.new(FleetList::new));
         cx.global_mut::<Self>().fleet = Some(list.clone());
         let tabs = Self::tabs(cx);
         list.update(cx, |list, cx| list.sync(tabs, cx));

@@ -3778,6 +3778,7 @@ fleet-memory = memory
 fleet-hot = hot
 fleet-seconds = { $n } s
 fleet-minutes = { $n } min
+fleet-low-activity = low activity { $n } min
 fleet-partial = partial window
 fleet-uncovered = missing sensors
 fleet-unknown = unknown

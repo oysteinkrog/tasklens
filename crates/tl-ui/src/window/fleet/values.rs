@@ -141,6 +141,12 @@ fn state_cell(d: &FleetDisplay, age: u64, cx: &App) -> Cell {
             }
         }
     }
+    if let Some(minutes) = d.low_minutes {
+        text.push_str(&format!(
+            " · {}",
+            tr_args(cx, "fleet-low-activity", &[("n", minutes.into())])
+        ));
+    }
     if let Some(HostLinkStatus::Failed(reason)) = &d.failure {
         text.push_str(&format!(" · {reason}"));
     }

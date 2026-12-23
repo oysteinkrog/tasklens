@@ -318,7 +318,7 @@ pub struct FleetPage {
 
 impl FleetPage {
     pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
-        let queues = cx.new(|_| tl_ui_base::queue::QueueState::default());
+        let queues = hosts.read(cx).queues.clone();
         let mut page = Self {
             queue_status: cx.new(|cx| QueueStatus::new(queues.clone(), cx)),
             queues,
