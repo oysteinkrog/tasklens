@@ -2249,19 +2249,46 @@ fn fleet_engine_cpu() {
     }
 }
 
+/// Runs `body` in a second run of this test program that has no session bus. The engine would
+/// otherwise list the units of the PC the test runs on, and one that starts or stops at the
+/// wrong moment adds a units sample to the count (27 instead of at most 26, 2026-12-23).
+fn without_user_bus(name: &str, body: impl FnOnce()) {
+    const INSIDE: &str = "TASKLENS_TEST_NO_USER_BUS";
+    if std::env::var_os(INSIDE).is_some() {
+        return body();
+    }
+    let runtime = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(INSIDE, "1")
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/tasklens-test-bus",
+        )
+        .status()
+        .unwrap();
+    assert!(status.success(), "{name}: {status}; its output is above");
+}
+
 #[test]
 fn hidden_host_sends_at_most_2_kib_per_second() {
-    for history in [false, true] {
-        hidden_session(history, Capture::FleetWithProcesses)
-            .print(&format!("hidden, history {history}"));
-    }
+    without_user_bus("hidden_host_sends_at_most_2_kib_per_second", || {
+        for history in [false, true] {
+            hidden_session(history, Capture::FleetWithProcesses)
+                .print(&format!("hidden, history {history}"));
+        }
+    });
 }
 
 #[test]
 fn all_hosts_stay_within_the_fleet_budget_without_processes() {
-    for history in [false, true] {
-        hidden_session(history, Capture::FleetAlone).print(&format!("All, history {history}"));
-    }
+    let name = "all_hosts_stay_within_the_fleet_budget_without_processes";
+    without_user_bus(name, || {
+        for history in [false, true] {
+            hidden_session(history, Capture::FleetAlone).print(&format!("All, history {history}"));
+        }
+    });
 }
 
 /// Leader decision on tasklens-q4x76.15: when a session that was hidden shows its Processes
