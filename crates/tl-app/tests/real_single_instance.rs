@@ -96,7 +96,6 @@ fn no_bus_returns_nobus() {
 
 /// `--app-id`: a copy with another id takes its own name instead of forwarding (APP-052).
 #[test]
-#[ignore = "needs dbus-daemon"]
 fn app_id_runs_its_own_instance() {
     let bus = PrivateBus::start();
     let Outcome::Primary {
@@ -121,7 +120,6 @@ fn app_id_runs_its_own_instance() {
 }
 
 #[test]
-#[ignore = "needs dbus-daemon"]
 fn interface_methods() {
     let bus = PrivateBus::start();
     let Outcome::Primary { conn, requests, .. } =
