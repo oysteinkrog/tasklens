@@ -489,6 +489,7 @@ pub struct FleetPage {
     preset: FleetLayout,
     header_listener: header::HeaderListener,
     attention: Entity<attention::Strip>,
+    visible: bool,
     queue_status: Entity<Workloads>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
@@ -510,12 +511,13 @@ impl FleetPage {
         })
     }
 
-    pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
+    pub fn new(hosts: Entity<FleetList>, window: &Window, cx: &mut Context<Self>) -> Self {
         let queues = hosts.read(cx).queues.clone();
         let preset = TlSettings::settings(cx).fleet.presets.current();
         let target = cx.weak_entity();
         let mut page = Self {
-            attention: cx.new(|strip| attention::Strip::new(hosts.clone(), target, strip)),
+            attention: cx.new(|_| attention::Strip::new(hosts.clone(), target, window)),
+            visible: false,
             header_listener: Self::header_listener(cx),
             queue_status: Self::queue_view(&hosts, preset.parts.queue_line, cx),
             queues,

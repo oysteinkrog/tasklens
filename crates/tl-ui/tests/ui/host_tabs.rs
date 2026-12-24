@@ -164,6 +164,7 @@ fn boot_with(
 impl Rig {
     fn draw(&mut self) {
         self.vcx.run_until_parked();
+        self.vcx.update(|window, cx| window.simulate_next_frame(cx));
         self.vcx.update(|window, cx| window.draw(cx).clear(cx));
     }
 

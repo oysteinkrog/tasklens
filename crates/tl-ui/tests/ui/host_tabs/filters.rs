@@ -228,29 +228,82 @@ fn attention_orders_all_hosts_and_times_links_without_samples(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn attention_refreshes_once_per_frame_and_stops_when_hidden(cx: &mut TestAppContext) {
+    let mut rig = fixture(cx, &["a", "b", "c", "d", "e", "f", "g", "h"]);
+    let count = |rig: &Rig| {
+        rig.vcx.read_entity(&rig.main, |m, cx| {
+            m.fleet_page.read(cx).attention_refreshes(cx)
+        })
+    };
+    let publish = |rig: &mut Rig, source| {
+        for engine in rig.remotes.values() {
+            engine.publish_with(|s| health(s, source, FleetTone::Hot));
+        }
+        rig.draw();
+    };
+    let before = count(&rig);
+    publish(&mut rig, Some(RuleSource::CpuTemp));
+    assert_eq!(count(&rig), before + 1);
+    assert_eq!(strip(&rig).last().unwrap().as_ref(), "+2 more");
+    publish(&mut rig, Some(RuleSource::CpuThrottle));
+    assert_eq!(count(&rig), before + 2);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    let hidden = count(&rig);
+    publish(&mut rig, None);
+    advance(&mut rig, 11);
+    assert_eq!(count(&rig), hidden);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
+    assert!(strip(&rig).is_empty());
+    rig.press("ctrl-1");
+    let hidden = count(&rig);
+    publish(&mut rig, Some(RuleSource::CpuTemp));
+    assert_eq!(count(&rig), hidden);
+    rig.press("ctrl-shift-a");
+    assert_eq!(strip(&rig).last().unwrap().as_ref(), "+2 more");
+}
+
+#[gpui_kit::test]
 fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
-    let mut rig = fixture(cx, &["warm"]);
-    rig.local.publish_with(|s| health(s, None, FleetTone::Calm));
+    let names = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "warm",
+    ];
+    let mut rig = fixture(cx, &names);
+    for engine in rig.remotes.values().chain([&rig.local]) {
+        engine.publish_with(|s| health(s, None, FleetTone::Calm));
+    }
     let hot = |s: &mut Snapshot| {
         health(s, Some(RuleSource::CpuTemp), FleetTone::Hot);
         Arc::make_mut(s.fleet.as_mut().unwrap()).cpu_pct = Some(95.);
     };
     rig.remotes["warm"].publish_with(hot);
     rig.draw();
+    let ids = fleet_ids(&rig);
+    let id = ids.last().unwrap();
+    let row: &'static str = format!("FleetRow-{id}-host").leak();
+    let viewport = rig.vcx.debug_bounds("FleetRows").unwrap();
+    assert!(rig.vcx.debug_bounds(row).unwrap().top() >= viewport.bottom());
     fleet_click(&mut rig, "fleet-low-cpu");
-    assert_eq!(labels(&rig).len(), 1);
+    assert_eq!(labels(&rig).len(), names.len());
+    assert!(rig.vcx.debug_bounds(row).is_none());
     assert!(strip(&rig)[0].contains("warm · hot"));
-    let id = fleet_ids(&rig)[1].clone();
     let button: &'static str = format!("FleetAttention-{id}").leak();
     fleet_click(&mut rig, button);
     assert_eq!(selected(&rig).as_deref(), Some(id.as_ref()));
+    let revealed = rig.vcx.debug_bounds(row).unwrap();
+    let viewport = rig.vcx.debug_bounds("FleetRows").unwrap();
+    assert!(revealed.top() >= viewport.top() && revealed.bottom() <= viewport.bottom());
     rig.remotes["warm"].publish_with(hot);
     rig.draw();
     advance(&mut rig, 11);
-    assert_eq!(labels(&rig).len(), 2);
+    assert_eq!(labels(&rig).len(), ids.len());
     rig.press("up");
-    assert_eq!(selected(&rig).as_deref(), Some("local"));
-    assert_eq!(labels(&rig).len(), 1);
+    assert_eq!(
+        selected(&rig).as_deref(),
+        Some(ids[names.len() - 1].as_ref())
+    );
+    assert_eq!(labels(&rig).len(), names.len());
+    assert!(rig.vcx.debug_bounds(row).is_none());
     let position = rig.vcx.debug_bounds(button).unwrap().center();
     rig.vcx
         .simulate_mouse_down(position, gpui_kit::MouseButton::Left, Modifiers::none());
@@ -261,7 +314,7 @@ fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
         click_count: 2,
     });
     rig.draw();
-    assert_eq!(rig.shown(), 1);
+    assert_eq!(rig.shown(), names.len());
 }
 
 #[gpui_kit::test]

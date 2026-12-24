@@ -1487,7 +1487,7 @@ impl MainWindow {
             .collect();
         cx.set_global(WindowSelection::default());
         let fleet = HostRegistry::fleet(cx);
-        let fleet_page = cx.new(|cx| FleetPage::new(fleet, cx));
+        let fleet_page = cx.new(|cx| FleetPage::new(fleet, window, cx));
         let host_tabs = cx.new(|_| HostTabs::new());
 
         let fps = cx.new(FpsOverlay::new);
@@ -2043,6 +2043,8 @@ impl MainWindow {
         let visible = self.hosts.len() > 1 && !hidden;
         // Every All table shows Low activity, even with the workloads panel hidden.
         let needed = visible && showing_all(cx);
+        self.fleet_page
+            .update(cx, |page, cx| page.set_visible(needed, cx));
         let queues = self.fleet_page.read(cx).queues.clone();
         let settings = TlSettings::settings(cx).fleet.clone();
         queues.update(cx, |state, cx| state.sync(&settings, needed, cx));

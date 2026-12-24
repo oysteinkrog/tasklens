@@ -136,6 +136,7 @@ impl FleetPage {
             self.refresh_rows(cx);
         }
         self.preset = next;
+        self.set_visible(self.visible, cx);
         self.apply_order(cx);
     }
 

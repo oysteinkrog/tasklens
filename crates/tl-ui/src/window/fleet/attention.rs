@@ -8,6 +8,12 @@ const LIMIT: usize = 6;
 pub(super) struct Strip {
     hosts: Entity<FleetList>,
     page: WeakEntity<FleetPage>,
+    window: gpui_kit::AnyWindowHandle,
+    registry: Option<Subscription>,
+    pending: bool,
+    rebind: bool,
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    refreshes: usize,
     watches: Vec<Subscription>,
     entries: Vec<(Arc<str>, SharedString)>,
     more: Option<SharedString>,
@@ -18,23 +24,69 @@ impl Strip {
     pub(super) fn new(
         hosts: Entity<FleetList>,
         page: WeakEntity<FleetPage>,
-        cx: &mut Context<Self>,
+        window: &Window,
     ) -> Self {
-        cx.subscribe(&hosts, |strip, _, _: &FleetChange, cx| strip.bind(cx))
-            .detach();
-        let mut strip = Self {
+        Self {
             hosts,
             page,
+            window: window.window_handle(),
+            registry: None,
+            pending: false,
+            rebind: false,
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+            refreshes: 0,
             watches: Vec::new(),
             entries: Vec::new(),
             more: None,
             timer: None,
-        };
-        strip.bind(cx);
-        strip
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if visible == self.registry.is_some() {
+            return;
+        }
+        if visible {
+            self.registry = Some(cx.subscribe(&self.hosts, |strip, _, _: &FleetChange, cx| {
+                strip.rebind = true;
+                strip.schedule(cx);
+            }));
+            self.bind(cx);
+            self.refresh(cx);
+        } else {
+            self.registry = None;
+            self.watches.clear();
+            self.timer = None;
+        }
+    }
+
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        if self.pending || self.registry.is_none() {
+            return;
+        }
+        self.pending = true;
+        let window = self.window;
+        let strip = cx.weak_entity();
+        // A host event can arrive while the window is already borrowed.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| {
+                window.on_next_frame(move |_, cx| {
+                    let _ = strip.update(cx, |strip, cx| {
+                        strip.pending = false;
+                        if strip.registry.is_some() {
+                            if strip.rebind {
+                                strip.bind(cx);
+                            }
+                            strip.refresh(cx);
+                        }
+                    });
+                });
+            });
+        });
     }
 
     fn bind(&mut self, cx: &mut Context<Self>) {
+        self.rebind = false;
         self.watches.clear();
         for i in 0..self.hosts.read(cx).entries.len() {
             let state = self.hosts.read(cx).entries[i].state.clone();
@@ -44,16 +96,19 @@ impl Strip {
                     // Durations can change order even inside a displayed ten-second bucket.
                     let next = state.read(cx).display().tone.trouble();
                     if troubled || next {
-                        strip.refresh(cx);
+                        strip.schedule(cx);
                     }
                     troubled = next;
                 }),
             );
         }
-        self.refresh(cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+        {
+            self.refreshes += 1;
+        }
         let now = cx.background_executor().now();
         let mut ranked = self
             .hosts
@@ -99,7 +154,7 @@ impl Strip {
             let timer = cx.background_executor().timer(delay);
             cx.spawn(async move |this, cx| {
                 timer.await;
-                let _ = this.update(cx, |strip, cx| strip.refresh(cx));
+                let _ = this.update(cx, |strip, cx| strip.schedule(cx));
             })
         });
         if self.entries != entries || self.more != more {
@@ -166,8 +221,21 @@ impl Render for Strip {
     }
 }
 
+impl FleetPage {
+    pub(in crate::window) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.visible = visible;
+        self.attention.update(cx, |strip, cx| {
+            strip.set_visible(visible && self.preset.parts.strip, cx)
+        });
+    }
+}
+
 #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
 impl FleetPage {
+    pub fn attention_refreshes(&self, cx: &App) -> usize {
+        self.attention.read(cx).refreshes
+    }
+
     pub fn attention_labels(&self, cx: &App) -> Vec<SharedString> {
         let strip = self.attention.read(cx);
         strip
