@@ -2626,9 +2626,12 @@ print(json.dumps(snapshot))"#
             if rig.vcx.read_entity(&rig.main, |main, cx| {
                 let page = main.fleet_page.read(cx);
                 let state = page.queues.read(cx);
-                state.queues().any(|(_, q)| {
-                    q.last_good().is_some() && q.fresh(Instant::now()).is_some() == fresh
-                })
+                // The wall clock can expire the snapshot before the failed poll
+                // wakes the UI. Wait for the failure message as well.
+                (fresh || !page.queue_messages(cx).is_empty())
+                    && state.queues().any(|(_, q)| {
+                        q.last_good().is_some() && q.fresh(Instant::now()).is_some() == fresh
+                    })
             }) {
                 break;
             }
