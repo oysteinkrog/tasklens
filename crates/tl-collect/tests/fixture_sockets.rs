@@ -93,8 +93,11 @@ fn real_tcp_info_bytes_acked() {
 
 #[test]
 fn real_socket_map_pid1_restricted() {
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    // As root, or in a sandbox where pid 1 is the test's own process, nothing is restricted.
+    let me = rustix::process::geteuid();
+    let pid1 = rustix::fs::stat("/proc/1").unwrap().st_uid;
+    if me.is_root() || pid1 == me.as_raw() {
+        eprintln!("skipped: needs a normal user outside a sandbox");
         return;
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

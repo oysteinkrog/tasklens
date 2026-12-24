@@ -1,5 +1,5 @@
-//! Real-system tests that read restricted or kernel-dependent /proc data. As root nothing is
-//! restricted, so most return early there and check nothing. The ignored ones need a program or a
+//! Real-system tests that read restricted or kernel-dependent /proc data. As root or in
+//! a sandbox nothing is restricted, so most return early there and check nothing. The ignored ones need a program or a
 //! session that not every machine has.
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
@@ -14,6 +14,19 @@ fn open_dir(path: &str) -> OwnedFd {
         Mode::empty(),
     )
     .expect("open proc dir")
+}
+
+/// Whether pid 1 is another user's and cgroups are mounted. As root nothing is restricted, and in
+/// a sandbox with its own pid namespace pid 1 is the test's own process.
+fn sees_a_real_system() -> bool {
+    let me = rustix::process::geteuid();
+    let real = !me.is_root()
+        && rustix::fs::stat("/proc/1").is_ok_and(|s| s.st_uid != me.as_raw())
+        && std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+    if !real {
+        eprintln!("skipped: needs a normal user outside a sandbox");
+    }
+    real
 }
 
 fn spawn_sleep() -> Child {
@@ -40,8 +53,7 @@ fn kernel_version() -> Option<(u32, u32)> {
 /// another user's fd dir gives the count even though readdir there gives EACCES.
 #[test]
 fn fdcount_pid1_other_user() {
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -92,8 +104,7 @@ fn rollup_pid1_restricted() {
     use tl_model::ids::ProcessKey;
     use tl_model::time::BootId;
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -117,8 +128,7 @@ fn meta_pid1_exe_restricted() {
     use tl_model::ids::ProcessKey;
     use tl_model::time::BootId;
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -138,8 +148,7 @@ fn meta_pid1_exe_restricted() {
 fn smaps_pid1_restricted() {
     use tl_collect::proc::smaps::{SmapsRead, read_smaps};
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -162,8 +171,7 @@ fn fds_pid1_restricted() {
     use tl_model::ids::ProcessKey;
     use tl_model::time::BootId;
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -190,8 +198,7 @@ fn maps_pid1_restricted() {
     use tl_model::ids::ProcessKey;
     use tl_model::time::BootId;
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -290,8 +297,7 @@ fn other_user_io_restricted_not_zero() {
     use tl_model::process::ProcFlags;
     use tl_model::validity::{ProcessField, Validity};
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: run as a normal user");
+    if !sees_a_real_system() {
         return;
     }
     let self_uid = rustix::process::getuid().as_raw();
@@ -349,8 +355,7 @@ fn own_process_io_valid() {
     use tl_collect::apps::classify::ProtectInputs;
     use tl_model::validity::{ProcessField, Validity};
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: run as a normal user");
+    if !sees_a_real_system() {
         return;
     }
     let out = two_sweeps(&ProtectInputs::default());
@@ -381,8 +386,7 @@ fn compositor_protected() {
     use tl_collect::apps::classify::{ProtectInputs, wayland_compositor_pid};
     use tl_model::process::ProcFlags;
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: run as a normal user");
+    if !sees_a_real_system() {
         return;
     }
     let Some(display) = std::env::var_os("WAYLAND_DISPLAY") else {
@@ -447,8 +451,7 @@ fn environ_pid1_restricted() {
     use tl_model::ids::ProcessKey;
     use tl_model::time::BootId;
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -470,8 +473,7 @@ fn environ_pid1_restricted() {
 fn cwd_pid1_restricted() {
     use tl_collect::proc::detail::{LinkRead, read_cwd, read_root};
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let dir = open_dir("/proc/1");
@@ -501,8 +503,7 @@ fn hash_pid1_argv_fallback() {
     use tl_collect::SysRoot;
     use tl_collect::hash::{HashCache, hash_process_exe};
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let argv0 = "/usr/lib/systemd/systemd";
@@ -525,8 +526,7 @@ fn hash_pid1_no_argv_unavailable() {
     use tl_collect::SysRoot;
     use tl_collect::hash::{HashCache, HashError, hash_process_exe};
 
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: running as root");
+    if !sees_a_real_system() {
         return;
     }
     let got = hash_process_exe(
