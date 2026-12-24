@@ -17,7 +17,7 @@ LC_ALL=C
 export LC_ALL
 
 RULE='SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/usr/bin/chmod 0444 /sys%p/energy_uj"'
-USAGE='usage: tasklens-setup rapl-enable|rapl-revert|sensors-detect|sensors-revert|polkit-rule on|off|linger on|off|remote-admin on|off|state'
+USAGE='usage: tasklens-setup rapl-enable|rapl-revert|sensors-detect|sensors-revert|polkit-rule on|off|linger on|off|remote-admin on|off|state|refresh'
 
 if [ "$(id -u)" -eq 0 ]; then
     ROOT=""
@@ -273,8 +273,9 @@ linger() {
 
 # ADR-018 Remote root actions: lets the user who asked run tasklens's root actions with no
 # password prompt, from any session, so a tasklens window on another PC can use them over ssh.
-# It covers the four tasklens polkit actions, systemd's manage-units only for a single unit
-# (the action has a "unit" detail) and manage-unit-files. `tasklens remote-admin on|off` runs
+# It covers tasklens's .helper, .setup and .smart polkit actions, not .netmon, whose program is
+# not shipped yet, and nothing of systemd's: starting, stopping,
+# enabling and disabling a system service still needs the password. `tasklens remote-admin on|off` runs
 # this through pkexec and saves remote_admin in engine.toml itself, through the engine socket;
 # this script never writes engine.toml. The command asks `remote-admin state` first and keeps
 # the answer itself; to undo a failed change it runs `on` (present) or `off` (absent).
@@ -314,9 +315,9 @@ remote_admin_legacy_is_ours() {
     esac
 }
 
-remote_admin_on() {
-    remote_admin_user
-    tmp="$rule.tmp"
+# Writes the rule for $user to the file $1.
+write_remote_admin_rule() {
+    tmp="$1.tmp"
     cat > "$tmp" <<EOF
 polkit.addRule(function(action, subject) {
     if (subject.user != "$user") {
@@ -324,19 +325,36 @@ polkit.addRule(function(action, subject) {
     }
     if (action.id == "io.github.oysteinkrog.tasklens.helper" ||
         action.id == "io.github.oysteinkrog.tasklens.setup" ||
-        action.id == "io.github.oysteinkrog.tasklens.netmon" ||
-        action.id == "io.github.oysteinkrog.tasklens.smart" ||
-        action.id == "org.freedesktop.systemd1.manage-unit-files" ||
-        (action.id == "org.freedesktop.systemd1.manage-units" && action.lookup("unit"))) {
+        action.id == "io.github.oysteinkrog.tasklens.smart") {
         return polkit.Result.YES;
     }
     return polkit.Result.NOT_HANDLED;
 });
 EOF
     chmod 0644 "$tmp"
-    mv -f "$tmp" "$rule"
+    mv -f "$tmp" "$1"
+}
+
+remote_admin_on() {
+    remote_admin_user
+    write_remote_admin_rule "$rule"
     if remote_admin_legacy_is_ours; then rm -f "$REMOTE_ADMIN_LEGACY"; fi
     echo 'Enabled'
+}
+
+# Rewrites every remote-admin rules file with the present rule, for the user it already names.
+# The package runs this on an upgrade. A file whose user cannot be read is removed: that turns
+# remote admin off there, and `tasklens remote-admin on` turns it on again.
+remote_admin_refresh() {
+    for file in "$REMOTE_ADMIN_DIR"/49-tasklens-remote-admin-*.rules "$REMOTE_ADMIN_LEGACY"; do
+        [ -e "$file" ] || continue
+        user=$(sed -n 's/^ *if (subject\.user != "\([A-Za-z0-9._-]*\)") {$/\1/p' "$file")
+        case $user in
+            '' | -* | *[!A-Za-z0-9._-]*) rm -f "$file" ;;
+            *) write_remote_admin_rule "$file" ;;
+        esac
+    done
+    echo 'Refreshed'
 }
 
 remote_admin_off() {
@@ -383,6 +401,7 @@ case "${1-}" in
             on) remote_admin_on ;;
             off) remote_admin_off ;;
             state) remote_admin_state ;;
+            refresh) remote_admin_refresh ;;
             *) usage ;;
         esac
         ;;

@@ -192,9 +192,10 @@ pub fn run(
 fn reach(host: &str, user: &str) -> String {
     format!(
         "Remote admin lets tasklens windows on other PCs run administrator actions on {host} \
-         without a password prompt: acting on other users' processes, closing network \
-         connections, the network and storage monitor, reading SMART data from disks, tasklens setup, and \
-         starting, stopping, enabling and disabling system services.\n\
+         without a password prompt: acting on other users' processes and reading their memory, \
+         which can hold passwords, changing how system services recover, closing network \
+         connections, reading SMART data from disks, and tasklens setup. Starting, stopping, \
+         enabling and disabling system services still needs the password on {host}.\n\
          With it on, any program that runs as {user} on {host} can do these actions without a \
          prompt, whether it came through tasklens or not.\n\
          Turn on remote admin on {host}? [y/N] "
@@ -1072,10 +1073,7 @@ polkit.addRule(function(action, subject) {{
     }}
     if (action.id == \"io.github.oysteinkrog.tasklens.helper\" ||
         action.id == \"io.github.oysteinkrog.tasklens.setup\" ||
-        action.id == \"io.github.oysteinkrog.tasklens.netmon\" ||
-        action.id == \"io.github.oysteinkrog.tasklens.smart\" ||
-        action.id == \"org.freedesktop.systemd1.manage-unit-files\" ||
-        (action.id == \"org.freedesktop.systemd1.manage-units\" && action.lookup(\"unit\"))) {{
+        action.id == \"io.github.oysteinkrog.tasklens.smart\") {{
         return polkit.Result.YES;
     }}
     return polkit.Result.NOT_HANDLED;
@@ -1728,6 +1726,43 @@ polkit.addRule(function(action, subject) {{
     }
 
     /// The script refuses a missing or odd `PKEXEC_UID`, so no rule is written for nobody.
+    /// `refresh`, which the package runs on an upgrade: files from an older version, per user
+    /// and host-wide, get the present rule for the user they name, and a file that names nobody
+    /// is removed.
+    #[test]
+    fn refresh_rewrites_older_rules_files() {
+        let rig = Rig::new();
+        let dir = rig.root().join("etc/polkit-1/rules.d");
+        std::fs::create_dir_all(&dir).expect("rules dir");
+        let older = |user: &str| {
+            let old = rule_text(user).replace(
+                "tasklens.smart\") {",
+                "tasklens.smart\" ||\n        action.id == \"org.example.older\") {",
+            );
+            assert_ne!(old, rule_text(user));
+            old
+        };
+        let file = |name: &str| dir.join(format!("49-tasklens-remote-admin{name}.rules"));
+        std::fs::write(file("-1000"), older("alice")).expect("write");
+        std::fs::write(file(""), older("bob")).expect("write");
+        std::fs::write(file("-1001"), "polkit.addRule(1);\n").expect("write");
+        std::fs::write(dir.join("50-other.rules"), older("carol")).expect("write");
+
+        let out = Command::new("sh")
+            .arg(Rig::script())
+            .args(["remote-admin", "refresh"])
+            .envs(rig.setup_envs())
+            .output()
+            .expect("run the script");
+        assert!(out.status.success(), "{out:?}");
+        let read = |path: PathBuf| std::fs::read_to_string(path).expect("read");
+        assert_eq!(read(file("-1000")), rule_text("alice"));
+        assert_eq!(read(file("")), rule_text("bob"));
+        assert!(!file("-1001").exists());
+        assert_eq!(read(dir.join("50-other.rules")), older("carol"));
+        assert!(!rule_text("alice").contains("systemd1"));
+    }
+
     #[test]
     fn script_refuses_a_bad_pkexec_uid() {
         for uid in [None, Some(""), Some("1000 0"), Some("-1"), Some("abc")] {

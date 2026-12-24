@@ -5,6 +5,8 @@ post_install() {
 
 post_upgrade() {
   post_install
+  # Rules files from an older version get the present rule.
+  /usr/lib/tasklens/tasklens-setup remote-admin refresh >/dev/null || true
 }
 
 pre_remove() {
