@@ -3328,6 +3328,11 @@ fn sweep_never_logs_cmdline() {
 
 #[test]
 fn sweep_pss_for_detail_keys() {
+    // A sandbox can leave out the cgroup file system, and the sampler does not open without it.
+    if !Path::new("/sys/fs/cgroup").exists() {
+        eprintln!("skipped: no /sys/fs/cgroup");
+        return;
+    }
     let cache = tempfile::tempdir().expect("tempdir");
     let mut s = sampler(SysRoot::host(), cache.path());
     let key = own_key();
