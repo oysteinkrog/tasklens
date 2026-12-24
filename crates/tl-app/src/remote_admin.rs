@@ -10,7 +10,7 @@
 //! `on` and `off` are one transaction each. The command holds an exclusive `flock` on
 //! `$XDG_RUNTIME_DIR/tasklens/remote-admin.lock` for the whole run. The path is the same for
 //! every `--app-id`, because each user has one rules file per host. A second command waits up to
-//! `LOCK_WAIT`, then fails. Before it changes anything it asks `tasklens-setup remote-admin
+//! `LOCK_WAIT`, then fails. Before `on` changes anything it asks `tasklens-setup remote-admin
 //! state` whether the rules file is present or absent and keeps the answer itself. Then one rule
 //! decides what is undone (leader decisions on tasklens-q4x76.31):
 //!
@@ -29,7 +29,8 @@
 //! - `on` reads the host settings, prints what remote admin reaches and asks for confirmation.
 //!   Then it writes the rule and saves `remote_admin = true`.
 //! - `off` checks that the engine answers, then saves `remote_admin = false` first, which closes
-//!   admission at once, then removes the rule. When the save fails nothing has changed. The save
+//!   admission at once, then removes the rule. Only the removal asks for the password, so a user
+//!   without it can still turn the setting off. When the save fails nothing has changed. The save
 //!   is the commit point, so when removing the rule fails after it nothing is undone: the setting
 //!   stays off and the command says so.
 //! - `status` prints the setting and whether polkit allows the tasklens helper for the engine
@@ -194,8 +195,8 @@ fn reach(host: &str, user: &str) -> String {
         "Remote admin lets tasklens windows on other PCs run administrator actions on {host} \
          without a password prompt: acting on other users' processes and reading their memory, \
          which can hold passwords, changing how system services recover, closing network \
-         connections, reading SMART data from disks, and tasklens setup. Starting, stopping, \
-         enabling and disabling system services still needs the password on {host}.\n\
+         connections and reading SMART data from disks. Starting, stopping, enabling and \
+         disabling system services, and tasklens setup, still need the password on {host}.\n\
          With it on, any program that runs as {user} on {host} can do these actions without a \
          prompt, whether it came through tasklens or not.\n\
          Turn on remote admin on {host}? [y/N] "
@@ -278,14 +279,10 @@ fn turn_on(
 }
 
 fn turn_off(env: &Env<'_>, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, String> {
-    // The engine must answer before the password prompt.
     if Session::open(env)?.get()?.read_only {
         return Err(read_only_text());
     }
-    let rule_file = match env.setup.state() {
-        Ok(rule_file) => rule_file,
-        Err(e) => return not_checked(err, &e),
-    };
+    // Saved before anything asks for the password: a user without it can still turn this off.
     let host = match save(env, false) {
         Ok(host) => host,
         Err(e) => {
@@ -311,17 +308,14 @@ fn turn_off(env: &Env<'_>, out: &mut dyn Write, err: &mut dyn Write) -> Result<u
                  {e}."
             )
             .map_err(write_error)?;
-            if rule_file == RuleFile::Absent {
-                writeln!(err, "There was no polkit rule before.").map_err(write_error)?;
-            } else {
-                writeln!(
-                    err,
-                    "Remote windows get no administrator actions, but other programs that run as \
-                     {} may still. Run tasklens remote-admin off again to remove the rule.",
-                    env.user
-                )
-                .map_err(write_error)?;
-            }
+            writeln!(
+                err,
+                "Remote windows get no administrator actions. If the polkit rule is still there, \
+                 other programs that run as {} may still do them. Run tasklens remote-admin off \
+                 again to remove it.",
+                env.user
+            )
+            .map_err(write_error)?;
             Ok(1)
         }
     }
@@ -1072,7 +1066,6 @@ polkit.addRule(function(action, subject) {{
         return polkit.Result.NOT_HANDLED;
     }}
     if (action.id == \"io.github.oysteinkrog.tasklens.helper\" ||
-        action.id == \"io.github.oysteinkrog.tasklens.setup\" ||
         action.id == \"io.github.oysteinkrog.tasklens.smart\") {{
         return polkit.Result.YES;
     }}
@@ -1556,13 +1549,13 @@ polkit.addRule(function(action, subject) {{
         assert!(engine.remote_admin());
     }
 
-    /// The setting is saved off before the rule is removed, so a failed removal leaves remote
-    /// admin off and says that the rule is still there.
+    /// Security regression: the setting is saved off before anything asks for the password, so a
+    /// user who cannot give it still turns remote admin off, and is told about the rule.
     #[test]
     fn off_with_dismissed_prompt_keeps_the_setting_off() {
         let rig = Rig::new();
         let engine = TestEngine::start(&rig.socket(), true, Saves::Work, 2);
-        let (code, out, err) = rig.run(What::Off, &rig.dismissed_at("off"), &unused_polkit, "");
+        let (code, out, err) = rig.run(What::Off, &dismissed_pkexec(), &unused_polkit, "");
         assert_eq!(code, 1);
         assert_eq!(out, "");
         assert_eq!(
@@ -1570,7 +1563,9 @@ polkit.addRule(function(action, subject) {{
             format!(
                 "tasklens remote-admin: remote_admin is off, but removing the polkit rule failed: \
                  pkexec {SETUP_PATH} remote-admin off exited with 126 (pkexec's code for a \
-                 dismissed password prompt).\nThere was no polkit rule before.\n"
+                 dismissed password prompt).\nRemote windows get no administrator actions. If the \
+                 polkit rule is still there, other programs that run as alice may still do them. \
+                 Run tasklens remote-admin off again to remove it.\n"
             )
         );
         assert!(!engine.remote_admin());
@@ -1607,22 +1602,13 @@ polkit.addRule(function(action, subject) {{
                 )),
                 "{case}: {err}"
             );
-            if prior.is_some() {
-                assert!(
-                    err.ends_with(
-                        "may still. Run tasklens remote-admin off again to remove the rule.\n"
-                    ),
-                    "{case}: {err}"
-                );
-            } else {
-                assert!(
-                    err.ends_with("There was no polkit rule before.\n"),
-                    "{case}: {err}"
-                );
-            }
+            assert!(
+                err.ends_with("Run tasklens remote-admin off again to remove it.\n"),
+                "{case}: {err}"
+            );
             assert_eq!(
                 fs::read_to_string(rig.root().join("log")).expect("log"),
-                "state\noff\n",
+                "off\n",
                 "{case}"
             );
             assert_eq!(rig.rule_file(), None, "{case}");
@@ -1725,8 +1711,7 @@ polkit.addRule(function(action, subject) {{
         }
     }
 
-    /// The script refuses a missing or odd `PKEXEC_UID`, so no rule is written for nobody.
-    /// `refresh`, which the package runs on an upgrade: files from an older version, per user
+    /// `refresh`, which the package runs on an install and an upgrade: files from an older version, per user
     /// and host-wide, get the present rule for the user they name, and a file that names nobody
     /// is removed.
     #[test]
@@ -1761,8 +1746,41 @@ polkit.addRule(function(action, subject) {{
         assert!(!file("-1001").exists());
         assert_eq!(read(dir.join("50-other.rules")), older("carol"));
         assert!(!rule_text("alice").contains("systemd1"));
+        // tasklens-setup can turn off every password prompt, so the rule never covers it.
+        assert!(!rule_text("alice").contains("tasklens.setup"));
     }
 
+    /// Security regression: a file that cannot be rewritten is removed, the others are still
+    /// rewritten, and the exit code tells the package that something failed.
+    #[test]
+    fn refresh_removes_a_file_it_cannot_rewrite_and_reports_it() {
+        let rig = Rig::new();
+        let dir = rig.root().join(RULES_DIR);
+        let file = |name: &str| dir.join(format!("49-tasklens-remote-admin{name}.rules"));
+        for name in ["-1000", "-1001"] {
+            fs::write(file(name), format!("{}// older\n", rule_text("alice"))).expect("write");
+        }
+        // The script writes to this name first; a folder there makes that fail, also for root.
+        fs::create_dir(dir.join("49-tasklens-remote-admin-1000.rules.tmp")).expect("mkdir");
+
+        let out = Command::new("sh")
+            .arg(Rig::script())
+            .args(["remote-admin", "refresh"])
+            .envs(rig.setup_envs())
+            .output()
+            .expect("run the script");
+
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Refreshed"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("could not rewrite"));
+        assert!(!file("-1000").exists());
+        assert_eq!(
+            fs::read_to_string(file("-1001")).expect("read"),
+            rule_text("alice")
+        );
+    }
+
+    /// The script refuses a missing or odd `PKEXEC_UID`, so no rule is written for nobody.
     #[test]
     fn script_refuses_a_bad_pkexec_uid() {
         for uid in [None, Some(""), Some("1000 0"), Some("-1"), Some("abc")] {

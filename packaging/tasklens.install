@@ -1,14 +1,20 @@
 # Arch does not apply presets by itself, so the package does it.
 post_install() {
   systemctl --global preset tasklens-engine.service >/dev/null 2>&1 || true
+  # Rules files from an older version get the present rule. A remove and a new install runs this
+  # function, not post_upgrade.
+  /usr/lib/tasklens/tasklens-setup remote-admin refresh >/dev/null ||
+    echo 'tasklens: the remote-admin rules in /etc/polkit-1/rules.d were not all refreshed. Look at the files 49-tasklens-remote-admin*.rules there.' >&2
 }
 
 post_upgrade() {
   post_install
-  # Rules files from an older version get the present rule.
-  /usr/lib/tasklens/tasklens-setup remote-admin refresh >/dev/null || true
 }
 
+# pacman does not run this on an upgrade.
 pre_remove() {
   systemctl --global disable tasklens-engine.service >/dev/null 2>&1 || true
+  rm -f /etc/polkit-1/rules.d/49-tasklens.rules \
+    /etc/polkit-1/rules.d/49-tasklens-remote-admin.rules \
+    /etc/polkit-1/rules.d/49-tasklens-remote-admin-*.rules
 }

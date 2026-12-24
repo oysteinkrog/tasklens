@@ -273,11 +273,12 @@ linger() {
 
 # ADR-018 Remote root actions: lets the user who asked run tasklens's root actions with no
 # password prompt, from any session, so a tasklens window on another PC can use them over ssh.
-# It covers tasklens's .helper, .setup and .smart polkit actions, not .netmon, whose program is
-# not shipped yet, and nothing of systemd's: starting, stopping,
+# It covers tasklens's .helper and .smart polkit actions. It leaves out .setup, because this
+# script can turn off password prompts for every wheel user, and .netmon, whose program is not
+# shipped yet. It covers nothing of systemd's: starting, stopping,
 # enabling and disabling a system service still needs the password. `tasklens remote-admin on|off` runs
 # this through pkexec and saves remote_admin in engine.toml itself, through the engine socket;
-# this script never writes engine.toml. The command asks `remote-admin state` first and keeps
+# this script never writes engine.toml. `on` asks `remote-admin state` first and keeps
 # the answer itself; to undo a failed change it runs `on` (present) or `off` (absent).
 
 # Sets $user to the name of PKEXEC_UID and $rule to that user's rules file. The name goes
@@ -315,24 +316,24 @@ remote_admin_legacy_is_ours() {
     esac
 }
 
-# Writes the rule for $user to the file $1.
+# Writes the rule for $user to the file $1. Returns 1 when a step fails, also where `set -e` is
+# not in force.
 write_remote_admin_rule() {
     tmp="$1.tmp"
-    cat > "$tmp" <<EOF
+    cat > "$tmp" <<EOF || return 1
 polkit.addRule(function(action, subject) {
     if (subject.user != "$user") {
         return polkit.Result.NOT_HANDLED;
     }
     if (action.id == "io.github.oysteinkrog.tasklens.helper" ||
-        action.id == "io.github.oysteinkrog.tasklens.setup" ||
         action.id == "io.github.oysteinkrog.tasklens.smart") {
         return polkit.Result.YES;
     }
     return polkit.Result.NOT_HANDLED;
 });
 EOF
-    chmod 0644 "$tmp"
-    mv -f "$tmp" "$1"
+    chmod 0644 "$tmp" || return 1
+    mv -f "$tmp" "$1" || return 1
 }
 
 remote_admin_on() {
@@ -343,17 +344,26 @@ remote_admin_on() {
 }
 
 # Rewrites every remote-admin rules file with the present rule, for the user it already names.
-# The package runs this on an upgrade. A file whose user cannot be read is removed: that turns
-# remote admin off there, and `tasklens remote-admin on` turns it on again.
+# The package runs this on an install and an upgrade. A file whose user cannot be read, or that
+# cannot be rewritten, is removed: that turns remote admin off there, and `tasklens remote-admin
+# on` turns it on again. One failure does not stop the rest; the exit code is 1 after any.
 remote_admin_refresh() {
+    failed=0
     for file in "$REMOTE_ADMIN_DIR"/49-tasklens-remote-admin-*.rules "$REMOTE_ADMIN_LEGACY"; do
         [ -e "$file" ] || continue
         user=$(sed -n 's/^ *if (subject\.user != "\([A-Za-z0-9._-]*\)") {$/\1/p' "$file")
         case $user in
-            '' | -* | *[!A-Za-z0-9._-]*) rm -f "$file" ;;
-            *) write_remote_admin_rule "$file" ;;
+            '' | -* | *[!A-Za-z0-9._-]*) rm -f "$file" || failed=1 ;;
+            *)
+                if ! write_remote_admin_rule "$file"; then
+                    failed=1
+                    echo "tasklens-setup: could not rewrite $file, removing it" >&2
+                    rm -f "$file" || echo "tasklens-setup: could not remove $file" >&2
+                fi
+                ;;
         esac
     done
+    [ "$failed" -eq 0 ] || exit 1
     echo 'Refreshed'
 }
 
@@ -361,6 +371,9 @@ remote_admin_off() {
     remote_admin_user
     rm -f "$rule"
     if remote_admin_legacy_is_ours; then rm -f "$REMOTE_ADMIN_LEGACY"; fi
+    if [ -e "$POLKIT_RULE" ]; then
+        echo 'tasklens-setup: "Skip password prompts" is still on for this PC. It is a setting of its own, in Additional Setup.' >&2
+    fi
     echo 'Reverted'
 }
 
