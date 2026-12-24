@@ -47,16 +47,25 @@
       "effects": "the chosen process is gone; the other one still runs",
       "tests": [
         {
-          "id": "tl-app::two_hosts::action_lands_on_its_own_host",
-          "read_on": "",
-          "not_real": [
-            "door: the command is sent by the window's client; no button is pressed",
-            "effect: both processes are ended, so ending the wrong one as well would not be noticed"
-          ],
-          "stand_ins": ["a script stands in for ssh to the second host"]
+          "id": "tl-app::real_window::end_task_ends_the_selected_process_only",
+          "read_on": "2026-12-24",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "F3-nothing-sent",
+              "F3-neighbour"
+            ],
+            "caught": [
+              "F3-nothing-sent",
+              "F3-neighbour"
+            ],
+            "report": "suite-proof/real-window-2026-12-24.json",
+            "name": "end_task_ends_the_selected_process_only"
+          }
         }
       ],
-      "gap": ""
+      "gap": "ending a process on another host is covered only by tl-app::two_hosts::action_lands_on_its_own_host, which sends the command without the window, uses a script in place of ssh, and would not notice that the wrong process ended too"
     },
     {
       "id": "F4",
@@ -75,8 +84,30 @@
       "door": "the tasklens-watch user service",
       "real_inputs": "real memory pressure from the kernel",
       "effects": "one rescue window is open and can end the largest process",
-      "tests": [],
-      "gap": "the tests that start the real programs (tl-app watch_memory.rs, tl-watch watch_memory.rs) are ignored; no default test starts tasklens-watch"
+      "tests": [
+        {
+          "id": "tl-app::real_window::rescue_window_opens_when_memory_runs_out_and_ends_a_process",
+          "read_on": "2026-12-24",
+          "not_real": [
+            "input: the memory figure is a made-up /proc/meminfo, because a real shortage would hit the whole PC",
+            "door: the test starts tasklens-watch itself, not through its systemd user service"
+          ],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "F5-never-low",
+              "F5-no-end"
+            ],
+            "caught": [
+              "F5-never-low",
+              "F5-no-end"
+            ],
+            "report": "suite-proof/real-window-2026-12-24.json",
+            "name": "rescue_window_opens_when_memory_runs_out_and_ends_a_process"
+          }
+        }
+      ],
+      "gap": "the kernel's memory stall trigger (/proc/pressure/memory) is switched off in the test, so only the low-memory check is tested"
     },
     {
       "id": "F6",
@@ -99,8 +130,12 @@
         {
           "id": "tl-app::two_hosts::killed_engine_reconnects",
           "read_on": "",
-          "not_real": ["door: the window's client is used without a window, and no sshd is involved"],
-          "stand_ins": ["a script stands in for ssh and starts tasklens bridge directly"]
+          "not_real": [
+            "door: the window's client is used without a window, and no sshd is involved"
+          ],
+          "stand_ins": [
+            "a script stands in for ssh and starts tasklens bridge directly"
+          ]
         }
       ],
       "gap": "a real sshd on localhost would close the ssh part"
@@ -165,15 +200,24 @@
       "tests": [
         {
           "id": "tl-app::real_single_instance::second_instance_forwards_and_exits",
-          "read_on": "",
-          "not_real": [
-            "runs: returns early and passes when there is no display or no dbus-daemon, so a pass can mean nothing was tested",
-            "contained: with a display it opens a window on the screen in use"
-          ],
-          "stand_ins": []
+          "read_on": "2026-12-24",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "F12-not-forwarded",
+              "F12-second-window"
+            ],
+            "caught": [
+              "F12-not-forwarded",
+              "F12-second-window"
+            ],
+            "report": "suite-proof/real-window-2026-12-24.json",
+            "name": "second_instance_forwards_and_exits"
+          }
         }
       ],
-      "gap": ""
+      "gap": "the test desktop has no window manager, so it does not check that the open window comes to the front"
     },
     {
       "id": "F13",
@@ -186,7 +230,9 @@
         {
           "id": "tl-app::settings_store::corrupt_file_renamed",
           "read_on": "",
-          "not_real": ["door: calls the store directly; the program is not restarted"],
+          "not_real": [
+            "door: calls the store directly; the program is not restarted"
+          ],
           "stand_ins": []
         }
       ],

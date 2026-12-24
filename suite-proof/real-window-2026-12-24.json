@@ -1,0 +1,266 @@
+{
+ "out": "/var/tmp/claude/tl-suite/prove1/sabotage",
+ "runs": 1,
+ "breaks": [
+  {
+   "id": "F2-cpu",
+   "file": "crates/tl-collect/src/proc/sweep.rs",
+   "claim": "a row shows half the CPU a process uses",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "processes_tab_shows_running_processes_with_cpu_and_memory": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'processes_tab_shows_running_processes_with_cpu_and_memory' (4) panicked at crates/tl-app/tests/real_window.rs:38:29:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F2-memory",
+   "file": "crates/tl-collect/src/proc/sweep.rs",
+   "claim": "a row shows half the memory a process holds",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "processes_tab_shows_running_processes_with_cpu_and_memory": {
+     "reading": "NOT READ"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F2-jump",
+   "file": "crates/tl-ui-procs/src/pages/processes/jump.rs",
+   "claim": "going to a process below another one in the same unit does not open its parents (bug tasklens-7z7nn)",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "processes_tab_shows_running_processes_with_cpu_and_memory": {
+     "reading": "NOT READ"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F3-nothing-sent",
+   "file": "crates/tl-ops/src/process.rs",
+   "claim": "End task reports success and sends nothing",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "end_task_ends_the_selected_process_only": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'end_task_ends_the_selected_process_only' (4) panicked at crates/tl-app/tests/real_window.rs:128:29:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F3-neighbour",
+   "file": "crates/tl-ops/src/process.rs",
+   "claim": "End task also ends the process after the chosen one",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "end_task_ends_the_selected_process_only": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'end_task_ends_the_selected_process_only' (4) panicked at crates/tl-app/tests/real_window.rs:131:9:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F12-not-forwarded",
+   "file": "crates/tl-app/src/single_instance.rs",
+   "claim": "the second copy does not pass on which process to show",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "second_instance_forwards_and_exits": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'second_instance_forwards_and_exits' (4) panicked at crates/tl-app/tests/desktop/mod.rs:279:13:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F12-second-window",
+   "file": "crates/tl-app/src/main.rs",
+   "claim": "the second copy opens a window of its own",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "second_instance_forwards_and_exits": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'second_instance_forwards_and_exits' (4) panicked at crates/tl-app/tests/real_single_instance.rs:261:29:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F5-never-low",
+   "file": "crates/tl-watch/src/watch_memory.rs",
+   "claim": "the watcher never calls the memory low",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "rescue_window_opens_when_memory_runs_out_and_ends_a_process": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'rescue_window_opens_when_memory_runs_out_and_ends_a_process' (6) panicked at crates/tl-app/tests/desktop/mod.rs:240:41:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F5-no-end",
+   "file": "crates/tl-ui/src/windows/low_memory.rs",
+   "claim": "End task on the highlighted row of the rescue window does nothing",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "rescue_window_opens_when_memory_runs_out_and_ends_a_process": {
+     "reading": "NOTICED",
+     "failed": 1,
+     "runs": 1,
+     "reached": true,
+     "message": "thread 'rescue_window_opens_when_memory_runs_out_and_ends_a_process' (6) panicked at crates/tl-app/tests/real_window.rs:169:13:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  }
+ ],
+ "baseline": {
+  "processes_tab_shows_running_processes_with_cpu_and_memory": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 1
+  },
+  "end_task_ends_the_selected_process_only": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 1
+  },
+  "rescue_window_opens_when_memory_runs_out_and_ends_a_process": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 1
+  },
+  "second_instance_forwards_and_exits": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 1
+  }
+ },
+ "final": {
+  "named_not_passing": {
+   "processes_tab_shows_running_processes_with_cpu_and_memory": "F2-cpu"
+  }
+ },
+ "restored": true,
+ "left_behind_listed": "from git status; paths git ignores are not listed",
+ "reading": {
+  "processes_tab_shows_running_processes_with_cpu_and_memory": {
+   "tags": [
+    "NOT COUNTED"
+   ],
+   "since_break": "F2-cpu"
+  },
+  "end_task_ends_the_selected_process_only": {
+   "tags": [],
+   "noticed": [
+    "F3-nothing-sent",
+    "F3-neighbour"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  },
+  "rescue_window_opens_when_memory_runs_out_and_ends_a_process": {
+   "tags": [],
+   "noticed": [
+    "F5-never-low",
+    "F5-no-end"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  },
+  "second_instance_forwards_and_exits": {
+   "tags": [],
+   "noticed": [
+    "F12-not-forwarded",
+    "F12-second-window"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  }
+ }
+}
