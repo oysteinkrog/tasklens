@@ -34,7 +34,7 @@ exclude = ["third_party"]
 
 [workspace.package]
 edition = "2024"
-version = "1.5.2"
+version = "1.7.0"
 publish = false
 
 [workspace.dependencies]
