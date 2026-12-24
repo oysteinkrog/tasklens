@@ -71,6 +71,13 @@ stop, leave the bead open, and report the question in your final message.
   `heavy-build cargo ltest -p tl-ui-kit --test kit -- badge::`. The headless screenshot binaries
   (`render`, in kit, chart, table, perf) need `--features render-tests`. A crate that depends on
   another UI crate rebuilds when that crate changes, so use the same `-p` list in both commands.
+- Three tl-app test targets start the real programs and run only at the office: `two_hosts` (needs
+  `target/debug/tasklens-engine`, so run `heavy-build cargo build -p tl-server --bin tasklens-engine`
+  first), `real_window` (needs `target/debug/tasklens-watch`: `heavy-build cargo build -p tl-watch`)
+  and `real_single_instance`. The last two need user namespaces, `Xvfb`, `xdotool` and `xclip`.
+  Run them in a command of their own:
+  `JOB_LOCAL=1 heavy-build cargo test --locked -p tl-app --test two_hosts --test real_window --test real_single_instance`.
+  Name the other tl-app targets in a second command without `JOB_LOCAL`, so they can go to the pool.
 - The aliases pass `--locked`, which fails when Cargo.lock must change. A bead that changes
   dependencies runs plain `cargo` once to update Cargo.lock and commits it.
 - Bench and profiling builds use the `perf` profile (thin LTO, ADR-002). Packaging (PKGBUILD) still builds `--release`.

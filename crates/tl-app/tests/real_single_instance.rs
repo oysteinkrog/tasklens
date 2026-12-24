@@ -1,19 +1,21 @@
 //! Single instance on a real bus (E33-009, ADR-010 Verification).
 //!
 //! Each test starts its own `dbus-daemon`, so it never touches a running tasklens or anything
-//! else on the user's session bus. The ignored test needs `dbus-daemon`; the forwarding test
-//! needs `dbus-daemon` and a display and is skipped without them.
+//! else on the user's session bus. The forwarding test starts the real program twice on a private
+//! desktop (`desktop/mod.rs`).
 
 #[allow(dead_code, reason = "the tests use only part of the module")]
 #[path = "../src/single_instance.rs"]
 mod single_instance;
 
+mod desktop;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use desktop::{Desktop, cell, in_own_namespace};
 use single_instance::{Forward, Outcome, acquire_on, object_path};
 use tl_model::command::{AppRequest, Tab};
 use zbus::blocking::Connection;
@@ -244,98 +246,25 @@ mod erased_body {
     }
 }
 
-/// Waits up to `limit` for `done`, checking every 50 ms.
-fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < limit {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    done()
-}
-
-fn log_contains(logs_dir: &Path, needle: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(logs_dir) else {
-        return false;
-    };
-    entries
-        .flatten()
-        .any(|entry| std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(needle)))
-}
-
-/// True when a display and `dbus-daemon` are present, so the end-to-end test can run.
-fn can_run_end_to_end() -> bool {
-    let display = ["WAYLAND_DISPLAY", "DISPLAY"]
-        .iter()
-        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()));
-    let daemon = Command::new("dbus-daemon")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    display && daemon
-}
-
+/// Flow F12: starting Tasklens again acts on the open window and opens no second one.
 #[test]
 fn second_instance_forwards_and_exits() {
-    if !can_run_end_to_end() {
-        eprintln!("skipped: needs dbus-daemon and a display");
-        return;
-    }
-    let bus = PrivateBus::start();
-    let home = tempfile::tempdir().expect("tempdir");
-    let command = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tasklens"));
-        command
-            .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
-            .env("XDG_CONFIG_HOME", home.path().join("config"))
-            .env("XDG_STATE_HOME", home.path().join("state"))
-            .env("XDG_CACHE_HOME", home.path().join("cache"))
-            .env("TASKLENS_LOG", "info")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
-    };
-    let mut first = command().spawn().expect("start the first copy");
+    in_own_namespace("second_instance_forwards_and_exits", false, || {
+        let desk = Desktop::start();
+        let target = desk.named("tlsecond", "sleep", &["600"]);
+        let mut first = desk.program("tasklens", &["--tab", "performance"]);
+        desk.focus_window("^tasklens");
 
-    let client = bus.connect();
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&client).expect("bus proxy");
-    let owned = wait_for(Duration::from_secs(30), || {
-        dbus.name_has_owner(single_instance::BUS_NAME.try_into().expect("bus name"))
-            .unwrap_or(false)
+        let pid = target.pid().to_string();
+        let mut second = desk.program("tasklens", &["--select-pid", &pid]);
+        let status = second.wait(Duration::from_secs(5));
+        let status = status.expect("the second copy did not exit within 5 s");
+        assert!(status.success(), "the second copy exited with {status}");
+
+        // The open window went from Performance to the process the second copy named.
+        let row = desk.row_of(target.pid());
+        assert_eq!(cell(&row, "Name"), "tlsecond", "{row:?}");
+        assert!(first.running(), "the first copy ended");
+        assert_eq!(desk.windows("^tasklens").len(), 1, "a second window opened");
     });
-    if !owned {
-        let _ = first.kill();
-        let _ = first.wait();
-        panic!("the first copy did not take the bus name");
-    }
-
-    let mut second = command()
-        .args(["--tab", "services"])
-        .spawn()
-        .expect("start the second copy");
-    let mut status = None;
-    wait_for(Duration::from_secs(1), || {
-        status = second.try_wait().expect("second copy status");
-        status.is_some()
-    });
-    if status.is_none() {
-        let _ = second.kill();
-        let _ = second.wait();
-    }
-
-    let logs_dir = home.path().join("state/tasklens/logs");
-    let logged = wait_for(Duration::from_secs(5), || {
-        log_contains(&logs_dir, "D-Bus Activate received")
-    });
-    let _ = first.kill();
-    let _ = first.wait();
-
-    let status = status.expect("the second copy did not exit within 1 s");
-    assert!(status.success(), "the second copy exited with {status}");
-    assert!(logged, "the first copy did not log Activate");
 }
