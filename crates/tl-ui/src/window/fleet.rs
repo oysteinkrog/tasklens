@@ -390,6 +390,10 @@ struct HostBlock {
 }
 
 impl HostBlock {
+    fn matches_filters(&self) -> bool {
+        self.revealed || self.member
+    }
+
     fn group_key(&self, grouped: bool) -> Option<Arc<str>> {
         if grouped { self.group.clone() } else { None }
     }
@@ -424,11 +428,7 @@ enum ListItem {
 
 impl VisibleList {
     fn rebuild(&mut self) {
-        let mut blocks: Vec<_> = self
-            .blocks
-            .iter()
-            .filter(|b| b.revealed || b.member)
-            .collect();
+        let mut blocks: Vec<_> = self.blocks.iter().filter(|b| b.matches_filters()).collect();
         if self.grouped {
             // Stable sorting preserves the active sort within each configured role.
             blocks.sort_by_key(|b| b.group_rank);
@@ -523,7 +523,14 @@ impl FleetPage {
     fn restore_list(&mut self, anchor: interaction::Anchor, cx: &mut App) {
         self.list.restore(anchor, cx);
         for view in self.queue_status.iter().chain(&self.panel) {
-            let ids = self.list.order.iter().map(|(id, _)| id.clone()).collect();
+            // Folded hosts still match. Device rows never add workers.
+            let ids = self
+                .list
+                .blocks
+                .iter()
+                .filter(|b| b.matches_filters())
+                .map(|b| b.id.clone())
+                .collect();
             view.update(cx, |view, cx| view.set_visible_hosts(Some(ids), cx));
         }
     }

@@ -318,6 +318,107 @@ fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn queue_line_and_worker_counts_follow_presets_and_filters(cx: &mut TestAppContext) {
+    use std::time::{Instant, UNIX_EPOCH};
+    use tl_ui_settings::fleet::WorkloadSource;
+
+    cx.executor().allow_parking();
+    let mut rig = boot(cx, &["home", "other"]);
+    for engine in rig.remotes.values().chain([&rig.local]) {
+        reconnect_fleet(engine);
+    }
+    let mut snapshot: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tl-queue/tests/fixtures/jobd-snapshot-fixture.json"
+    ))
+    .unwrap();
+    snapshot["observed_at"] = UNIX_EPOCH.elapsed().unwrap().as_secs().into();
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |data| {
+            let settings = &mut data.settings;
+            settings.local.group = Some("Desk".into());
+            settings.fleet.worker_map = serde_json::from_value(serde_json::json!([
+                {"source_id":"office", "worker_id":"local", "host_id":"local"},
+                {"source_id":"office", "worker_id":"home", "host_id":settings.hosts[0].id},
+                {"source_id":"office", "worker_id":"mizar", "host_id":settings.hosts[1].id}
+            ]))
+            .unwrap();
+            settings.fleet.workload_sources.push(WorkloadSource {
+                id: "office".into(),
+                command: vec!["/usr/bin/printf".into(), "%s".into(), snapshot.to_string()],
+                refresh_seconds: 30,
+                timeout_seconds: 2,
+            });
+        });
+    });
+    rig.draw();
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    rig.local.publish_with(|s| health(s, None, FleetTone::Calm));
+    rig.remotes["home"].publish_with(|s| fleet_cards(s, 12., 2, &[0, 1]));
+    rig.remotes["other"].publish_with(|s| fleet_cpu(s, 90.));
+    let until = Instant::now() + Duration::from_secs(8);
+    let fresh = |r: &Rig| {
+        r.vcx.read_entity(&r.main, |m, cx| {
+            m.fleet_page
+                .read(cx)
+                .queues
+                .read(cx)
+                .queues()
+                .any(|(_, q)| q.fresh(Instant::now()).is_some())
+        })
+    };
+    while !fresh(&rig) {
+        assert!(Instant::now() < until, "fixture provider did not respond");
+        std::thread::sleep(Duration::from_millis(10));
+        rig.vcx.run_until_parked();
+    }
+    rig.draw();
+    let check = |r: &mut Rig, line: bool, panel: bool| {
+        assert!(fresh(r));
+        assert_eq!(r.vcx.debug_bounds("FleetQueueLine").is_some(), line);
+        assert_eq!(r.vcx.debug_bounds("FleetWorkloads").is_some(), panel);
+    };
+    check(&mut rig, true, true);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
+    check(&mut rig, false, false);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-gpu");
+    check(&mut rig, false, false);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    check(&mut rig, false, true);
+
+    let workers = |r: &Rig, shown: usize| {
+        r.vcx.read_entity(&r.main, |m, cx| {
+            let messages = m.fleet_page.read(cx).queue_messages(cx);
+            assert_eq!(messages.len(), 1);
+            assert!(
+                messages[0].contains(&format!("6 waiting. {shown} of 5 workers shown here")),
+                "{messages:?}"
+            );
+        });
+    };
+    workers(&rig, 3);
+    fleet_click(&mut rig, "fleet-low-cpu");
+    assert_eq!(labels(&rig).len(), 2);
+    workers(&rig, 2);
+    fleet_click(&mut rig, "FleetGrouping");
+    fleet_click(&mut rig, "FleetFoldCalm");
+    assert!(rig.vcx.debug_bounds("FleetFold-Desk").is_some());
+    assert_eq!(labels(&rig).len(), 1);
+    workers(&rig, 2);
+    let disclosure = format!("FleetDisclosure-{}", fleet_ids(&rig)[1]).leak();
+    fleet_click(&mut rig, disclosure);
+    assert_eq!(labels(&rig).len(), 3);
+    workers(&rig, 2);
+    fleet_click(&mut rig, "FleetFold-Desk");
+    assert_eq!(labels(&rig).len(), 4);
+    workers(&rig, 2);
+    fleet_click(&mut rig, "fleet-low-cpu");
+    workers(&rig, 3);
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
+    check(&mut rig, true, true);
+}
+
+#[gpui_kit::test]
 fn preset_parts_and_rows_change_once(cx: &mut TestAppContext) {
     use FleetTone::*;
     use RuleSource::{Cpu, Disk, MemStall};
