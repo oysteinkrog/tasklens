@@ -7997,6 +7997,7 @@ dependencies = [
  "tl-tray",
  "tl-ui",
  "tl-ui-settings",
+ "tl-ui-testkit",
  "toml 1.1.6+spec-1.1.0",
  "tracing",
  "tracing-appender",

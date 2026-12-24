@@ -502,6 +502,16 @@ pub struct FleetPage {
 }
 
 impl FleetPage {
+    #[cfg(feature = "bench")]
+    pub fn bench_scroll(&self) -> gpui_kit::ScrollHandle {
+        self.list.scroll.clone()
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn bench_low_cpu(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.edit_filters(|filters| filters.low_cpu = enabled, cx);
+    }
+
     fn sync_parts(&mut self, cx: &mut App) {
         let parts = self.preset.parts;
         if parts.workloads {
