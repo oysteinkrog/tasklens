@@ -424,7 +424,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "real system: opens a NETLINK_ROUTE socket"]
     fn real_loopback() {
         let mut dump = AddrDump::open().unwrap();
         let mut out = Vec::new();

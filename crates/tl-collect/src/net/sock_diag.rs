@@ -570,7 +570,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "real system: opens a NETLINK_SOCK_DIAG socket"]
     fn dump_all_clears_out() {
         let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut diag = SockDiag::open().unwrap();

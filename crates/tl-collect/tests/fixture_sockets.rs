@@ -1,6 +1,5 @@
 //! sock_diag tests (E06-003) and socket map tests (E06-004). The `real_*` tests open a
-//! NETLINK_SOCK_DIAG socket or walk /proc on the real system and run with
-//! `cargo test -p tl-collect -- --ignored`.
+//! NETLINK_SOCK_DIAG socket or walk /proc on the real system. They only read.
 
 // The helpers below are not `#[test]` functions, so `allow-unwrap-in-tests` does not cover them.
 #![allow(clippy::unwrap_used)]
@@ -30,7 +29,6 @@ fn dump_all() -> Vec<SockRecord> {
 }
 
 #[test]
-#[ignore = "real system: opens a NETLINK_SOCK_DIAG socket"]
 fn real_dump_sees_tcp_listener() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -47,7 +45,6 @@ fn real_dump_sees_tcp_listener() {
 }
 
 #[test]
-#[ignore = "real system: opens a NETLINK_SOCK_DIAG socket"]
 fn real_dump_sees_udp6() {
     let socket = UdpSocket::bind("[::1]:0").unwrap();
     let port = socket.local_addr().unwrap().port();
@@ -63,7 +60,6 @@ fn real_dump_sees_udp6() {
 }
 
 #[test]
-#[ignore = "real system: opens a NETLINK_SOCK_DIAG socket"]
 fn real_tcp_info_bytes_acked() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server_port = listener.local_addr().unwrap().port();
@@ -96,8 +92,11 @@ fn real_tcp_info_bytes_acked() {
 }
 
 #[test]
-#[ignore = "real system: walks /proc/<pid>/fd, must run as a normal user"]
 fn real_socket_map_pid1_restricted() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: running as root");
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let inode = rustix::fs::fstat(&listener).unwrap().st_ino;
 

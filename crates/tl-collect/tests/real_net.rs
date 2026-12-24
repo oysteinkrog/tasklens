@@ -1,5 +1,4 @@
-//! Real-system network tests. They only read. Run with
-//! `cargo test -p tl-collect --test real_net -- --ignored`.
+//! Real-system network tests. They only read.
 use tl_collect::net::nl80211::Nl80211;
 
 /// The ifindex of every interface that has `/sys/class/net/<if>/phy80211`.
@@ -15,7 +14,6 @@ fn sysfs_wifi_ifindexes() -> Vec<u32> {
 }
 
 #[test]
-#[ignore = "real system: opens a NETLINK_GENERIC socket and dumps nl80211"]
 fn nl80211_open_real() {
     let wifi = sysfs_wifi_ifindexes();
     let Some(mut nl) = Nl80211::open().expect("open") else {

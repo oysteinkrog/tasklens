@@ -1,5 +1,6 @@
-//! Real-system tests that read restricted or kernel-dependent /proc data. Run with
-//! `cargo test -p tl-collect --test real_restricted -- --ignored`.
+//! Real-system tests that read restricted or kernel-dependent /proc data. As root nothing is
+//! restricted, so most return early there and check nothing. The ignored ones need a program or a
+//! session that not every machine has.
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 
@@ -38,7 +39,6 @@ fn kernel_version() -> Option<(u32, u32)> {
 /// R-268: the kernel's `st_size` count is shown for any owner. Since kernel 6.2 `st_size` of
 /// another user's fd dir gives the count even though readdir there gives EACCES.
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn fdcount_pid1_other_user() {
     if rustix::process::geteuid().is_root() {
         eprintln!("skipped: running as root");
@@ -60,7 +60,6 @@ fn fdcount_pid1_other_user() {
 
 /// Settles U-34: `st_size` of /proc/<pid>/fd gives the count on this kernel.
 #[test]
-#[ignore = "real system: kernel dependent"]
 fn fdcount_st_size_works_on_this_kernel() {
     let before = fd_count_fallbacks();
     let mut children: Vec<Child> = (0..20).map(|_| spawn_sleep()).collect();
@@ -86,7 +85,6 @@ fn fdcount_st_size_works_on_this_kernel() {
 
 /// PROC-030: PSS of another user's process is Restricted, never zero.
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn rollup_pid1_restricted() {
     use tl_collect::SysRoot;
     use tl_collect::proc::pid_stat::read_start_ticks;
@@ -114,7 +112,6 @@ fn rollup_pid1_restricted() {
 
 /// PROC-027: the exe link of another user's process is Restricted.
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn meta_pid1_exe_restricted() {
     use tl_collect::proc::meta::{ExeLink, MetaCache, ReadBufs};
     use tl_model::ids::ProcessKey;
@@ -138,7 +135,6 @@ fn meta_pid1_exe_restricted() {
 
 /// PROC-081: the memory maps of another user's process are Restricted.
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn smaps_pid1_restricted() {
     use tl_collect::proc::smaps::{SmapsRead, read_smaps};
 
@@ -158,7 +154,6 @@ fn smaps_pid1_restricted() {
 /// PROC-080: the open fds of another user's process are Restricted without the helper
 /// (security regression).
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn fds_pid1_restricted() {
     use tl_collect::SysRoot;
     use tl_collect::proc::detail::{DetailRead, read_fds};
@@ -187,7 +182,6 @@ fn fds_pid1_restricted() {
 /// PROC-081: the memory maps of another user's process are Restricted without the helper
 /// (security regression).
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn maps_pid1_restricted() {
     use tl_collect::SysRoot;
     use tl_collect::proc::detail::{DetailRead, read_maps};
@@ -291,7 +285,6 @@ fn two_sweeps(
 /// ADR-016, PROC-002, PROC-031: another user's io counters are Restricted, never a measured zero
 /// (security regression). Failures print pid and comm only (ADR-015).
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn other_user_io_restricted_not_zero() {
     use tl_collect::apps::classify::ProtectInputs;
     use tl_model::process::ProcFlags;
@@ -352,7 +345,6 @@ fn other_user_io_restricted_not_zero() {
 
 /// PROC-031, PROC-035: the test's own process has io rates, a CPU share and an fd count.
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn own_process_io_valid() {
     use tl_collect::apps::classify::ProtectInputs;
     use tl_model::validity::{ProcessField, Validity};
@@ -448,7 +440,6 @@ fn pacman_owns_itself() {
 /// PROC-083: the environment of another user's process is Restricted without the helper
 /// (security regression).
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn environ_pid1_restricted() {
     use tl_collect::SysRoot;
     use tl_collect::proc::detail::{EnvInfo, EnvRead, read_environ};
@@ -476,7 +467,6 @@ fn environ_pid1_restricted() {
 /// PROC-078: the working directory of another user's process is Restricted without the helper
 /// (security regression).
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn cwd_pid1_restricted() {
     use tl_collect::proc::detail::{LinkRead, read_cwd, read_root};
 
@@ -507,7 +497,6 @@ fn pid1_key() -> tl_model::ids::ProcessKey {
 
 /// PROC-074: the exe of another user's process is denied, so an absolute argv0 stands in.
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn hash_pid1_argv_fallback() {
     use tl_collect::SysRoot;
     use tl_collect::hash::{HashCache, hash_process_exe};
@@ -532,7 +521,6 @@ fn hash_pid1_argv_fallback() {
 }
 
 #[test]
-#[ignore = "real system: needs a non-root user"]
 fn hash_pid1_no_argv_unavailable() {
     use tl_collect::SysRoot;
     use tl_collect::hash::{HashCache, HashError, hash_process_exe};
