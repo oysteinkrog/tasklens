@@ -1,5 +1,5 @@
 //! UI-FLT-003. Run with the perf profile on a private KWin output.
-use gpui_kit::{App, AppContext as _, Entity, QuitMode, Window, point, px};
+use gpui_kit::{App, Entity, QuitMode, Window, point, px};
 use rustix::time::{ClockId, clock_gettime};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -142,9 +142,12 @@ fn run(cx: &mut App) {
     let mut env = AppEnv::test();
     let hosts = engines.clone();
     env.hosts = Some(HostsApi {
-        connect: Arc::new(
-            move |entry| Ok(hosts[entry.name[1..].parse::<usize>().unwrap()].clone()),
-        ),
+        connect: Arc::new(move |entry| {
+            Ok(hosts[entry.name[1..]
+                .parse::<usize>()
+                .expect("fixture host number")]
+            .clone())
+        }),
         sync: Arc::new(|_| Vec::new()),
         status: Arc::new(|_| Some(HostLinkStatus::Connected)),
         remove: Arc::new(|_| true),
@@ -165,9 +168,14 @@ fn run(cx: &mut App) {
             startup_toasts: Vec::new(),
         },
     );
-    let handle = open_main_window(cx).unwrap();
-    let page = main_window_view(cx).unwrap().read(cx).fleet_page.clone();
-    let budget = FrameBudget::from_env_value(std::env::var_os(REFRESH_ENV).as_deref()).unwrap();
+    let handle = open_main_window(cx).expect("open fleet window");
+    let page = main_window_view(cx)
+        .expect("main window")
+        .read(cx)
+        .fleet_page
+        .clone();
+    let budget = FrameBudget::from_env_value(std::env::var_os(REFRESH_ENV).as_deref())
+        .expect("output refresh rate");
     let clocks = BenchClocks {
         thread_cpu_ns: || clock(ClockId::ThreadCPUTime),
         process_cpu_ns: || clock(ClockId::ProcessCPUTime),
@@ -190,14 +198,14 @@ fn run(cx: &mut App) {
             }
             .arm(window, probe.clone());
         })
-        .unwrap();
+        .expect("start the frame probe");
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs(5)).await;
         handle.update(cx, |_, window, cx| {
             assert!(window.is_window_active());
             assert_eq!(page.read(cx).rows(cx).len(), 15);
             assert!(page.read(cx).preset().heat);
-        }).unwrap();
+        }).expect("check the warmed up window");
         probe.borrow_mut().reset();
         let start = Instant::now();
         let memory = std::thread::spawn(move || {
@@ -211,10 +219,10 @@ fn run(cx: &mut App) {
         let probe = probe.borrow();
         let cpu = probe.cpu_ns();
         let intervals = probe.intervals_ns();
-        let pss = memory.join().unwrap();
+        let pss = memory.join().expect("PSS sampler");
         assert!(pss.iter().all(|v| *v > 0.));
         assert!(!cpu.is_empty() && cpu.len() < budget.capacity);
-        println!("hz={} frames={} cpu_ms={:?} interval_ms={:?} missed_long={:?} cpu_over_6.94={} pss_mb={pss:?}",
+        eprintln!("hz={} frames={} cpu_ms={:?} interval_ms={:?} missed_long={:?} cpu_over_6.94={} pss_mb={pss:?}",
             budget.refresh_hz, cpu.len(), percentiles_ms(cpu), percentiles_ms(intervals),
             count_missed(intervals, &budget), cpu.iter().filter(|&&v| v > 6_940_000).count());
         cx.update(|cx| cx.quit());
@@ -226,7 +234,7 @@ fn run(cx: &mut App) {
 fn fleet_frames() {
     assert!(
         std::env::var("WAYLAND_DISPLAY")
-            .unwrap()
+            .expect("private display socket")
             .ends_with("/tasklens-fleet-bench")
     );
     gpui_kit::application()
