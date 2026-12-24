@@ -422,6 +422,11 @@ fn table_scroll_bounces_at_1200_px_per_s(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    // No more samples: one that lands just before the last draw re-sorts the table, which then
+    // follows its top row (UI-PRC-010), and that would count as scrolling.
+    engine.stop();
+    draw(&mut vcx);
+
     let scroller = vcx.update(|_, cx| Rc::new(RefCell::new(TableScroller::new(&page, cx))));
     let handle = vcx.update(|_, cx| page.read(cx).scroll_handle(cx));
     let offset = || -f32::from(handle.0.borrow().base_handle.offset().y);
@@ -448,7 +453,6 @@ fn table_scroll_bounces_at_1200_px_per_s(cx: &mut TestAppContext) {
     assert!((bottom - max).abs() < 0.5, "stopped at {bottom}, max {max}");
     vcx.update(|_, cx| scroller.borrow_mut().frame(OUTPUT_PERIOD_NS, cx));
     assert!(offset() < bottom, "moves upward after the bottom");
-    engine.stop();
 }
 
 #[gpui_kit::test]
