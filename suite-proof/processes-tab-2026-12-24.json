@@ -1,0 +1,98 @@
+{
+ "out": "/var/tmp/claude/tl-suite/prove1/sabotage-f2",
+ "runs": 2,
+ "breaks": [
+  {
+   "id": "F2-cpu",
+   "file": "crates/tl-collect/src/proc/sweep.rs",
+   "claim": "a row shows half the CPU a process uses",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "processes_tab_shows_running_processes_with_cpu_and_memory": {
+     "reading": "NOTICED",
+     "failed": 2,
+     "runs": 2,
+     "reached": true,
+     "message": "thread 'processes_tab_shows_running_processes_with_cpu_and_memory' (6) panicked at crates/tl-app/tests/real_window.rs:104:13:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F2-memory",
+   "file": "crates/tl-collect/src/proc/sweep.rs",
+   "claim": "a row shows half the memory a process holds",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "processes_tab_shows_running_processes_with_cpu_and_memory": {
+     "reading": "NOTICED",
+     "failed": 2,
+     "runs": 2,
+     "reached": true,
+     "message": "thread 'processes_tab_shows_running_processes_with_cpu_and_memory' (6) panicked at crates/tl-app/tests/real_window.rs:114:13:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  },
+  {
+   "id": "F2-jump",
+   "file": "crates/tl-ui-procs/src/pages/processes/jump.rs",
+   "claim": "going to a process below another one in the same unit does not open its parents (bug tasklens-7z7nn)",
+   "tripwire": true,
+   "tripwire_at_top_level": false,
+   "void": false,
+   "tests": {
+    "processes_tab_shows_running_processes_with_cpu_and_memory": {
+     "reading": "NOTICED",
+     "failed": 2,
+     "runs": 2,
+     "reached": true,
+     "message": "thread 'processes_tab_shows_running_processes_with_cpu_and_memory' (6) panicked at crates/tl-app/tests/desktop/mod.rs:300:13:"
+    }
+   },
+   "suite": null,
+   "left_behind": [],
+   "withdrawn": []
+  }
+ ],
+ "baseline": {
+  "processes_tab_shows_running_processes_with_cpu_and_memory": {
+   "status": "ok",
+   "failed": 0,
+   "runs": 2
+  }
+ },
+ "final": {
+  "named_not_passing": {}
+ },
+ "restored": true,
+ "left_behind_listed": "from git status; paths git ignores are not listed",
+ "reading": {
+  "processes_tab_shows_running_processes_with_cpu_and_memory": {
+   "tags": [],
+   "noticed": [
+    "F2-cpu",
+    "F2-memory",
+    "F2-jump"
+   ],
+   "noticed_sometimes": [],
+   "failed_without_running_it": [],
+   "invalid": [],
+   "ran_and_missed": [],
+   "reach_unknown": [],
+   "never_ran": [],
+   "alone_on": [],
+   "a_real_test_also_failed_on": [],
+   "only_other_tests_failed_on": [],
+   "covered_by": {}
+  }
+ }
+}

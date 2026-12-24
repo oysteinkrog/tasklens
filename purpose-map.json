@@ -27,16 +27,27 @@
       "effects": "a process that was just started has a row with its name, CPU and memory",
       "tests": [
         {
-          "id": "tl-app::live_engine::processes_tab_fills_from_real_engine",
-          "read_on": "",
-          "not_real": [
-            "door: builds the window inside the test process; the tasklens program is never started",
-            "input: the engine reads a copied fixture folder, not a live /proc"
-          ],
-          "stand_ins": []
+          "id": "tl-app::real_window::processes_tab_shows_running_processes_with_cpu_and_memory",
+          "read_on": "2026-12-24",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": [
+              "F2-cpu",
+              "F2-memory",
+              "F2-jump"
+            ],
+            "caught": [
+              "F2-cpu",
+              "F2-memory",
+              "F2-jump"
+            ],
+            "report": "suite-proof/processes-tab-2026-12-24.json",
+            "name": "processes_tab_shows_running_processes_with_cpu_and_memory"
+          }
         }
       ],
-      "gap": "the full path from a live /proc to a drawn row is not tested"
+      "gap": "disk, network and GPU columns are not compared with the kernel's figures"
     },
     {
       "id": "F3",
