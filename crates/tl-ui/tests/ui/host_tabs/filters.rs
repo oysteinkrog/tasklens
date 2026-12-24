@@ -320,7 +320,7 @@ fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn preset_parts_and_rows_change_once(cx: &mut TestAppContext) {
     use FleetTone::*;
-    use RuleSource::*;
+    use RuleSource::{Cpu, Disk, MemStall};
     let mut rig = fixture(cx, &["legacy", "busy", "stall", "saturated", "low"]);
     rig.local.publish_with(|s| health(s, None, Calm));
     rig.remotes["legacy"].set_capabilities(Default::default());
@@ -382,22 +382,28 @@ fn preset_parts_and_rows_change_once(cx: &mut TestAppContext) {
         r.vcx
             .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).draws)
     };
-    let switch = |r: &mut Rig, item| {
-        fleet_click(r, "TlSelect-FleetPreset");
-        let before = draws(r);
-        fleet_click(r, item);
-        r.draw();
-        assert_eq!(draws(r), before + 1, "{item}");
-    };
     check(&mut rig, true, true, &[0, 1, 2, 3, 4, 5]);
-    switch(&mut rig, "FleetPreset-fleet-preset-trouble");
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
     check(&mut rig, true, false, &[3, 1]);
-    switch(&mut rig, "FleetPreset-fleet-preset-capacity");
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     check(&mut rig, false, true, &[5, 0, 1, 2, 3, 4]);
-    switch(&mut rig, "FleetPreset-fleet-preset-gpu");
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-gpu");
     check(&mut rig, false, false, &[0, 1, 2, 6, 7, 3, 4, 5]);
-    switch(&mut rig, "FleetPreset-fleet-preset-overview");
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
     check(&mut rig, true, true, &[0, 1, 2, 3, 4, 5]);
+
+    // Measure the change separately from the popup's window focus refreshes.
+    use tl_ui_settings::fleet::PresetId::*;
+    let page = rig.vcx.read_entity(&rig.main, |m, _| m.fleet_page.clone());
+    rig.draw();
+    for id in [Trouble, Capacity, Gpu, Overview] {
+        let before = draws(&rig);
+        rig.vcx
+            .update(|_, cx| page.update(cx, |p, cx| p.select_preset(id, cx)));
+        rig.draw();
+        rig.draw();
+        assert_eq!(draws(&rig), before + 1, "{id:?}");
+    }
 }
 
 #[gpui_kit::test]

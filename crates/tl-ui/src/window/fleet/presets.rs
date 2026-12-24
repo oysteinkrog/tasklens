@@ -62,17 +62,14 @@ impl RenderOnce for PresetMenu {
                     .on_change(move |picked, window, cx| {
                         let _ = self.0.update(cx, |page, cx| {
                             page.focus.focus(window, cx);
-                            TlSettings::update(cx, |d| {
-                                let presets = &mut d.settings.fleet.presets;
-                                if picked == "reset" {
-                                    presets.reset();
-                                } else if let Some((id, _)) =
-                                    ITEMS.iter().find(|(_, key)| picked == *key)
-                                {
-                                    presets.selected = *id;
-                                }
-                            });
-                            page.apply_preset(cx);
+                            if picked == "reset" {
+                                TlSettings::update(cx, |d| d.settings.fleet.presets.reset());
+                                page.apply_preset(cx);
+                            } else if let Some((id, _)) =
+                                ITEMS.iter().find(|(_, key)| picked == *key)
+                            {
+                                page.select_preset(*id, cx);
+                            }
                         });
                     }),
             )
@@ -121,6 +118,11 @@ impl RenderOnce for PresetMenu {
 impl FleetPage {
     pub fn preset(&self) -> &FleetLayout {
         &self.preset
+    }
+
+    pub fn select_preset(&mut self, id: PresetId, cx: &mut Context<Self>) {
+        TlSettings::update(cx, |d| d.settings.fleet.presets.selected = id);
+        self.apply_preset(cx);
     }
 
     fn apply_preset(&mut self, cx: &mut Context<Self>) {
