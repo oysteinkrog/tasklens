@@ -135,7 +135,7 @@ impl FleetPage {
                         .contains(&block.group_key(self.list.grouped))))
         {
             let anchor = self.list.anchor(cx);
-            self.list.restore(anchor, cx);
+            self.restore_list(anchor, cx);
             cx.notify();
         } else if trouble != block.membership.trouble
             && self.preset.filters.trouble_only
@@ -170,7 +170,7 @@ impl FleetPage {
         if previous != effective(self.preset.filters) {
             let anchor = self.list.anchor(cx);
             self.reset_filters(cx);
-            self.list.restore(anchor, cx);
+            self.restore_list(anchor, cx);
         }
         cx.notify();
     }

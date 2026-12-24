@@ -2647,9 +2647,12 @@ print(json.dumps(snapshot))"#
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_some());
     assert!(rig.vcx.debug_bounds("FleetRows").is_none());
     pick_fleet_preset(&mut rig, "FleetPreset-reset");
-    assert!(rig.vcx.debug_bounds("FleetQueueLine").is_some());
-    assert!(rig.vcx.debug_bounds("FleetRows").is_some());
+    let line = rig.vcx.debug_bounds("FleetQueueLine").unwrap();
+    let table = rig.vcx.debug_bounds("FleetRows").unwrap();
+    let panel = rig.vcx.debug_bounds("FleetWorkloads").unwrap();
+    assert!(line.bottom() <= table.top() && table.bottom() <= panel.top());
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    assert!(rig.vcx.debug_bounds("FleetWorkloads").is_none());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
     let diagnostics = rig
         .vcx

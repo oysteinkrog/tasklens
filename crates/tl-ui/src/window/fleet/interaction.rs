@@ -179,7 +179,7 @@ impl FleetPage {
         }
         if changed {
             let anchor = self.list.anchor(cx);
-            self.list.restore(anchor, cx);
+            self.restore_list(anchor, cx);
             cx.notify();
         }
         self.list.select(Some(id.clone()), cx);
@@ -239,28 +239,49 @@ impl FleetPage {
     }
 
     pub(super) fn expand(&mut self, id: &Arc<str>, expand: bool, cx: &mut Context<Self>) {
+        let anchor = self.list.anchor(cx);
+        if self.set_expanded(id, expand, cx) {
+            self.restore_list(anchor, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_expanded(
+        &mut self,
+        id: &Arc<str>,
+        expand: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(block) = self.list.blocks.iter().find(|b| b.id == *id) else {
-            return;
+            return false;
         };
         let row = block.view.read(cx);
         if row.expanded == expand || (expand && !row.disclosure && !self.list.expand_all) {
-            return;
+            return false;
         }
         block.view.update(cx, |row, cx| {
             row.expanded = expand;
             cx.notify();
         });
-        self.sync_devices(id, cx);
+        self.update_children(id, cx)
     }
 
     pub(super) fn sync_devices(&mut self, id: &Arc<str>, cx: &mut Context<Self>) {
+        if self.update_children(id, cx) {
+            let anchor = self.list.anchor(cx);
+            self.restore_list(anchor, cx);
+            cx.notify();
+        }
+    }
+
+    fn update_children(&mut self, id: &Arc<str>, cx: &mut Context<Self>) -> bool {
         let Some(i) = self.list.blocks.iter().position(|b| b.id == *id) else {
-            return;
+            return false;
         };
         let b = &self.list.blocks[i];
         let row = b.view.read(cx);
         if !row.expanded && b.children.is_empty() {
-            return;
+            return false;
         }
         let state = row.state.clone();
         let devices = if row.expanded {
@@ -273,10 +294,9 @@ impl FleetPage {
             .map(|g| &g.device.key)
             .eq(b.children.iter().filter_map(|v| v.read(cx).device.as_ref()))
         {
-            return;
+            return false;
         }
         let keys: Vec<_> = devices.iter().map(|g| g.device.key.clone()).collect();
-        let anchor = self.list.anchor(cx);
         let page = cx.weak_entity();
         let b = &mut self.list.blocks[i];
         b.children = keys
@@ -301,8 +321,7 @@ impl FleetPage {
                     })
             })
             .collect();
-        self.list.restore(anchor, cx);
-        cx.notify();
+        true
     }
 
     pub(super) fn header_listener(cx: &Context<Self>) -> HeaderListener {
@@ -340,6 +359,12 @@ impl FleetPage {
 
     fn sort_by(&mut self, sort: Sort, cx: &mut Context<Self>) {
         let anchor = self.list.anchor(cx);
+        self.sort_blocks(sort, cx);
+        self.restore_list(anchor, cx);
+        cx.notify();
+    }
+
+    fn sort_blocks(&mut self, sort: Sort, cx: &App) {
         let now = cx.background_executor().now();
         self.list.blocks.sort_by(|a, b| {
             let left = a.view.read(cx);
@@ -369,8 +394,6 @@ impl FleetPage {
             if sort.1 { order } else { order.reverse() }
         });
         self.list.sort = Some(sort);
-        self.list.restore(anchor, cx);
-        cx.notify();
     }
 
     /// Apply a preset once. The registry order remains the order of the host tabs.
@@ -402,12 +425,12 @@ impl FleetPage {
             .map(|b| b.id.clone())
             .collect::<Vec<_>>()
         {
-            self.expand(&id, expand_all, cx);
+            self.set_expanded(&id, expand_all, cx);
         }
-        self.list.restore(anchor, cx);
         if let Some((col, asc)) = sort {
-            self.sort_by(Sort(col, asc), cx);
+            self.sort_blocks(Sort(col, asc), cx);
         }
+        self.restore_list(anchor, cx);
         cx.notify();
     }
 }

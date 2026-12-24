@@ -91,7 +91,7 @@ impl RenderOnce for PresetMenu {
                                 page.preset.group_by_role = enabled;
                                 page.list.grouped = enabled;
                                 page.list.expanded_groups.clear();
-                                page.list.restore(anchor, cx);
+                                page.restore_list(anchor, cx);
                                 cx.notify();
                             });
                         }),
@@ -125,9 +125,7 @@ impl FleetPage {
 
     fn apply_preset(&mut self, cx: &mut Context<Self>) {
         let next = TlSettings::settings(cx).fleet.presets.current();
-        if self.preset.parts.queue_line != next.parts.queue_line {
-            self.queue_status = Self::queue_view(&self.hosts, next.parts.queue_line, cx);
-        }
+        let parts_changed = self.preset.parts != next.parts;
         let columns_changed = self.preset.columns != next.columns;
         if columns_changed {
             self.columns = Rc::new(columns(&next.columns, cx));
@@ -136,6 +134,9 @@ impl FleetPage {
             self.refresh_rows(cx);
         }
         self.preset = next;
+        if parts_changed {
+            self.sync_parts(cx);
+        }
         self.set_visible(self.visible, cx);
         self.apply_order(cx);
     }
@@ -254,7 +255,7 @@ impl RenderOnce for FilterBar {
                             page.preset.fold_calm = on;
                             page.list.folding = on;
                             page.list.expanded_groups.clear();
-                            page.list.restore(anchor, cx);
+                            page.restore_list(anchor, cx);
                             cx.notify();
                         });
                     }),

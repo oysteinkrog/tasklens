@@ -490,7 +490,8 @@ pub struct FleetPage {
     header_listener: header::HeaderListener,
     attention: Entity<attention::Strip>,
     visible: bool,
-    queue_status: Entity<Workloads>,
+    queue_status: Option<Entity<Workloads>>,
+    panel: Option<Entity<Workloads>>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
     hosts: Entity<FleetList>,
@@ -501,14 +502,30 @@ pub struct FleetPage {
 }
 
 impl FleetPage {
-    fn queue_view(hosts: &Entity<FleetList>, line: bool, cx: &mut App) -> Entity<Workloads> {
-        cx.new(|cx| {
-            if line {
-                Workloads::queue_line(hosts.clone(), cx)
-            } else {
-                Workloads::failures(hosts.clone(), cx)
-            }
-        })
+    fn sync_parts(&mut self, cx: &mut App) {
+        let parts = self.preset.parts;
+        if parts.workloads {
+            self.panel
+                .get_or_insert_with(|| cx.new(|cx| Workloads::panel(self.hosts.clone(), cx)));
+        } else {
+            self.panel = None;
+        }
+        // The panel already reports failures in Capacity.
+        self.queue_status = if parts.queue_line {
+            Some(cx.new(|cx| Workloads::queue_line(self.hosts.clone(), cx)))
+        } else if self.panel.is_none() {
+            Some(cx.new(|cx| Workloads::failures(self.hosts.clone(), cx)))
+        } else {
+            None
+        };
+    }
+
+    fn restore_list(&mut self, anchor: interaction::Anchor, cx: &mut App) {
+        self.list.restore(anchor, cx);
+        for view in self.queue_status.iter().chain(&self.panel) {
+            let ids = self.list.order.iter().map(|(id, _)| id.clone()).collect();
+            view.update(cx, |view, cx| view.set_visible_hosts(Some(ids), cx));
+        }
     }
 
     pub fn new(hosts: Entity<FleetList>, window: &Window, cx: &mut Context<Self>) -> Self {
@@ -519,7 +536,8 @@ impl FleetPage {
             attention: cx.new(|_| attention::Strip::new(hosts.clone(), target, window)),
             visible: false,
             header_listener: Self::header_listener(cx),
-            queue_status: Self::queue_view(&hosts, preset.parts.queue_line, cx),
+            queue_status: None,
+            panel: None,
             queues,
             focus: cx.focus_handle(),
             hosts,
@@ -530,13 +548,17 @@ impl FleetPage {
             draws: 0,
         };
         page.sync_rows(cx);
+        page.sync_parts(cx);
         page.apply_order(cx);
         page
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub fn queue_messages<'a>(&self, cx: &'a App) -> &'a [SharedString] {
-        self.queue_status.read(cx).messages()
+        self.queue_status
+            .as_ref()
+            .or(self.panel.as_ref())
+            .map_or(&[], |view| view.read(cx).messages())
     }
 
     pub fn rows<'a>(&self, cx: &'a App) -> &'a [FleetEntry] {
@@ -624,11 +646,11 @@ impl FleetPage {
                 block.evaluate(self.preset.filters, true, cx);
                 self.list.blocks.push(block);
                 if self.list.expand_all {
-                    self.expand(&id, true, cx);
+                    self.set_expanded(&id, true, cx);
                 }
             }
         }
-        self.list.restore(anchor, cx);
+        self.restore_list(anchor, cx);
         cx.notify();
     }
 
@@ -703,7 +725,7 @@ impl FleetPage {
                                 page.focus.focus(window, cx);
                                 let anchor = page.list.anchor(cx);
                                 page.list.expanded_groups.insert(key.clone());
-                                page.list.restore(anchor, cx);
+                                page.restore_list(anchor, cx);
                                 cx.notify();
                             });
                         })
@@ -766,7 +788,7 @@ impl FleetPage {
                     .filter(|key| !this.preset.parts.strip || *key != "fleet-no-trouble")
                     .map(|key| div().tl_selector(|| key.into()).child(tr(cx, key))),
             )
-            .child(this.queue_status.clone())
+            .children(this.queue_status.clone())
             .children(this.preset.parts.table.then(|| {
                 div()
                     .id("FleetScroll")
@@ -792,6 +814,7 @@ impl FleetPage {
                             ),
                     )
             }))
+            .children(this.panel.clone())
     }
 }
 

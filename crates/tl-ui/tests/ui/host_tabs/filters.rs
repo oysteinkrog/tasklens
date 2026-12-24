@@ -318,6 +318,89 @@ fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn preset_parts_and_rows_change_once(cx: &mut TestAppContext) {
+    use FleetTone::*;
+    use RuleSource::*;
+    let mut rig = fixture(cx, &["legacy", "busy", "stall", "saturated", "low"]);
+    rig.local.publish_with(|s| health(s, None, Calm));
+    rig.remotes["legacy"].set_capabilities(Default::default());
+    rig.remotes["legacy"].restart(tl_ui_testkit::fake_engine::empty_snapshot());
+    rig.remotes["busy"].publish_with(|s| {
+        health(s, Some(Disk), Busy);
+        let health = s.fleet.as_ref().unwrap().health.clone();
+        fleet_cards(s, 12., 2, &[1, 0]);
+        Arc::make_mut(s.fleet.as_mut().unwrap()).health = health;
+    });
+    rig.remotes["stall"].publish_with(|s| health(s, Some(MemStall), Saturated));
+    rig.remotes["saturated"].publish_with(|s| health(s, Some(Cpu), Saturated));
+    rig.remotes["low"].publish_with(|s| health(s, None, Calm));
+    rig.draw();
+    let low = rig.vcx.read_entity(&rig.main, |m, cx| {
+        m.fleet_page.read(cx).rows(cx)[5].state.clone()
+    });
+    rig.vcx.update(|_, cx| {
+        low.update(cx, |s, cx| {
+            s.low_since = Some(cx.background_executor().now());
+            cx.notify();
+        })
+    });
+    rig.draw();
+    let ids = fleet_ids(&rig);
+    let attention: &str = format!("FleetAttention-{}", ids[3]).leak();
+    let mut selectors: Vec<&'static str> = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetRow-{id}-host").leak() })
+        .collect();
+    for key in ["key0", "key1"] {
+        selectors.push(format!("FleetRow-{}-{key}", ids[2]).leak());
+    }
+    let check = |r: &mut Rig, strip: bool, panel: bool, order: &[usize]| {
+        let table = r.vcx.debug_bounds("FleetRows").unwrap();
+        assert!(table.size.height > px(0.));
+        let entry = r.vcx.debug_bounds(attention);
+        assert_eq!(entry.is_some(), strip);
+        if let Some(entry) = entry {
+            assert!(entry.bottom() <= table.top());
+        }
+        let workloads = r.vcx.debug_bounds("FleetWorkloads");
+        assert_eq!(workloads.is_some(), panel);
+        if let Some(workloads) = workloads {
+            assert!(workloads.top() >= table.bottom() && workloads.size.height > px(0.));
+        }
+        // This fixture has no queue provider.
+        assert!(r.vcx.debug_bounds("FleetQueueLine").is_none());
+        let mut rows: Vec<_> = selectors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| r.vcx.debug_bounds(key).map(|b| (b.top(), i)))
+            .collect();
+        rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        assert_eq!(rows.iter().map(|r| r.1).collect::<Vec<_>>(), order);
+        assert_eq!(labels(r).len(), order.len());
+    };
+    let draws = |r: &Rig| {
+        r.vcx
+            .read_entity(&r.main, |m, cx| m.fleet_page.read(cx).draws)
+    };
+    let switch = |r: &mut Rig, item| {
+        fleet_click(r, "TlSelect-FleetPreset");
+        let before = draws(r);
+        fleet_click(r, item);
+        r.draw();
+        assert_eq!(draws(r), before + 1, "{item}");
+    };
+    check(&mut rig, true, true, &[0, 1, 2, 3, 4, 5]);
+    switch(&mut rig, "FleetPreset-fleet-preset-trouble");
+    check(&mut rig, true, false, &[3, 1]);
+    switch(&mut rig, "FleetPreset-fleet-preset-capacity");
+    check(&mut rig, false, true, &[5, 0, 1, 2, 3, 4]);
+    switch(&mut rig, "FleetPreset-fleet-preset-gpu");
+    check(&mut rig, false, false, &[0, 1, 2, 6, 7, 3, 4, 5]);
+    switch(&mut rig, "FleetPreset-fleet-preset-overview");
+    check(&mut rig, true, true, &[0, 1, 2, 3, 4, 5]);
+}
+
+#[gpui_kit::test]
 fn trouble_uses_primary_reason_without_delay(cx: &mut TestAppContext) {
     use FleetTone::*;
     use RuleSource::*;
@@ -353,6 +436,8 @@ fn empty_trouble_table_tracks_hidden_hosts(cx: &mut TestAppContext) {
     }
     rig.draw();
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-trouble");
+    assert!(labels(&rig).is_empty());
+    assert!(rig.vcx.debug_bounds("fleet-no-trouble").is_some());
     fleet_click(&mut rig, "fleet-free-ram");
     let check = |rig: &mut Rig, trouble: bool| {
         assert!(labels(rig).is_empty());
