@@ -12,6 +12,7 @@ license=('MIT')
 depends=('wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'fontconfig' 'vulkan-icd-loader' 'polkit')
 optdepends=('nvidia-utils: NVIDIA GPU monitoring')
 makedepends=('base-devel' 'clang' 'pkgconf' 'rustup')
+checkdepends=('dbus' 'util-linux' 'vulkan-swrast' 'xclip' 'xdotool' 'xorg-server-xvfb')
 # !strip: the release profile keeps line tables for crash backtraces.
 # !lto: makepkg's -flto CFLAGS turn C dependencies (ring) into GCC bitcode
 # that rust-lld cannot link. Cargo's own lto = "fat" still applies.
@@ -33,6 +34,9 @@ check() {
   # Dev profile: with fat LTO and codegen-units=1 every test binary takes
   # too long to link. The packaged binaries still come from build().
   cargo test --locked --workspace
+  # The tests that start the real programs, once more on the ones that are packaged.
+  TASKLENS_TEST_BIN_DIR="$PWD/target/release" cargo test --locked -p tl-app \
+    --test real_window --test real_single_instance
 }
 
 package() {

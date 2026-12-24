@@ -15,7 +15,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang mold pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers
+            libxcb1-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers \
+            dbus xclip xdotool xvfb
+
+      # tl-app's real_window tests run in their own user and PID namespace.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
 
       # Installs the toolchain pinned in rust-toolchain.toml.
       - name: Install Rust toolchain
