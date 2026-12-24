@@ -83,6 +83,9 @@ impl Workloads {
 
     /// Filtering affects only the worker count. None means all configured hosts.
     pub fn set_visible_hosts(&mut self, ids: Option<Vec<Arc<str>>>, cx: &mut Context<Self>) {
+        if self.visible == ids {
+            return;
+        }
         self.visible = ids;
         self.refresh_queue(cx);
     }
@@ -597,7 +600,11 @@ impl Render for Workloads {
                 }),
             )
             .size_full();
-            view = view.flex_1().min_h_0().child(list);
+            view = view
+                .tl_selector(|| "FleetWorkloads".into())
+                .flex_1()
+                .min_h_0()
+                .child(list);
         } else {
             view = view.flex_none();
         }

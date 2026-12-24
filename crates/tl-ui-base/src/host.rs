@@ -261,6 +261,7 @@ pub struct HostRegistry {
     kernel_name: Option<Arc<str>>,
     /// The local host's tab name at the last sync.
     synced_local: Option<Arc<str>>,
+    synced_group: Option<String>,
 }
 
 impl Global for HostRegistry {}
@@ -335,8 +336,14 @@ impl HostRegistry {
     /// Returns true when the list of hosts or the local host's name changed.
     pub fn sync(cx: &mut App) -> bool {
         let local = Self::local_name(cx);
+        let group = cx
+            .has_global::<TlSettings>()
+            .then(|| TlSettings::settings(cx).local.group.clone())
+            .flatten();
         let reg = cx.default_global::<HostRegistry>();
-        let local_changed = reg.synced_local.as_ref().is_some_and(|old| *old != local);
+        let local_changed =
+            reg.synced_local.as_ref().is_some_and(|old| *old != local) || reg.synced_group != group;
+        reg.synced_group = group;
         reg.synced_local = Some(local);
         let changed = Self::sync_remote(cx) || local_changed;
         if changed || cx.global::<Self>().fleet.is_none() {
@@ -378,8 +385,20 @@ impl HostRegistry {
         } else {
             Vec::new()
         };
-        if cx.default_global::<HostRegistry>().synced.as_ref() == Some(&wanted) {
-            return false;
+        let reg = cx.default_global::<HostRegistry>();
+        if let Some(old) = &reg.synced
+            && old.len() == wanted.len()
+            && old
+                .iter()
+                .zip(&wanted)
+                .all(|(a, b)| a.id == b.id && a.name == b.name && a.target == b.target)
+        {
+            // Role edits change the fleet list without touching any connection.
+            if old == &wanted {
+                return false;
+            }
+            reg.synced = Some(wanted);
+            return true;
         }
         let api = cx
             .try_global::<AppEnv>()

@@ -104,6 +104,7 @@ impl HostManager {
             .filter(|h| h.name != entry.name && h.id != entry.id)
             .map(|h| HostEntry {
                 id: h.id.clone(),
+                group: None,
                 name: h.name.clone(),
                 target: h.target.clone(),
                 enabled: true,
@@ -163,6 +164,7 @@ impl HostManager {
         };
         let entry = HostEntry {
             id: slot.id.clone(),
+            group: None,
             name: slot.name.clone(),
             target: slot.target.clone(),
             enabled: true,

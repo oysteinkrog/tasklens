@@ -309,6 +309,56 @@ fn settings_hosts_add_edit_remove_update_settings_and_tabs(cx: &mut TestAppConte
     assert_eq!(editor.read_with(&svcx, |e, _| e.row_count()), 1);
 }
 
+#[gpui_kit::test]
+fn settings_group_fields_move_hosts_between_fleet_headers(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["home"]);
+    rig.vcx.simulate_keystrokes("ctrl-shift-a");
+    rig.draw();
+    let toggle = rig.vcx.debug_bounds("FleetGrouping").unwrap().center();
+    rig.vcx.simulate_click(toggle, Modifiers::none());
+    rig.draw();
+    let id = rig
+        .vcx
+        .update(|_, cx| TlSettings::settings(cx).hosts[0].id.clone());
+    let remote_header: &'static str = format!("FleetGroup-{id}").leak();
+    let (_, mut settings) = rig.open_settings(cx);
+    let local = "TlTextInput-HostLocalGroup";
+    let remote = "TlTextInput-HostGroup0";
+    for (field, text, desk, home) in [
+        (local, "Desk", Some("Desk"), None),
+        (remote, "Desk", Some("Desk"), Some("Desk")),
+        (local, "Build", Some("Build"), Some("Desk")),
+        (remote, "Build", Some("Build"), Some("Build")),
+        (local, "", None, Some("Build")),
+        (remote, "", None, None),
+    ] {
+        let at = settings.debug_bounds(field).expect(field).center();
+        settings.simulate_click(at, Modifiers::none());
+        draw(&mut settings);
+        settings.simulate_keystrokes("ctrl-a");
+        if text.is_empty() {
+            settings.simulate_keystrokes("backspace");
+        } else {
+            settings.simulate_input(text);
+        }
+        settings.simulate_keystrokes("enter");
+        draw(&mut settings);
+        rig.draw();
+        rig.vcx.update(|_, cx| {
+            let saved = TlSettings::settings(cx);
+            assert_eq!(saved.local.group.as_deref(), desk, "{field} = {text}");
+            assert_eq!(saved.hosts[0].group.as_deref(), home, "{field} = {text}");
+            assert_eq!(saved.hosts[0].id, id);
+        });
+        let local_y = rig.vcx.debug_bounds("FleetGroup-local").unwrap().origin.y;
+        let remote_y = rig.vcx.debug_bounds(remote_header).map(|b| b.origin.y);
+        assert_eq!(remote_y.is_some(), desk != home);
+        if let Some(y) = remote_y {
+            assert_eq!(local_y < y, desk.is_some());
+        }
+    }
+}
+
 /// This PC is the first row of Settings > Machines: its name renames the first tab, a name a
 /// remote host uses is refused, and an empty name goes back to the kernel's host name.
 #[gpui_kit::test]

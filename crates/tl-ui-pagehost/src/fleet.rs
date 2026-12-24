@@ -84,6 +84,7 @@ impl FakeFleet {
             hosts: (1..self.links.lock().expect("fake fleet lock").len())
                 .map(|i| HostEntry {
                     id: format!("{i:032x}"),
+                    group: None,
                     name: format!("host-{i}"),
                     target: format!("host-{i}"),
                     enabled: true,

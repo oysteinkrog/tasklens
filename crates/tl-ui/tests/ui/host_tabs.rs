@@ -2,6 +2,8 @@
 //! and windows that stay on the host they were opened from (UI-SHL-008, ADR-018 "Hosts",
 //! tasklens-q4x76.27).
 
+mod filters;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -162,6 +164,7 @@ fn boot_with(
 impl Rig {
     fn draw(&mut self) {
         self.vcx.run_until_parked();
+        self.vcx.update(|window, cx| window.simulate_next_frame(cx));
         self.vcx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
@@ -1523,6 +1526,57 @@ fn all_disables_host_actions_and_context_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn fleet_heat_render_budget(cx: &mut TestAppContext) {
+    let names = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
+    ];
+    let mut rig = boot(cx, &names);
+    rig.vcx
+        .simulate_resize(gpui_kit::size(px(2400.), px(1000.)));
+    let engines: Vec<_> = std::iter::once(rig.local.clone())
+        .chain(names.map(|name| rig.remotes[name].clone()))
+        .collect();
+    for engine in &engines {
+        reconnect_fleet(engine);
+        engine.publish_with(|s| fleet_cpu(s, 10.));
+    }
+    rig.draw();
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    fleet_click(&mut rig, "FleetHeat");
+    let counts = |rig: &Rig| {
+        rig.vcx.read_entity(&rig.main, |main, cx| {
+            let page = main.fleet_page.read(cx);
+            assert!(page.preset().heat);
+            (page.draws, page.drawn_rows(cx))
+        })
+    };
+    let (page, mut rows) = counts(&rig);
+    let mut tabs = rig.tab_views();
+    assert_eq!(rows.len(), 15);
+    assert_eq!(tabs.len(), 15);
+    for tick in 1..=60 {
+        // Every third sample changes only the sequence and sample time.
+        let changed = tick % 3 != 0;
+        let value = 10 + tick - tick / 3;
+        for engine in &engines {
+            engine.publish_with(|s| fleet_cpu(s, value as f32));
+        }
+        rig.draw();
+        let (now, next) = counts(&rig);
+        let current = rig.tab_views();
+        assert_eq!(now, page);
+        for i in 0..15 {
+            assert_eq!(next[i].1.as_ref(), format!("{value}%"));
+            assert_eq!(next[i].0, rows[i].0 + u64::from(changed));
+            assert_eq!(current[i].draws, tabs[i].draws + u64::from(changed));
+        }
+        rows = next;
+        tabs = current;
+    }
+}
+
+#[gpui_kit::test]
 fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContext) {
     use tl_model::demand::Demand;
     let mut rig = boot(cx, &["home", "office"]);
@@ -1614,6 +1668,7 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
         assert_eq!(row.1, old.1);
     }
     let heat_tabs = rig.tab_views();
+    let heat_bars = rig.bar_draws();
     for value in 1..=60 {
         engines[1].publish_with(|s| fleet_cpu(s, value as f32));
         rig.draw();
@@ -1632,6 +1687,7 @@ fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContex
     rig.draw();
     assert_eq!(drawn(&mut rig), previous);
     assert_eq!(count(&mut rig), before + 1);
+    assert_eq!(rig.bar_draws(), heat_bars);
     rig.hide(&engines[0]);
     for engine in &engines {
         assert!(engine.demands().last().unwrap().fleet.is_none());
@@ -1706,6 +1762,114 @@ fn fleet_click(rig: &mut Rig, selector: &'static str) {
         .center();
     rig.vcx.simulate_click(at, Modifiers::none());
     rig.draw();
+}
+
+#[gpui_kit::test]
+fn fleet_cpu_sort_keeps_configured_group_order(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["first", "second", "third"]);
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            for (host, role) in d.settings.hosts.iter_mut().zip(["Zulu", "Alpha", "Zulu"]) {
+                host.group = Some(role.into());
+            }
+        })
+    });
+    for name in ["first", "second", "third"] {
+        reconnect_fleet(&rig.remotes[name]);
+    }
+    rig.draw();
+    for (name, value) in [("first", 20.), ("second", 90.), ("third", 50.)] {
+        rig.remotes[name].publish_with(|s| fleet_cpu(s, value));
+    }
+    rig.draw();
+    let ids = fleet_ids(&rig);
+    let rows = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetRow-{id}-host").leak() })
+        .collect::<Vec<_>>();
+    let headers = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetGroup-{id}").leak() })
+        .collect::<Vec<_>>();
+    fleet_click(&mut rig, "FleetGrouping");
+    let y = |rig: &mut Rig, key: &'static str| rig.vcx.debug_bounds(key).expect(key).origin.y;
+    let first = y(&mut rig, headers[1]);
+    let second = y(&mut rig, headers[2]);
+    assert!(first < second);
+    fleet_click(&mut rig, "TlTreeTableHeader-label-shell-fleet-cpu");
+    assert_eq!(y(&mut rig, headers[3]), first);
+    assert_eq!(y(&mut rig, headers[2]), second);
+    let positions =
+        [rows[3], rows[1], headers[2], rows[2], headers[0], rows[0]].map(|key| y(&mut rig, key));
+    assert!(positions.windows(2).all(|p| p[0] < p[1]), "{positions:?}");
+}
+
+#[gpui_kit::test]
+fn fleet_role_groups_follow_edits_and_presets(cx: &mut TestAppContext) {
+    let mut rig = boot(cx, &["first", "second", "third"]);
+    rig.press("ctrl-shift-a");
+    let ids = fleet_ids(&rig);
+    let rows = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetRow-{id}-host").leak() })
+        .collect::<Vec<_>>();
+    let headers = ids
+        .iter()
+        .map(|id| -> &'static str { format!("FleetGroup-{id}").leak() })
+        .collect::<Vec<_>>();
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| {
+            d.settings.local.group = Some("Zulu".into());
+            d.settings.hosts[1].group = Some("Alpha".into());
+            d.settings.hosts[2].group = Some("Zulu".into());
+        })
+    });
+    rig.draw();
+    assert!(rig.vcx.debug_bounds(headers[0]).is_none());
+    rig.vcx.read_entity(&rig.main, |m, cx| {
+        let labels = m.fleet_page.read(cx).row_labels(cx);
+        assert!(labels[0].contains("(Zulu)"));
+        assert!(labels[2].contains("second (Alpha)"));
+    });
+    fleet_click(&mut rig, "FleetGrouping");
+    let check = |rig: &mut Rig, order: &[&'static str]| {
+        let y = order
+            .iter()
+            .map(|key| rig.vcx.debug_bounds(key).expect(key).origin.y)
+            .collect::<Vec<_>>();
+        assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    };
+    check(
+        &mut rig,
+        &[
+            headers[0], rows[0], rows[3], headers[2], rows[2], headers[1], rows[1],
+        ],
+    );
+    assert!(rig.vcx.debug_bounds(headers[3]).is_none());
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |d| d.settings.hosts[2].group = Some("Alpha".into()))
+    });
+    rig.draw();
+    assert_eq!(fleet_ids(&rig), ids);
+    check(
+        &mut rig,
+        &[
+            headers[0], rows[0], headers[2], rows[2], rows[3], headers[1], rows[1],
+        ],
+    );
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    assert!(rig.vcx.debug_bounds(headers[0]).is_none());
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-overview");
+    assert!(rig.vcx.debug_bounds(headers[0]).is_some());
+    rig.vcx
+        .update(|_, cx| TlSettings::update(cx, |d| d.settings.local.group = None));
+    rig.draw();
+    check(
+        &mut rig,
+        &[headers[2], rows[2], rows[3], headers[0], rows[0], rows[1]],
+    );
 }
 
 #[gpui_kit::test]
@@ -1856,6 +2020,98 @@ fn fleet_cards(s: &mut Snapshot, cpu: f32, count: u32, order: &[u16]) {
         })
         .collect::<Vec<_>>()
         .into();
+}
+
+#[gpui_kit::test]
+fn fleet_heat_paints_metrics_and_restores_meters(cx: &mut TestAppContext) {
+    use gpui_kit::Background;
+    use tl_ui_base::theme::{current, derived::heat};
+
+    let mut rig = boot(cx, &["home", "missing"]);
+    rig.vcx.simulate_resize(gpui_kit::size(px(1700.), px(800.)));
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    for engine in rig.remotes.values() {
+        reconnect_fleet(engine);
+    }
+    rig.draw();
+    rig.remotes["home"].publish_with(|s| {
+        fleet_cards(s, 42., 1, &[3]);
+        let f = Arc::make_mut(s.fleet.as_mut().unwrap());
+        f.ram_total_bytes = Some(16 << 30);
+        f.ram_used_bytes = Some(4 << 30);
+        f.ram_available_bytes = Some(9 << 30);
+    });
+    rig.remotes["missing"].publish_with(|s| {
+        fleet_cards(s, 0., 0, &[]);
+        Arc::make_mut(s.fleet.as_mut().unwrap()).cpu_pct = None;
+    });
+    rig.draw();
+    let ids = fleet_ids(&rig);
+    let cells = [
+        ("cpu", 42., "42%"),
+        ("ram", 25., "25% · 4.0 GiB used · 9.0 GiB available"),
+        ("gpu", 60., "60% · 3 card3"),
+        ("vram", 50., "50%  4.0 / 8.0 GiB · 3 card3"),
+    ]
+    .map(|(key, pct, text)| {
+        let cell =
+            |i: usize| -> &'static str { format!("FleetCell-{}-shell-fleet-{key}", ids[i]).leak() };
+        let label: &'static str = format!("FleetValue-{}-shell-fleet-{key}-{text}", ids[1]).leak();
+        (cell(1), cell(2), label, pct)
+    });
+    for (step, heated) in [false, true, false].into_iter().enumerate() {
+        if step > 0 {
+            fleet_click(&mut rig, "FleetHeat");
+        }
+        for (key, missing, label, pct) in cells {
+            let cell = rig.vcx.debug_bounds(key).expect(key);
+            let empty = rig.vcx.debug_bounds(missing).expect(missing);
+            let value = rig.vcx.debug_bounds(label).expect(label);
+            assert!(
+                value.size.width > px(0.) && cell.contains(&value.center()),
+                "{label}"
+            );
+            rig.vcx.update(|window, cx| {
+                let theme = current(cx);
+                let scale = window.scale_factor();
+                let quads = window.painted_quads();
+                let inside = cell.dilate(px(1.)).scale(scale);
+                let unavailable = empty.dilate(px(1.)).scale(scale);
+                assert!(
+                    !quads
+                        .iter()
+                        .any(|q| q.bounds.is_contained_within(&unavailable)),
+                    "{missing}"
+                );
+                let painted: Vec<_> = quads
+                    .iter()
+                    .filter(|q| q.bounds.is_contained_within(&inside))
+                    .collect();
+                if heated {
+                    let intensity = TlSettings::settings(cx).appearance.heat_intensity_pct;
+                    let expected = heat(theme.window_bg, theme.value_heat, pct, 100., intensity);
+                    assert_eq!(painted.len(), 1, "{key}");
+                    assert_eq!(painted[0].background, Background::from(expected), "{key}");
+                    assert!(
+                        cell.dilate(px(-1.))
+                            .scale(scale)
+                            .is_contained_within(&painted[0].bounds)
+                    );
+                } else {
+                    assert_eq!(painted.len(), 2, "{key}");
+                    for color in [theme.divider, theme.accent] {
+                        assert!(
+                            painted
+                                .iter()
+                                .any(|q| q.background == Background::from(color)),
+                            "{key}"
+                        );
+                    }
+                }
+            });
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -2403,17 +2659,9 @@ print(json.dumps(snapshot))"#
 
     rig.press("ctrl-shift-a");
     rig.assert_all(2);
-    rig.vcx.update(|_, cx| {
-        TlSettings::update(cx, |data| {
-            use tl_ui_settings::fleet::PresetId;
-            let presets = &mut data.settings.fleet.presets;
-            presets.selected = PresetId::Capacity;
-            presets.edit().parts.workloads = false;
-            presets.selected = PresetId::Overview;
-            presets.edit().parts.table = false;
-        });
-    });
-    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    reconnect_fleet(&rig.local);
+    reconnect_fleet(&rig.remotes["home"]);
+    rig.settle();
     let wait = |rig: &mut Rig, fresh: bool| {
         let until = Instant::now() + Duration::from_secs(8);
         loop {
@@ -2421,9 +2669,12 @@ print(json.dumps(snapshot))"#
             if rig.vcx.read_entity(&rig.main, |main, cx| {
                 let page = main.fleet_page.read(cx);
                 let state = page.queues.read(cx);
-                state.queues().any(|(_, q)| {
-                    q.last_good().is_some() && q.fresh(Instant::now()).is_some() == fresh
-                })
+                // The wall clock can expire the snapshot before the failed poll
+                // wakes the UI. Wait for the failure message as well.
+                (fresh || !page.queue_messages(cx).is_empty())
+                    && state.queues().any(|(_, q)| {
+                        q.last_good().is_some() && q.fresh(Instant::now()).is_some() == fresh
+                    })
             }) {
                 break;
             }
@@ -2435,6 +2686,47 @@ print(json.dumps(snapshot))"#
             main.fleet_page.read(cx).queue_messages(cx).to_vec()
         })
     };
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    assert_eq!(wait(&mut rig, true).len(), 1);
+    // Drive the same subscription as the frame timeout. The demand test above
+    // covers timeout detection without the provider's wall-clock callbacks.
+    let visibility = |rig: &mut Rig, hidden| {
+        rig.vcx.update(|_, cx| {
+            let main = rig.main.read(cx);
+            let hub = main.host().hub().unwrap().clone();
+            let queues = main.fleet_page.read(cx).queues.clone();
+            hub.update(cx, |_, cx| {
+                cx.emit(tl_ui_base::hub::HiddenChanged { hidden })
+            });
+            queues
+        })
+    };
+    let queues = visibility(&mut rig, true);
+    rig.vcx.run_until_parked();
+    assert!(!rig.vcx.read_entity(&queues, |state, _| state.is_visible()));
+    let hidden = count();
+    // The provider uses wall time, independent of the GPUI test clock.
+    std::thread::sleep(Duration::from_millis(2250));
+    assert_eq!(count(), hidden);
+    visibility(&mut rig, false);
+    assert_eq!(wait(&mut rig, true).len(), 1);
+    assert!(rig.vcx.read_entity(&queues, |state, _| state.is_visible()));
+    assert!(count() > hidden);
+    eprintln!(
+        "queue polls before hide {hidden}, hidden 0, after show {}",
+        count() - hidden
+    );
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |data| {
+            use tl_ui_settings::fleet::PresetId;
+            let presets = &mut data.settings.fleet.presets;
+            presets.selected = PresetId::Capacity;
+            presets.edit().parts.workloads = false;
+            presets.selected = PresetId::Overview;
+            presets.edit().parts.table = false;
+        });
+    });
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     assert!(wait(&mut rig, true).is_empty());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
     assert!(rig.vcx.debug_bounds("FleetRows").is_some());
@@ -2442,9 +2734,12 @@ print(json.dumps(snapshot))"#
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_some());
     assert!(rig.vcx.debug_bounds("FleetRows").is_none());
     pick_fleet_preset(&mut rig, "FleetPreset-reset");
-    assert!(rig.vcx.debug_bounds("FleetQueueLine").is_some());
-    assert!(rig.vcx.debug_bounds("FleetRows").is_some());
+    let line = rig.vcx.debug_bounds("FleetQueueLine").unwrap();
+    let table = rig.vcx.debug_bounds("FleetRows").unwrap();
+    let panel = rig.vcx.debug_bounds("FleetWorkloads").unwrap();
+    assert!(line.bottom() <= table.top() && table.bottom() <= panel.top());
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    assert!(rig.vcx.debug_bounds("FleetWorkloads").is_none());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
     let diagnostics = rig
         .vcx
@@ -2457,7 +2752,6 @@ print(json.dumps(snapshot))"#
     assert_eq!(messages.len(), 1);
     assert!(messages[0].starts_with("office · Queue unavailable · Last updated "));
     assert!(messages[0].ends_with(" s ago"));
-    let count = || fs::read_to_string(&calls).unwrap().lines().count();
     assert!(count() >= 2);
     rig.press("ctrl-1");
     let stopped = count();

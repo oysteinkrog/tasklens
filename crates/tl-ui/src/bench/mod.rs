@@ -9,3 +9,4 @@ pub mod synth;
 
 pub use scenes::{BenchError, BenchOptions, BenchScene, run, run_app};
 pub use stats::BenchClocks;
+pub use tl_ui_kit::components::icons::TlAssets;

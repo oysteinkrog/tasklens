@@ -1,6 +1,6 @@
 //! Settings window, Machines page (UI-SHL-008, ADR-018 "Remote transport", tasklens-q4x76.28).
 //!
-//! The first row is this PC: a name field only. Its name goes to `[local] name`, and an empty
+//! The first row is this PC: name and group fields. Its name goes to `[local] name`, and an empty
 //! field shows the kernel's host name as its placeholder and uses it. Then one row per
 //! `[[hosts]]` entry: On switch, name, ssh destination, "Test connection", Move up,
 //! Move down and Remove. Under the rows, a form adds a host. Enter or leaving a field applies a
@@ -88,6 +88,7 @@ struct Row {
     on: bool,
     name: Entity<InputState>,
     target: Entity<InputState>,
+    group: Entity<InputState>,
     /// The entry the row last showed or wrote.
     synced: HostEntry,
     /// Why the last change was not applied.
@@ -104,6 +105,8 @@ pub struct HostsEditor {
     local: Entity<InputState>,
     /// The `[local] name` the field last showed or wrote.
     local_synced: Option<String>,
+    local_group: Entity<InputState>,
+    group_synced: Option<String>,
     /// Why the last change of this PC's name was not applied.
     local_error: Option<SharedString>,
     /// The kernel's host name, shown in the empty name field.
@@ -111,28 +114,46 @@ pub struct HostsEditor {
     rows: Vec<Row>,
     add_name: Entity<InputState>,
     add_target: Entity<InputState>,
+    add_group: Entity<InputState>,
     add_error: Option<SharedString>,
     /// The add form is emptied on the next render.
     clear_add: bool,
     _subs: Vec<Subscription>,
 }
 
+fn group_value(input: &Entity<InputState>, cx: &App) -> Option<String> {
+    let value = input.read(cx).value();
+    let group = value.trim();
+    (!group.is_empty()).then(|| group.to_owned())
+}
+
+fn group_input(id: String, input: &Entity<InputState>, scale: f32, cx: &App) -> TlTextInput {
+    TlTextInput::new(SharedString::from(id), input)
+        .size(TlInputSize::Sm)
+        .width(px(NAME_W * scale))
+        .placeholder(tr(cx, "settings-hosts-role"))
+        .aria_label(tr(cx, "settings-hosts-role"))
+}
+
 impl HostsEditor {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let local_group = cx.new(|cx| InputState::new(window, cx));
+        let add_group = cx.new(|cx| InputState::new(window, cx));
         let add_name = cx.new(|cx| InputState::new(window, cx));
         let add_target = cx.new(|cx| InputState::new(window, cx));
         let local = cx.new(|cx| InputState::new(window, cx));
         let mut subs = vec![cx.observe_global::<TlSettings>(|_, cx| cx.notify())];
-        // Enter or leaving this PC's name field applies the name.
-        subs.push(
-            cx.subscribe_in(&local, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    this.commit_local(cx);
-                }
-            }),
-        );
+        for input in [&local, &local_group] {
+            subs.push(
+                cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.commit_local(cx);
+                    }
+                }),
+            );
+        }
         // Enter in the add form adds the host.
-        for input in [&add_name, &add_target] {
+        for input in [&add_name, &add_target, &add_group] {
             subs.push(
                 cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -144,6 +165,9 @@ impl HostsEditor {
         Self {
             local,
             local_synced: None,
+            local_group,
+            group_synced: None,
+            add_group,
             local_error: None,
             local_placeholder: SharedString::default(),
             rows: Vec::new(),
@@ -158,6 +182,13 @@ impl HostsEditor {
     /// Makes the rows match `[[hosts]]`. A row whose entry changed from outside takes the new
     /// text; a row whose entry is the same keeps what is typed in it.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let group = TlSettings::settings(cx).local.group.clone();
+        if self.group_synced != group {
+            self.group_synced = group.clone();
+            self.local_group.update(cx, |s, cx| {
+                s.set_value(group.unwrap_or_default(), window, cx)
+            });
+        }
         let local = hosts_edit::local_setting(cx);
         if self.local_synced.as_ref() != Some(&local) {
             self.local_placeholder = HostRegistry::kernel_name(cx).to_string().into();
@@ -180,6 +211,9 @@ impl HostsEditor {
                         row.name.update(cx, |s, cx| s.set_value(name, window, cx));
                         row.target
                             .update(cx, |s, cx| s.set_value(target, window, cx));
+                        row.group.update(cx, |s, cx| {
+                            s.set_value(entry.group.clone().unwrap_or_default(), window, cx)
+                        });
                         row.synced = entry.clone();
                         row.error = None;
                     }
@@ -202,12 +236,16 @@ impl HostsEditor {
     ) -> Row {
         let name = cx.new(|cx| InputState::new(window, cx));
         let target = cx.new(|cx| InputState::new(window, cx));
+        let group = cx.new(|cx| InputState::new(window, cx));
+        group.update(cx, |s, cx| {
+            s.set_value(entry.group.clone().unwrap_or_default(), window, cx)
+        });
         let (n, t) = (entry.name.clone(), entry.target.clone());
         name.update(cx, |s, cx| s.set_value(n, window, cx));
         target.update(cx, |s, cx| s.set_value(t, window, cx));
         // Enter or leaving the field applies the text.
         let mut subs = Vec::new();
-        for input in [&name, &target] {
+        for input in [&name, &target, &group] {
             subs.push(
                 cx.subscribe_in(input, window, move |this, _, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
@@ -220,6 +258,7 @@ impl HostsEditor {
             on: entry.enabled,
             name,
             target,
+            group,
             synced: entry.clone(),
             error: None,
             test: TestLine::None,
@@ -231,11 +270,12 @@ impl HostsEditor {
     /// Applies the name typed for this PC.
     pub fn commit_local(&mut self, cx: &mut Context<Self>) {
         let name = self.local.read(cx).value().to_string();
-        if Some(name.trim()) == self.local_synced.as_deref() {
+        let group = group_value(&self.local_group, cx);
+        if Some(name.trim()) == self.local_synced.as_deref() && group == self.group_synced {
             self.local_error = None;
             return;
         }
-        self.local_error = hosts_edit::rename_local(&name, cx)
+        self.local_error = hosts_edit::edit_local(&name, group, cx)
             .err()
             .map(|why| SharedString::from(why.to_string()));
         cx.notify();
@@ -248,11 +288,15 @@ impl HostsEditor {
         };
         let name = row.name.read(cx).value().to_string();
         let target = row.target.read(cx).value().to_string();
-        if name.trim() == row.synced.name && target.trim() == row.synced.target {
+        let group = group_value(&row.group, cx);
+        if name.trim() == row.synced.name
+            && target.trim() == row.synced.target
+            && group == row.synced.group
+        {
             row.error = None;
             return;
         }
-        row.error = hosts_edit::edit(index, &name, &target, cx)
+        row.error = hosts_edit::edit(index, &name, &target, group, cx)
             .err()
             .map(|why| SharedString::from(why.to_string()));
         cx.notify();
@@ -262,7 +306,7 @@ impl HostsEditor {
     pub fn add(&mut self, cx: &mut Context<Self>) {
         let name = self.add_name.read(cx).value().to_string();
         let target = self.add_target.read(cx).value().to_string();
-        match hosts_edit::add(&name, &target, cx) {
+        match hosts_edit::add(&name, &target, group_value(&self.add_group, cx), cx) {
             Ok(()) => {
                 self.add_error = None;
                 self.clear_add = true;
@@ -469,7 +513,13 @@ impl HostsEditor {
                         .placeholder(self.local_placeholder.clone())
                         .invalid(self.local_error.is_some())
                         .aria_label(tr(cx, "settings-hosts-name")),
-                ),
+                )
+                .child(group_input(
+                    "HostLocalGroup".into(),
+                    &self.local_group,
+                    s,
+                    cx,
+                )),
         );
         if let Some(why) = &self.local_error {
             let mut el = div().text_color(theme.status.danger).child(why.clone());
@@ -485,7 +535,11 @@ impl Render for HostsEditor {
         self.sync(window, cx);
         if self.clear_add {
             self.clear_add = false;
-            for input in [self.add_name.clone(), self.add_target.clone()] {
+            for input in [
+                self.add_name.clone(),
+                self.add_target.clone(),
+                self.add_group.clone(),
+            ] {
                 input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
             }
         }
@@ -558,6 +612,7 @@ impl Render for HostsEditor {
                             .invalid(row.error.is_some())
                             .aria_label(tr(cx, "settings-hosts-target")),
                     )
+                    .child(group_input(format!("HostGroup{i}"), &row.group, s, cx))
                     .child(
                         button("Test", tr(cx, "settings-hosts-test"), false).on_click(
                             move |_, _, cx| {
@@ -608,6 +663,7 @@ impl Render for HostsEditor {
                         .placeholder(tr(cx, "settings-hosts-target-placeholder"))
                         .aria_label(tr(cx, "settings-hosts-target")),
                 )
+                .child(group_input("HostAddGroup".into(), &self.add_group, s, cx))
                 .child(
                     TlButton::new(SharedString::from("HostAdd"), TlButtonKind::Primary)
                         .size(TlButtonSize::Sm)

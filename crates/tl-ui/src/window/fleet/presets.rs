@@ -41,6 +41,10 @@ impl RenderOnce for PresetMenu {
         });
         let m = metrics(cx);
         let target = self.0.clone();
+        let groups = self.0.clone();
+        let grouped = groups
+            .read_with(cx, |page, _| page.preset.group_by_role)
+            .unwrap_or(false);
         let heat = self
             .0
             .read_with(cx, |page, _| page.preset.heat)
@@ -58,19 +62,37 @@ impl RenderOnce for PresetMenu {
                     .on_change(move |picked, window, cx| {
                         let _ = self.0.update(cx, |page, cx| {
                             page.focus.focus(window, cx);
-                            TlSettings::update(cx, |d| {
-                                let presets = &mut d.settings.fleet.presets;
-                                if picked == "reset" {
-                                    presets.reset();
-                                } else if let Some((id, _)) =
-                                    ITEMS.iter().find(|(_, key)| picked == *key)
-                                {
-                                    presets.selected = *id;
-                                }
-                            });
-                            page.apply_preset(cx);
+                            if picked == "reset" {
+                                TlSettings::update(cx, |d| d.settings.fleet.presets.reset());
+                                page.apply_preset(cx);
+                            } else if let Some((id, _)) =
+                                ITEMS.iter().find(|(_, key)| picked == *key)
+                            {
+                                page.select_preset(*id, cx);
+                            }
                         });
                     }),
+            )
+            .child(
+                div().tl_selector(|| "FleetGrouping".into()).child(
+                    TlCheckbox::new("fleet-group-by-role")
+                        .inline(true)
+                        .label(tr(cx, "fleet-group-by-role"))
+                        .checked(Some(grouped))
+                        .on_change(move |enabled, _, cx| {
+                            let _ = groups.update(cx, |page, cx| {
+                                let anchor = page.list.anchor(cx);
+                                TlSettings::update(cx, |d| {
+                                    d.settings.fleet.presets.edit().group_by_role = enabled
+                                });
+                                page.preset.group_by_role = enabled;
+                                page.list.grouped = enabled;
+                                page.list.expanded_groups.clear();
+                                page.restore_list(anchor, cx);
+                                cx.notify();
+                            });
+                        }),
+                ),
             )
             .child(
                 div().tl_selector(|| "FleetHeat".into()).child(
@@ -98,11 +120,14 @@ impl FleetPage {
         &self.preset
     }
 
+    pub fn select_preset(&mut self, id: PresetId, cx: &mut Context<Self>) {
+        TlSettings::update(cx, |d| d.settings.fleet.presets.selected = id);
+        self.apply_preset(cx);
+    }
+
     fn apply_preset(&mut self, cx: &mut Context<Self>) {
         let next = TlSettings::settings(cx).fleet.presets.current();
-        if self.preset.parts.queue_line != next.parts.queue_line {
-            self.queue_status = Self::queue_view(&self.hosts, next.parts.queue_line, cx);
-        }
+        let parts_changed = self.preset.parts != next.parts;
         let columns_changed = self.preset.columns != next.columns;
         if columns_changed {
             self.columns = Rc::new(columns(&next.columns, cx));
@@ -111,6 +136,10 @@ impl FleetPage {
             self.refresh_rows(cx);
         }
         self.preset = next;
+        if parts_changed {
+            self.sync_parts(cx);
+        }
+        self.set_visible(self.visible, cx);
         self.apply_order(cx);
     }
 
@@ -136,5 +165,103 @@ impl FleetPage {
             self.preset.expand_gpus,
             cx,
         );
+    }
+}
+
+#[derive(IntoElement)]
+pub(super) struct FilterBar(pub WeakEntity<FleetPage>);
+
+impl RenderOnce for FilterBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::component::input::InputState;
+        use tl_ui_kit::components::stepper::TlStepper;
+        use tl_ui_settings::fleet::FleetFilters;
+
+        let layout = TlSettings::settings(cx).fleet.presets.current();
+        let mut f = layout.filters;
+        let m = *metrics(cx);
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .gap(m.sp[4])
+            .px(m.sp[2])
+            .pb(m.sp[2]);
+        type Toggle = (&'static str, fn(&mut FleetFilters) -> &mut bool);
+        let toggles: [Toggle; 7] = [
+            ("fleet-low-cpu", |f| &mut f.low_cpu),
+            ("fleet-low-gpu", |f| &mut f.low_gpu),
+            ("fleet-filter-low", |f| &mut f.low_activity),
+            ("fleet-idle-units", |f| &mut f.no_running_workload),
+            ("fleet-trouble-only", |f| &mut f.trouble_only),
+            ("fleet-free-ram", |f| &mut f.free_ram),
+            ("fleet-free-vram", |f| &mut f.free_vram),
+        ];
+        for (key, field) in toggles {
+            let page = self.0.clone();
+            let checked = *field(&mut f);
+            let mut control = div().flex().items_center().gap(m.sp[1]).child(
+                div().tl_selector(|| key.into()).child(
+                    TlCheckbox::new(key)
+                        .inline(true)
+                        .label(tr(cx, key))
+                        .checked(Some(checked))
+                        .on_change(move |on, _, cx| {
+                            let _ = page
+                                .update(cx, |page, cx| page.edit_filters(|f| *field(f) = on, cx));
+                        }),
+                ),
+            );
+            if matches!(key, "fleet-free-ram" | "fleet-free-vram") {
+                let ram = key == "fleet-free-ram";
+                let id = if ram { "FleetMinRam" } else { "FleetMinVram" };
+                let input = window.use_keyed_state(id, cx, InputState::new);
+                let page = self.0.clone();
+                control = control.child(
+                    TlStepper::new(id, &input)
+                        .aria_label(tr(cx, key))
+                        .range(0, i64::from(u32::MAX), 1)
+                        .value(i64::from(if ram { f.min_ram_gib } else { f.min_vram_gib }))
+                        .suffix("GiB")
+                        .on_change(move |n, _, cx| {
+                            let _ = page.update(cx, |page, cx| {
+                                page.edit_filters(
+                                    |f| {
+                                        if ram {
+                                            f.min_ram_gib = n as u32
+                                        } else {
+                                            f.min_vram_gib = n as u32
+                                        }
+                                    },
+                                    cx,
+                                )
+                            });
+                        }),
+                );
+            }
+            bar = bar.child(control);
+        }
+        bar.child(
+            div().tl_selector(|| "FleetFoldCalm".into()).child(
+                TlCheckbox::new("fleet-fold-calm")
+                    .inline(true)
+                    .label(tr(cx, "fleet-fold-calm"))
+                    .checked(Some(layout.fold_calm))
+                    .on_change(move |on, _, cx| {
+                        let _ = self.0.update(cx, |page, cx| {
+                            let anchor = page.list.anchor(cx);
+                            TlSettings::update(cx, |d| {
+                                d.settings.fleet.presets.edit().fold_calm = on
+                            });
+                            page.preset.fold_calm = on;
+                            page.list.folding = on;
+                            page.list.expanded_groups.clear();
+                            page.restore_list(anchor, cx);
+                            cx.notify();
+                        });
+                    }),
+            ),
+        )
     }
 }

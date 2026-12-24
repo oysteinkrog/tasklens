@@ -1,4 +1,6 @@
 //! Cached host rows and a shared header for All machines.
+mod attention;
+mod filters;
 mod heat;
 mod interaction;
 mod presets;
@@ -114,6 +116,8 @@ struct HostRow {
     _subscription: Subscription,
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     drawn: (u64, SharedString),
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    drawn_state: SharedString,
 }
 
 impl HostRow {
@@ -143,6 +147,8 @@ impl HostRow {
             _subscription: cx.observe(&state, |row, _, cx| row.refresh(cx)),
             #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
             drawn: (0, SharedString::default()),
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+            drawn_state: SharedString::default(),
             state,
         };
         row.schedule(cx);
@@ -188,6 +194,7 @@ impl HostRow {
             .as_ref()
             .map(|(_, since)| *since)
             .or(state.legacy_since)
+            .or(state.low_since)
         else {
             self.timer = None;
             return;
@@ -196,7 +203,8 @@ impl HostRow {
             .background_executor()
             .now()
             .saturating_duration_since(since);
-        let wait = Duration::from_secs((age.as_secs() / 10 + 1) * 10) - age;
+        let step = if state.low_since.is_some() { 60 } else { 10 };
+        let wait = Duration::from_secs((age.as_secs() / step + 1) * step) - age;
         let timer = cx.background_executor().timer(wait);
         self.timer = Some(cx.spawn(async move |this, cx| {
             timer.await;
@@ -335,7 +343,22 @@ impl Render for HostRow {
                     );
                 }
             }
-            element = element.child(div().min_w_0().truncate().child(cell.text.clone()));
+            let mut label = div().min_w_0().truncate();
+            if self.device.is_none()
+                && matches!(
+                    col.0,
+                    Column::Cpu | Column::Ram | Column::Gpu | Column::Vram
+                )
+            {
+                element = element.tl_selector(|| format!("FleetCell-{}-{}", self.id, col.key()));
+                label = label
+                    .tl_selector(|| format!("FleetValue-{}-{}-{}", self.id, col.key(), cell.text));
+            }
+            #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+            if col.0 == Column::State {
+                self.drawn_state = cell.text.clone();
+            }
+            element = element.child(label.child(cell.text.clone()));
             let tip = HoverTooltip::state((col.key(), entity), window, cx);
             row = row.child(HoverTooltip::attach(
                 &tip,
@@ -355,11 +378,25 @@ struct HostBlock {
     id: Arc<str>,
     view: Entity<HostRow>,
     _inventory: Subscription,
-    _group: Option<Arc<str>>,
+    group: Option<Arc<str>>,
+    group_rank: usize,
+    name: Arc<str>,
     member: bool,
-    folded: bool,
+    calm: bool,
+    membership: filters::Membership,
+    _filters: Subscription,
     revealed: bool,
     children: Vec<Entity<HostRow>>,
+}
+
+impl HostBlock {
+    fn matches_filters(&self) -> bool {
+        self.revealed || self.member
+    }
+
+    fn group_key(&self, grouped: bool) -> Option<Arc<str>> {
+        if grouped { self.group.clone() } else { None }
+    }
 }
 
 #[derive(Default)]
@@ -368,15 +405,74 @@ struct VisibleList {
     scroll: gpui_kit::ScrollHandle,
     expand_all: bool,
     sort: Option<Sort>,
+    grouped: bool,
+    folding: bool,
+    expanded_groups: std::collections::HashSet<Option<Arc<str>>>,
     blocks: Vec<HostBlock>,
+    // Host IDs and their row positions skip headers and device rows for navigation.
+    order: Vec<(Arc<str>, usize)>,
+    items: Vec<ListItem>,
+}
+
+enum ListItem {
+    Fold {
+        group: Option<Arc<str>>,
+        count: usize,
+    },
+    Header {
+        id: Arc<str>,
+        group: Option<Arc<str>>,
+    },
+    Row(Entity<HostRow>),
 }
 
 impl VisibleList {
+    fn rebuild(&mut self) {
+        let mut blocks: Vec<_> = self.blocks.iter().filter(|b| b.matches_filters()).collect();
+        if self.grouped {
+            // Stable sorting preserves the active sort within each configured role.
+            blocks.sort_by_key(|b| b.group_rank);
+        }
+        self.order.clear();
+        self.items.clear();
+        let mut previous = None;
+        let mut fold = None;
+        for b in blocks {
+            if self.grouped && previous != Some(b.group_rank) {
+                self.items.push(ListItem::Header {
+                    id: b.id.clone(),
+                    group: b.group.clone(),
+                });
+                previous = Some(b.group_rank);
+                fold = None;
+            }
+            if self.folding && b.calm && !b.revealed {
+                let group = b.group_key(self.grouped);
+                if !self.expanded_groups.contains(&group) {
+                    let index = *fold.get_or_insert_with(|| {
+                        let index = self.items.len();
+                        self.items.push(ListItem::Fold { group, count: 0 });
+                        index
+                    });
+                    if let ListItem::Fold { count, .. } = &mut self.items[index] {
+                        *count += 1;
+                    }
+                    continue;
+                }
+            }
+            self.order.push((b.id.clone(), self.items.len()));
+            self.items.push(ListItem::Row(b.view.clone()));
+            self.items
+                .extend(b.children.iter().cloned().map(ListItem::Row));
+        }
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     fn rows(&self) -> impl Iterator<Item = &Entity<HostRow>> {
-        self.blocks
-            .iter()
-            .filter(|b| b.revealed || b.member && !b.folded)
-            .flat_map(|b| std::iter::once(&b.view).chain(&b.children))
+        self.items.iter().filter_map(|item| match item {
+            ListItem::Row(row) => Some(row),
+            ListItem::Header { .. } | ListItem::Fold { .. } => None,
+        })
     }
 }
 
@@ -392,7 +488,10 @@ pub struct ApplyFleetTablePreset {
 pub struct FleetPage {
     preset: FleetLayout,
     header_listener: header::HeaderListener,
-    queue_status: Entity<Workloads>,
+    attention: Entity<attention::Strip>,
+    visible: bool,
+    queue_status: Option<Entity<Workloads>>,
+    panel: Option<Entity<Workloads>>,
     pub queues: Entity<tl_ui_base::queue::QueueState>,
     pub focus: FocusHandle,
     hosts: Entity<FleetList>,
@@ -403,22 +502,59 @@ pub struct FleetPage {
 }
 
 impl FleetPage {
-    fn queue_view(hosts: &Entity<FleetList>, line: bool, cx: &mut App) -> Entity<Workloads> {
-        cx.new(|cx| {
-            if line {
-                Workloads::queue_line(hosts.clone(), cx)
-            } else {
-                Workloads::failures(hosts.clone(), cx)
-            }
-        })
+    #[cfg(feature = "bench")]
+    pub fn bench_scroll(&self) -> gpui_kit::ScrollHandle {
+        self.list.scroll.clone()
     }
 
-    pub fn new(hosts: Entity<FleetList>, cx: &mut Context<Self>) -> Self {
+    #[cfg(feature = "bench")]
+    pub fn bench_low_cpu(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.edit_filters(|filters| filters.low_cpu = enabled, cx);
+    }
+
+    fn sync_parts(&mut self, cx: &mut App) {
+        let parts = self.preset.parts;
+        if parts.workloads {
+            self.panel
+                .get_or_insert_with(|| cx.new(|cx| Workloads::panel(self.hosts.clone(), cx)));
+        } else {
+            self.panel = None;
+        }
+        // The panel already reports failures in Capacity.
+        self.queue_status = if parts.queue_line {
+            Some(cx.new(|cx| Workloads::queue_line(self.hosts.clone(), cx)))
+        } else if self.panel.is_none() {
+            Some(cx.new(|cx| Workloads::failures(self.hosts.clone(), cx)))
+        } else {
+            None
+        };
+    }
+
+    fn restore_list(&mut self, anchor: interaction::Anchor, cx: &mut App) {
+        self.list.restore(anchor, cx);
+        for view in self.queue_status.iter().chain(&self.panel) {
+            // Folded hosts still match. Device rows never add workers.
+            let ids = self
+                .list
+                .blocks
+                .iter()
+                .filter(|b| b.matches_filters())
+                .map(|b| b.id.clone())
+                .collect();
+            view.update(cx, |view, cx| view.set_visible_hosts(Some(ids), cx));
+        }
+    }
+
+    pub fn new(hosts: Entity<FleetList>, window: &Window, cx: &mut Context<Self>) -> Self {
         let queues = hosts.read(cx).queues.clone();
         let preset = TlSettings::settings(cx).fleet.presets.current();
+        let target = cx.weak_entity();
         let mut page = Self {
+            attention: cx.new(|_| attention::Strip::new(hosts.clone(), target, window)),
+            visible: false,
             header_listener: Self::header_listener(cx),
-            queue_status: Self::queue_view(&hosts, preset.parts.queue_line, cx),
+            queue_status: None,
+            panel: None,
             queues,
             focus: cx.focus_handle(),
             hosts,
@@ -429,13 +565,17 @@ impl FleetPage {
             draws: 0,
         };
         page.sync_rows(cx);
+        page.sync_parts(cx);
         page.apply_order(cx);
         page
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
     pub fn queue_messages<'a>(&self, cx: &'a App) -> &'a [SharedString] {
-        self.queue_status.read(cx).messages()
+        self.queue_status
+            .as_ref()
+            .or(self.panel.as_ref())
+            .map_or(&[], |view| view.read(cx).messages())
     }
 
     pub fn rows<'a>(&self, cx: &'a App) -> &'a [FleetEntry] {
@@ -451,10 +591,38 @@ impl FleetPage {
                 .iter()
                 .any(|e| e.id == b.id && e.state == b.view.read(cx).state)
         });
+        // Fleet entries follow tab order, including hosts hidden by filters or folds.
+        let mut ranks = std::collections::HashMap::new();
         for i in 0..self.rows(cx).len() {
             let entry = &self.rows(cx)[i];
-            let name = entry.name.clone();
-            if let Some(block) = self.list.blocks.iter().find(|b| b.id == entry.id) {
+            let id = entry.id.clone();
+            let state = entry.state.clone();
+            let settings = TlSettings::settings(cx);
+            let role = if id.as_ref() == "local" {
+                settings.local.group.as_deref()
+            } else {
+                settings
+                    .hosts
+                    .iter()
+                    .find(|host| host.id == id.as_ref())
+                    .and_then(|host| host.group.as_deref())
+            };
+            let group = role
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Arc::<str>::from);
+            let group_rank = group
+                .as_ref()
+                .map_or(usize::MAX, |role| *ranks.entry(role.clone()).or_insert(i));
+            let host_name = entry.name.clone();
+            let name = match &group {
+                Some(role) => Arc::from(format!("{host_name} ({role})")),
+                None => host_name.clone(),
+            };
+            if let Some(block) = self.list.blocks.iter_mut().find(|b| b.id == id) {
+                block.group = group;
+                block.group_rank = group_rank;
+                block.name = host_name;
                 if block.view.read(cx).name != name {
                     block.view.update(cx, |row, cx| {
                         row.name = name;
@@ -462,10 +630,9 @@ impl FleetPage {
                     });
                 }
             } else {
-                let state = entry.state.clone();
-                let id = entry.id.clone();
                 let page = cx.weak_entity();
                 let host_id = id.clone();
+                let filters = Self::watch_filters(&state, id.clone(), cx);
                 let inventory =
                     cx.observe(&state, move |page, _, cx| page.sync_devices(&host_id, cx));
                 let view = cx.new(|cx| {
@@ -479,23 +646,38 @@ impl FleetPage {
                         cx,
                     )
                 });
-                self.list.blocks.push(HostBlock {
+                let mut block = HostBlock {
                     id: id.clone(),
                     view,
                     _inventory: inventory,
-                    _group: None,
+                    group,
+                    group_rank,
+                    name: host_name,
                     member: true,
-                    folded: false,
+                    calm: false,
+                    membership: Default::default(),
+                    _filters: filters,
                     revealed: false,
                     children: Vec::new(),
-                });
+                };
+                block.evaluate(self.preset.filters, true, cx);
+                self.list.blocks.push(block);
                 if self.list.expand_all {
-                    self.expand(&id, true, cx);
+                    self.set_expanded(&id, true, cx);
                 }
             }
         }
-        self.list.restore(anchor, cx);
+        self.restore_list(anchor, cx);
         cx.notify();
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub fn row_ids(&self) -> Vec<gpui_kit::EntityId> {
+        self.list
+            .blocks
+            .iter()
+            .map(|b| b.view.entity_id())
+            .collect()
     }
 
     #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
@@ -503,6 +685,14 @@ impl FleetPage {
         self.list
             .rows()
             .map(|view| view.read(cx).drawn.clone())
+            .collect()
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "test-hooks"))]
+    pub fn drawn_states(&self, cx: &App) -> Vec<SharedString> {
+        self.list
+            .rows()
+            .map(|view| view.read(cx).drawn_state.clone())
             .collect()
     }
 
@@ -522,8 +712,61 @@ impl FleetPage {
         let this = page.read(cx);
         let rows = this
             .list
-            .rows()
-            .map(|v| v.clone().cached(style.clone()))
+            .items
+            .iter()
+            .map(|item| match item {
+                ListItem::Row(v) => v.clone().cached(style.clone()).into_any_element(),
+                ListItem::Fold { group, count } => {
+                    let label = tl_ui_base::i18n::tr_args(
+                        cx,
+                        "fleet-fold-count",
+                        &[("n", (*count as u64).into())],
+                    );
+                    let key = group.clone();
+                    let weak = page.downgrade();
+                    let id = format!("FleetFold-{}", group.as_deref().unwrap_or_default());
+                    div()
+                        .id(SharedString::from(id.clone()))
+                        .tl_selector(|| id)
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .cursor_pointer()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(height)
+                        .px(m.sp[4])
+                        .child(label)
+                        .on_click(move |_, window, cx| {
+                            let _ = weak.update(cx, |page, cx| {
+                                page.focus.focus(window, cx);
+                                let anchor = page.list.anchor(cx);
+                                page.list.expanded_groups.insert(key.clone());
+                                page.restore_list(anchor, cx);
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                }
+                ListItem::Header { id, group } => {
+                    let label = group.as_deref().map_or_else(
+                        || tr(cx, "fleet-ungrouped"),
+                        |role| SharedString::from(role.to_owned()),
+                    );
+                    let mut header = div()
+                        .h(height)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .px(m.sp[4])
+                        .bg(current(cx).header)
+                        .overflow_hidden()
+                        .tl_selector(|| format!("FleetGroup-{id}"))
+                        .child(label);
+                    *header.text_style() = tl_ui_base::text::style::t_sm(m);
+                    header.into_any_element()
+                }
+            })
             .collect::<Vec<_>>();
         let weak = page.downgrade();
         let preset_target = weak.clone();
@@ -550,7 +793,19 @@ impl FleetPage {
             .flex()
             .flex_col()
             .child(presets::PresetMenu(page.downgrade()))
-            .child(this.queue_status.clone())
+            .child(presets::FilterBar(page.downgrade()))
+            .children(
+                this.preset
+                    .parts
+                    .strip
+                    .then(|| this.attention.clone().cached(style.clone())),
+            )
+            .children(
+                this.empty_message()
+                    .filter(|key| !this.preset.parts.strip || *key != "fleet-no-trouble")
+                    .map(|key| div().tl_selector(|| key.into()).child(tr(cx, key))),
+            )
+            .children(this.queue_status.clone())
             .children(this.preset.parts.table.then(|| {
                 div()
                     .id("FleetScroll")
@@ -576,6 +831,7 @@ impl FleetPage {
                             ),
                     )
             }))
+            .children(this.panel.clone())
     }
 }
 
