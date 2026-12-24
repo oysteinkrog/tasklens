@@ -319,9 +319,9 @@ fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
 
 fn busy_with_cards(s: &mut Snapshot) {
     health(s, Some(RuleSource::Disk), FleetTone::Busy);
-    let health = s.fleet.as_ref().unwrap().health.clone();
+    let health = s.fleet.as_ref().expect("health sample").health.clone();
     fleet_cards(s, 12., 2, &[1, 0]);
-    Arc::make_mut(s.fleet.as_mut().unwrap()).health = health;
+    Arc::make_mut(s.fleet.as_mut().expect("device sample")).health = health;
 }
 
 #[gpui_kit::test]
