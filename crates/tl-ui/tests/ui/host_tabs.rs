@@ -2688,15 +2688,29 @@ print(json.dumps(snapshot))"#
     };
     let count = || fs::read_to_string(&calls).unwrap().lines().count();
     assert_eq!(wait(&mut rig, true).len(), 1);
-    let local = rig.local.clone();
-    rig.settle();
-    rig.hide(&local);
+    // Drive the same subscription as the frame timeout. The demand test above
+    // covers timeout detection without the provider's wall-clock callbacks.
+    let visibility = |rig: &mut Rig, hidden| {
+        rig.vcx.update(|_, cx| {
+            let main = rig.main.read(cx);
+            let hub = main.host().hub().unwrap().clone();
+            let queues = main.fleet_page.read(cx).queues.clone();
+            hub.update(cx, |_, cx| {
+                cx.emit(tl_ui_base::hub::HiddenChanged { hidden })
+            });
+            queues
+        })
+    };
+    let queues = visibility(&mut rig, true);
+    rig.vcx.run_until_parked();
+    assert!(!rig.vcx.read_entity(&queues, |state, _| state.is_visible()));
     let hidden = count();
     // The provider uses wall time, independent of the GPUI test clock.
     std::thread::sleep(Duration::from_millis(2250));
     assert_eq!(count(), hidden);
-    rig.show();
+    visibility(&mut rig, false);
     assert_eq!(wait(&mut rig, true).len(), 1);
+    assert!(rig.vcx.read_entity(&queues, |state, _| state.is_visible()));
     assert!(count() > hidden);
     eprintln!(
         "queue polls before hide {hidden}, hidden 0, after show {}",
