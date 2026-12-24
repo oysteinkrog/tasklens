@@ -2708,6 +2708,9 @@ print(json.dumps(snapshot))"#
     let count = || fs::read_to_string(&calls).unwrap().lines().count();
     assert_eq!(wait(&mut rig, true).len(), 1);
     let local = rig.local.clone();
+    // Let the first snapshot finish connecting before withholding frames.
+    local.publish_with(|s| legacy_cpu(s, 12.));
+    rig.draw();
     rig.hide(&local);
     let hidden = count();
     // The provider uses wall time, independent of the GPUI test clock.
