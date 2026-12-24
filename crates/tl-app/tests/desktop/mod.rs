@@ -61,7 +61,7 @@ pub fn in_own_namespace(name: &str, own_meminfo: bool, body: impl FnOnce()) {
     script += "exec setpriv --ambient-caps=-all --inh-caps=-all \"$0\" \"$@\"";
     let nth = STARTED.fetch_add(1, Ordering::Relaxed);
     let display = 1000 + (std::process::id().wrapping_mul(8).wrapping_add(nth)) % 50_000;
-    let status = Command::new("unshare")
+    let out = Command::new("unshare")
         .args([
             "--user",
             "--map-current-user",
@@ -76,12 +76,16 @@ pub fn in_own_namespace(name: &str, own_meminfo: bool, body: impl FnOnce()) {
         .env(INSIDE, "1")
         .env(MEMINFO, &meminfo)
         .env(DISPLAY, format!(":{display}"))
-        .status()
+        .output()
         .expect("start unshare (package util-linux)");
+    // Printed from here, so that it belongs to this test in the run's log.
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    print!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(
-        status.success(),
-        "{name} failed in its own PID namespace ({status}); its output is above. \
-         \"Operation not permitted\" from unshare means this PC does not allow user namespaces"
+        out.status.success(),
+        "{name} failed in its own PID namespace ({}); its output is above. \
+         \"Operation not permitted\" from unshare means this PC does not allow user namespaces",
+        out.status
     );
 }
 
