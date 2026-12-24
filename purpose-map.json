@@ -7,6 +7,15 @@
     "epic tasklens-n1ppr (all-machines page)",
     "unconfirmed: the owner has not been asked yet"
   ],
+  "accepted": [
+    "third_party/gpui-pre/src/app/headless_app_context.rs: gpui's own test context, compiled only for tests and the test-support feature; no test in this map creates one",
+    "third_party/gpui-pre/src/app/test_app.rs: gpui's own test app, compiled only for tests and the test-support feature; no test in this map creates one",
+    "third_party/gpui-pre/src/app/test_context.rs: gpui's own test context, compiled only for tests and the test-support feature; the real-window tests start the built programs instead",
+    "third_party/gpui-pre/src/app/visual_test_context.rs: gpui's own test context, compiled only on macOS",
+    "third_party/gpui-pre/src/executor.rs: the line is inside that file's own cfg(test) module, which no other crate compiles",
+    "crates/tl-ui-perf/src/performance/disk.rs: the line imports flat_static_table, a drawing function of the Memory page; 'memory' here is the PC's memory, not an in-memory stand-in",
+    "crates/tl-ui-perf/src/performance/page.rs: the line imports MemoryPage, the product's page about the PC's memory, not an in-memory stand-in"
+  ],
   "flows": [
     {
       "id": "F1",
