@@ -1531,7 +1531,8 @@ fn fleet_heat_render_budget(cx: &mut TestAppContext) {
         "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
     ];
     let mut rig = boot(cx, &names);
-    rig.vcx.simulate_resize(gpui_kit::size(px(2400.), px(1000.)));
+    rig.vcx
+        .simulate_resize(gpui_kit::size(px(2400.), px(1000.)));
     let engines: Vec<_> = std::iter::once(rig.local.clone())
         .chain(names.map(|name| rig.remotes[name].clone()))
         .collect();
@@ -2715,7 +2716,10 @@ print(json.dumps(snapshot))"#
     rig.show();
     assert!(wait(&mut rig, true).is_empty());
     assert!(count() > hidden);
-    eprintln!("queue polls before hide {hidden}, hidden 0, after show {}", count() - hidden);
+    eprintln!(
+        "queue polls before hide {hidden}, hidden 0, after show {}",
+        count() - hidden
+    );
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     assert!(rig.vcx.debug_bounds("FleetWorkloads").is_none());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());

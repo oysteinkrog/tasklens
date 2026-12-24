@@ -10,12 +10,12 @@ use tl_model::ids::DeviceIdx;
 use tl_model::remote_proto::Capabilities;
 use tl_model::snapshot::ComponentHeader;
 use tl_model::validity::Validity;
+use tl_ui::bench::TlAssets;
 use tl_ui::bench::scenes::TableScroll;
 use tl_ui::bench::stats::{
     BenchClocks, FrameBudget, FrameProbe, REFRESH_ENV, count_missed, no_side_start, no_side_stop,
     percentiles_ms, read_memory_mb,
 };
-use tl_ui::bench::TlAssets;
 use tl_ui::hosts_api::{HostLinkStatus, HostsApi};
 use tl_ui::window::fleet::FleetPage;
 use tl_ui::window::main::{main_window_view, open_main_window};
@@ -49,15 +49,17 @@ fn publish(engines: &[Arc<FakeEngine>], tick: u64) {
                 ram_available_bytes: Some((128 - load) << 28),
                 installed_count: Some(2),
                 inventory_complete: true,
-                devices: [0, 1].map(|index| FleetGpu {
-                    key: format!("key{index}").into(),
-                    index: DeviceIdx(index),
-                    label: format!("card{index}").into(),
-                    utilization_pct: Some((load + 1 - u64::from(index)) as f32),
-                    memory_kind: MemoryKind::Dedicated,
-                    vram_used_bytes: Some((load + u64::from(index)) << 26),
-                    vram_total_bytes: Some(8 << 30),
-                }).into(),
+                devices: [0, 1]
+                    .map(|index| FleetGpu {
+                        key: format!("key{index}").into(),
+                        index: DeviceIdx(index),
+                        label: format!("card{index}").into(),
+                        utilization_pct: Some((load + 1 - u64::from(index)) as f32),
+                        memory_kind: MemoryKind::Dedicated,
+                        vram_used_bytes: Some((load + u64::from(index)) << 26),
+                        vram_total_bytes: Some(8 << 30),
+                    })
+                    .into(),
                 health: None,
                 units: None,
             }));
@@ -95,7 +97,10 @@ impl Drive {
                 });
             }
             let handle = self.page.read(cx).bench_scroll();
-            let y = self.scroll.advance((now - self.last).as_nanos() as u64, handle.max_offset().y.into());
+            let y = self.scroll.advance(
+                (now - self.last).as_nanos() as u64,
+                handle.max_offset().y.into(),
+            );
             self.last = now;
             if handle.offset().y != px(-y) {
                 handle.set_offset(point(px(0.), px(-y)));
@@ -121,12 +126,14 @@ fn run(cx: &mut App) {
         settings.fleet.presets.selected = id;
         settings.fleet.presets.edit().heat = true;
     }
-    settings.hosts = (1..15).map(|i| HostEntry {
-        id: format!("{i:032x}"),
-        name: format!("h{i}"),
-        target: format!("me@h{i}"),
-        ..Default::default()
-    }).collect();
+    settings.hosts = (1..15)
+        .map(|i| HostEntry {
+            id: format!("{i:032x}"),
+            name: format!("h{i}"),
+            target: format!("me@h{i}"),
+            ..Default::default()
+        })
+        .collect();
     let mut state = UiState::default();
     state.tabs.show_all_hosts = true;
     state.window.width = 1600;
@@ -135,20 +142,29 @@ fn run(cx: &mut App) {
     let mut env = AppEnv::test();
     let hosts = engines.clone();
     env.hosts = Some(HostsApi {
-        connect: Arc::new(move |entry| Ok(hosts[entry.name[1..].parse::<usize>().unwrap()].clone())),
+        connect: Arc::new(
+            move |entry| Ok(hosts[entry.name[1..].parse::<usize>().unwrap()].clone()),
+        ),
         sync: Arc::new(|_| Vec::new()),
         status: Arc::new(|_| Some(HostLinkStatus::Connected)),
         remove: Arc::new(|_| true),
         reconnect: Arc::new(|_| unreachable!()),
         test: Arc::new(|_| unreachable!()),
     });
-    TasklensUi::init(cx, engines[0].clone(), UiInit {
-        settings, state, env, themes_json: None,
-        persist: Box::new(|_, _| {}),
-        persist_themes: Box::new(|_| {}),
-        app_requests: async_channel::bounded(1).1,
-        startup_toasts: Vec::new(),
-    });
+    TasklensUi::init(
+        cx,
+        engines[0].clone(),
+        UiInit {
+            settings,
+            state,
+            env,
+            themes_json: None,
+            persist: Box::new(|_, _| {}),
+            persist_themes: Box::new(|_| {}),
+            app_requests: async_channel::bounded(1).1,
+            startup_toasts: Vec::new(),
+        },
+    );
     let handle = open_main_window(cx).unwrap();
     let page = main_window_view(cx).unwrap().read(cx).fleet_page.clone();
     let budget = FrameBudget::from_env_value(std::env::var_os(REFRESH_ENV).as_deref()).unwrap();
@@ -159,11 +175,22 @@ fn run(cx: &mut App) {
         side_stop: no_side_stop,
     };
     let probe = Rc::new(RefCell::new(FrameProbe::new(clocks, budget.capacity)));
-    handle.update(cx, |_, window, _| {
-        FrameProbe::start(probe.clone(), window);
-        let start = Instant::now();
-        Drive { page: page.clone(), engines, scroll: TableScroll::default(), start, last: start, tick: 0, moved: 0 }.arm(window, probe.clone());
-    }).unwrap();
+    handle
+        .update(cx, |_, window, _| {
+            FrameProbe::start(probe.clone(), window);
+            let start = Instant::now();
+            Drive {
+                page: page.clone(),
+                engines,
+                scroll: TableScroll::default(),
+                start,
+                last: start,
+                tick: 0,
+                moved: 0,
+            }
+            .arm(window, probe.clone());
+        })
+        .unwrap();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_secs(5)).await;
         handle.update(cx, |_, window, cx| {
@@ -197,6 +224,13 @@ fn run(cx: &mut App) {
 #[test]
 #[ignore = "requires a private nested Wayland display"]
 fn fleet_frames() {
-    assert!(std::env::var("WAYLAND_DISPLAY").unwrap().ends_with("/tasklens-fleet-bench"));
-    gpui_kit::application().with_assets(TlAssets).with_quit_mode(QuitMode::Explicit).run(run);
+    assert!(
+        std::env::var("WAYLAND_DISPLAY")
+            .unwrap()
+            .ends_with("/tasklens-fleet-bench")
+    );
+    gpui_kit::application()
+        .with_assets(TlAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(run);
 }
