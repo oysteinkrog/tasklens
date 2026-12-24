@@ -5,7 +5,7 @@
 //! size grow. Core files hold process memory: they are created with mode `0600`, never read by
 //! tasklens and never logged. gdb's output goes to `/dev/null`.
 
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -105,19 +105,24 @@ fn dump_to_fd_with(
     result
 }
 
-/// Runs `gdb --nx --nh --batch -p <pid> -ex "gcore /proc/<self>/fd/<n>"` with a cleared
-/// environment and every standard stream on `/dev/null`, then checks that a core was written.
+/// The gdb command that writes the core. gdb gets the open output file as its standard input, and
+/// `self` is gdb, so the path always leads to that file. A path with this process's number would
+/// lead to another file when this process ends first and the number is given out again.
+const GCORE_COMMAND: &str = "gcore /proc/self/fd/0";
+
+/// Runs `gdb --nx --nh --batch -p <pid> -ex "gcore /proc/self/fd/0"` with a cleared environment,
+/// `out` as its standard input and its output on `/dev/null`, then checks that a core was written.
 fn run_gdb(gdb: &Path, pid: u32, out: &OwnedFd) -> OpsResult {
-    let target = format!("gcore /proc/{}/fd/{}", std::process::id(), out.as_raw_fd());
+    let input = out.try_clone()?;
     let status = Command::new(gdb)
         .args(["--nx", "--nh", "--batch", "-p"])
         .arg(pid.to_string())
         .arg("-ex")
-        .arg(target)
+        .arg(GCORE_COMMAND)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(input))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
@@ -312,6 +317,42 @@ mod tests {
             Err(OpsError::PermissionDenied)
         );
         assert!(!out.exists(), "the empty output file was left behind");
+    }
+
+    /// Security regression: gdb gets no process number in the output path, and writes to the file
+    /// it was given even when the name now leads to another file.
+    #[test]
+    fn gdb_writes_to_the_open_file_it_was_given() {
+        let dir = TestDir::new();
+        let child = ChildGuard::sleep();
+        let key = child.key();
+        let out_path = dir.0.join("out.core");
+        let moved = dir.0.join("moved.core");
+        let args = dir.0.join("args");
+        let gdb = dir.script(
+            "gdb",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{args}'\nmv '{out}' '{moved}'\n\
+                 printf other > '{out}'\nprintf core > /proc/self/fd/0",
+                args = args.display(),
+                out = out_path.display(),
+                moved = moved.display(),
+            ),
+        );
+        let out = open_out(&out_path);
+
+        let result = dump_to_fd_with(&gdb, &gdb, 0, 1000, key, BOOT, DumpMode::Mini, out);
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(std::fs::read(&moved).expect("read core"), b"core");
+        assert_eq!(std::fs::read(&out_path).expect("read other"), b"other");
+        assert_eq!(
+            std::fs::read_to_string(&args).expect("read args"),
+            format!(
+                "--nx\n--nh\n--batch\n-p\n{}\n-ex\ngcore /proc/self/fd/0\n",
+                key.pid
+            )
+        );
     }
 
     #[test]

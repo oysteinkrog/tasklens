@@ -355,8 +355,9 @@ fn dump_into(
     dump::dump_to_fd(key, boot, mode, out_fd).map_err(map_error)
 }
 
-/// Rule "bad dump fd": the fd must be a regular file of size 0 opened for writing. Each failure,
-/// and an fd that cannot be inspected, is `NotAllowed`.
+/// Rule "bad dump fd": the fd must be a regular file of size 0 opened for writing, and not on
+/// procfs, whose files are all regular with size 0. Each failure, and an fd that cannot be
+/// inspected, is `NotAllowed`.
 fn check_dump_fd(fd: BorrowedFd<'_>) -> Result<(), HelperError> {
     let stat = rustix::fs::fstat(fd).map_err(|_| HelperError::NotAllowed)?;
     let regular =
@@ -364,7 +365,9 @@ fn check_dump_fd(fd: BorrowedFd<'_>) -> Result<(), HelperError> {
     let flags = rustix::fs::fcntl_getfl(fd).map_err(|_| HelperError::NotAllowed)?;
     let access = flags & OFlags::RWMODE;
     let writable = access == OFlags::WRONLY || access == OFlags::RDWR;
-    if regular && stat.st_size == 0 && writable {
+    let fs = rustix::fs::fstatfs(fd).map_err(|_| HelperError::NotAllowed)?;
+    let on_proc = fs.f_type == rustix::fs::PROC_SUPER_MAGIC;
+    if regular && stat.st_size == 0 && writable && !on_proc {
         Ok(())
     } else {
         Err(HelperError::NotAllowed)
@@ -1297,6 +1300,19 @@ mod tests {
             run_dump(child.key(), DumpMode::Mini, write, BOOT),
             not_allowed
         );
+
+        // Rule "bad dump fd": a file on procfs, which is regular, empty and open for writing.
+        let proc_file = rustix::fs::open(
+            format!("/proc/{}/coredump_filter", child.pid()),
+            OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("open a proc file");
+        assert_eq!(
+            check_dump_fd(proc_file.as_fd()),
+            Err(HelperError::NotAllowed)
+        );
+        assert_eq!(check_dump_fd(empty.open(OFlags::WRONLY).as_fd()), Ok(()));
 
         // Rule "bad dump fd": an `O_PATH` fd.
         let path_fd = empty.open(OFlags::PATH);
