@@ -346,7 +346,7 @@ fn queue_line_and_worker_counts_follow_presets_and_filters(cx: &mut TestAppConte
             settings.fleet.worker_map = serde_json::from_value(serde_json::json!([
                 {"source_id":"office", "worker_id":"local", "host_id":"local"},
                 {"source_id":"office", "worker_id":"home", "host_id":settings.hosts[0].id},
-                {"source_id":"office", "worker_id":"mizar", "host_id":settings.hosts[1].id}
+                {"source_id":"office", "worker_id":"atlas", "host_id":settings.hosts[1].id}
             ]))
             .unwrap();
             settings.fleet.workload_sources.push(WorkloadSource {

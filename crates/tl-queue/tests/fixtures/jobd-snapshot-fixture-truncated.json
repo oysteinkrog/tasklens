@@ -3475,8 +3475,8 @@
    "eligible_since": 1797841400
   },
   {
-   "id": "mizar",
-   "hostname": "mizar",
+   "id": "atlas",
+   "hostname": "atlas",
    "state": "off",
    "routing": false,
    "held": true,
@@ -3487,8 +3487,8 @@
    "eligible_since": null
   },
   {
-   "id": "vega",
-   "hostname": "vega",
+   "id": "lyra",
+   "hostname": "lyra",
    "state": "up",
    "routing": true,
    "held": false,
@@ -3499,8 +3499,8 @@
    "eligible_since": 1797834800
   },
   {
-   "id": "trd-lab-pc",
-   "hostname": "trd-pc-1-lab",
+   "id": "test-lab-1",
+   "hostname": "lab-bench-01",
    "state": "unreachable",
    "routing": false,
    "held": false,

@@ -110,7 +110,7 @@ fresh snapshot.
 |---|---|---|
 | `attempt` | string | ID of this run. |
 | `request` | string | Request ID for this attempt. |
-| `worker` | string | Worker ID, currently `local`, `home`, `mizar`, `vega` or `trd-lab-pc`. |
+| `worker` | string | Worker ID, currently `local`, `home`, `atlas`, `lyra` or `test-lab-1`. |
 | `unit` | string or null | Local systemd unit `job-<attempt>.service`. Remote attempts have null because the unit lives on the worker. |
 | `start` | timestamp or null | When the attempt started, if known. |
 
@@ -125,7 +125,7 @@ the host from its display name or unit.
 | `hostname` | string | Worker host name. |
 | `state` | string | One of `up`, `busy`, `off`, `unreachable` or `unknown`. |
 | `routing` | boolean | Whether jobd routes work to this worker. |
-| `held` | boolean | An office hold file, disabled routing to mizar or a Laben booking on the lab PC blocks jobs. |
+| `held` | boolean | An office hold file, disabled routing to atlas or a Laben booking on the lab PC blocks jobs. |
 | `away_gated` | boolean | The worker guard currently blocks jobs because someone is using the desktop. |
 | `frozen` | boolean | The guard has frozen jobs. |
 | `reason` | string | Explanation of worker status, empty if none. |
