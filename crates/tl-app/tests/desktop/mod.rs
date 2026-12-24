@@ -78,14 +78,13 @@ pub fn in_own_namespace(name: &str, own_meminfo: bool, body: impl FnOnce()) {
         .env(DISPLAY, format!(":{display}"))
         .output()
         .expect("start unshare (package util-linux)");
-    // Printed from here, so that it belongs to this test in the run's log.
-    print!("{}", String::from_utf8_lossy(&out.stdout));
-    print!("{}", String::from_utf8_lossy(&out.stderr));
     assert!(
         out.status.success(),
-        "{name} failed in its own PID namespace ({}); its output is above. \
-         \"Operation not permitted\" from unshare means this PC does not allow user namespaces",
-        out.status
+        "{name} failed in its own PID namespace ({}). \"Operation not permitted\" from unshare \
+         means this PC does not allow user namespaces. Its output:\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
