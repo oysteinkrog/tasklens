@@ -317,6 +317,13 @@ fn attention_pins_filtered_host_until_selection_moves(cx: &mut TestAppContext) {
     assert_eq!(rig.shown(), names.len());
 }
 
+fn busy_with_cards(s: &mut Snapshot) {
+    health(s, Some(RuleSource::Disk), FleetTone::Busy);
+    let health = s.fleet.as_ref().unwrap().health.clone();
+    fleet_cards(s, 12., 2, &[1, 0]);
+    Arc::make_mut(s.fleet.as_mut().unwrap()).health = health;
+}
+
 #[gpui_kit::test]
 fn queue_line_and_worker_counts_follow_presets_and_filters(cx: &mut TestAppContext) {
     use std::time::{Instant, UNIX_EPOCH};
@@ -354,7 +361,7 @@ fn queue_line_and_worker_counts_follow_presets_and_filters(cx: &mut TestAppConte
     rig.press("ctrl-shift-a");
     rig.settle();
     rig.local.publish_with(|s| health(s, None, FleetTone::Calm));
-    rig.remotes["home"].publish_with(|s| fleet_cards(s, 12., 2, &[0, 1]));
+    rig.remotes["home"].publish_with(busy_with_cards);
     rig.remotes["other"].publish_with(|s| fleet_cpu(s, 90.));
     let until = Instant::now() + Duration::from_secs(8);
     let fresh = |r: &Rig| {
@@ -421,17 +428,12 @@ fn queue_line_and_worker_counts_follow_presets_and_filters(cx: &mut TestAppConte
 #[gpui_kit::test]
 fn preset_parts_and_rows_change_once(cx: &mut TestAppContext) {
     use FleetTone::*;
-    use RuleSource::{Cpu, Disk, MemStall};
+    use RuleSource::{Cpu, MemStall};
     let mut rig = fixture(cx, &["legacy", "busy", "stall", "saturated", "low"]);
     rig.local.publish_with(|s| health(s, None, Calm));
     rig.remotes["legacy"].set_capabilities(Default::default());
     rig.remotes["legacy"].restart(tl_ui_testkit::fake_engine::empty_snapshot());
-    rig.remotes["busy"].publish_with(|s| {
-        health(s, Some(Disk), Busy);
-        let health = s.fleet.as_ref().unwrap().health.clone();
-        fleet_cards(s, 12., 2, &[1, 0]);
-        Arc::make_mut(s.fleet.as_mut().unwrap()).health = health;
-    });
+    rig.remotes["busy"].publish_with(busy_with_cards);
     rig.remotes["stall"].publish_with(|s| health(s, Some(MemStall), Saturated));
     rig.remotes["saturated"].publish_with(|s| health(s, Some(Cpu), Saturated));
     rig.remotes["low"].publish_with(|s| health(s, None, Calm));
