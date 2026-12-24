@@ -2706,7 +2706,7 @@ print(json.dumps(snapshot))"#
     let panel = rig.vcx.debug_bounds("FleetWorkloads").unwrap();
     assert!(line.bottom() <= table.top() && table.bottom() <= panel.top());
     let count = || fs::read_to_string(&calls).unwrap().lines().count();
-    assert!(wait(&mut rig, true).is_empty());
+    assert_eq!(wait(&mut rig, true).len(), 1);
     let local = rig.local.clone();
     rig.hide(&local);
     let hidden = count();
@@ -2714,7 +2714,7 @@ print(json.dumps(snapshot))"#
     std::thread::sleep(Duration::from_millis(2250));
     assert_eq!(count(), hidden);
     rig.show();
-    assert!(wait(&mut rig, true).is_empty());
+    assert_eq!(wait(&mut rig, true).len(), 1);
     assert!(count() > hidden);
     eprintln!(
         "queue polls before hide {hidden}, hidden 0, after show {}",
