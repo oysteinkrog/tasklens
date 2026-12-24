@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use desktop::{Desktop, cell, in_own_namespace};
+use desktop::{Desktop, WAIT, cell, in_own_namespace};
 use single_instance::{Forward, Outcome, acquire_on, object_path};
 use tl_model::command::{AppRequest, Tab};
 use zbus::blocking::Connection;
@@ -249,7 +249,7 @@ mod erased_body {
 fn second_instance_forwards_and_exits() {
     in_own_namespace("second_instance_forwards_and_exits", false, || {
         let desk = Desktop::start();
-        let target = desk.named("tlsecond", "sleep", &["600"]);
+        let target = desk.named("tlsecond", WAIT);
         let mut first = desk.program("tasklens", &["--tab", "performance"]);
         desk.focus_window("^tasklens");
 

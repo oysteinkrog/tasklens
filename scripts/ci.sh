@@ -25,7 +25,7 @@ if [[ -z "${VK_ICD_FILENAMES:-}" ]]; then
     done
 fi
 
-step cargo test --workspace --locked
+step cargo test --workspace --locked --no-fail-fast
 step cargo test -p tl-ui --features render-tests --locked
 step cargo fmt --all --check
 step cargo clippy --workspace --all-targets --locked -- -D warnings

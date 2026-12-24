@@ -9,7 +9,7 @@ mod desktop;
 use std::os::unix::process::ExitStatusExt;
 use std::time::Duration;
 
-use desktop::{Desktop, Proc, STEP, cell, in_own_namespace, poll, set_meminfo};
+use desktop::{Desktop, Proc, STEP, WAIT, cell, in_own_namespace, poll, set_meminfo};
 
 /// CPU time of `pid` and of the whole PC so far, in clock ticks.
 fn ticks(pid: u32) -> (u64, u64) {
@@ -76,11 +76,11 @@ fn processes_tab_shows_running_processes_with_cpu_and_memory() {
         false,
         || {
             let desk = Desktop::start();
-            let busy = desk.named("tlbusy", "yes", &[]);
-            let idle = desk.named("tlidle", "sleep", &["600"]);
+            let busy = desk.named("tlbusy", "while :; do :; done");
+            let idle = desk.named("tlidle", WAIT);
             // Holds 200 MB of text in a variable.
-            let fill = "x=$(head -c 200000000 /dev/zero | tr '\\0' a); sleep 600; echo ${#x}";
-            let big = desk.named("tlbig", "bash", &["-c", fill]);
+            let fill = "x=$(head -c 200000000 /dev/zero | tr '\\0' a); read -rt 600; echo ${#x}";
+            let big = desk.named("tlbig", fill);
             let _app = desk.program("tasklens", &["--tab", "processes"]);
             desk.focus_window("^tasklens");
 
@@ -123,7 +123,7 @@ fn end_task_ends_the_selected_process_only() {
         let desk = Desktop::start();
         // Three alike, so that ending the one before or after the right one is noticed.
         let mut procs: Vec<Proc> = (0..3)
-            .map(|i| desk.named(&format!("tlvictim{i}"), "sleep", &["600"]))
+            .map(|i| desk.named(&format!("tlvictim{i}"), WAIT))
             .collect();
         let mut app = desk.program("tasklens", &["--tab", "processes"]);
         desk.focus_window("^tasklens");
@@ -155,8 +155,8 @@ fn rescue_window_opens_when_memory_runs_out_and_ends_a_process() {
             const TITLE: &str = "^tasklens - Low memory$";
             set_meminfo(50);
             let desk = Desktop::start();
-            let mut hog = desk.named("tlhog", "sleep", &["600"]);
-            let mut other = desk.named("tlother", "sleep", &["600"]);
+            let mut hog = desk.named("tlhog", WAIT);
+            let mut other = desk.named("tlother", WAIT);
             let _watch = desk.program("tasklens-watch", &[]);
             // Longer than the watcher's 5 s between two looks at the memory.
             std::thread::sleep(Duration::from_secs(8));

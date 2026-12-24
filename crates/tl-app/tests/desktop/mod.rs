@@ -172,6 +172,10 @@ fn first_line(cmd: &mut Command, package: &str) -> (Proc, String) {
     (Proc(child), line)
 }
 
+/// A script for `Desktop::named` that waits 10 minutes with no child process: nothing is ever
+/// written to its input.
+pub const WAIT: &str = "read -rt 600";
+
 impl Desktop {
     pub fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -235,11 +239,19 @@ impl Desktop {
         Proc(cmd.args(args).stderr(Stdio::inherit()).spawn().unwrap())
     }
 
-    /// Starts a copy of the system tool `tool` under the process name `name`.
-    pub fn named(&self, name: &str, tool: &str, args: &[&str]) -> Proc {
+    /// Starts `script` in a copy of bash under the process name `name`. Not a copy of `sleep` or
+    /// `yes`: on Ubuntu 26.04 those are one program that looks at its own name.
+    pub fn named(&self, name: &str, script: &str) -> Proc {
         let path = self.dir.path().join(name);
-        std::fs::copy(format!("/usr/bin/{tool}"), &path).unwrap();
-        Proc(self.command(&path).args(args).spawn().unwrap())
+        std::fs::copy("/usr/bin/bash", &path).unwrap();
+        let mut cmd = self.command(&path);
+        // `Proc` keeps the other end of the input open.
+        Proc(
+            cmd.args(["-c", script])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        )
     }
 
     fn tool(&self, name: &str, args: &[&str]) -> String {
