@@ -2659,17 +2659,9 @@ print(json.dumps(snapshot))"#
 
     rig.press("ctrl-shift-a");
     rig.assert_all(2);
-    rig.vcx.update(|_, cx| {
-        TlSettings::update(cx, |data| {
-            use tl_ui_settings::fleet::PresetId;
-            let presets = &mut data.settings.fleet.presets;
-            presets.selected = PresetId::Capacity;
-            presets.edit().parts.workloads = false;
-            presets.selected = PresetId::Overview;
-            presets.edit().parts.table = false;
-        });
-    });
-    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
+    reconnect_fleet(&rig.local);
+    reconnect_fleet(&rig.remotes["home"]);
+    rig.settle();
     let wait = |rig: &mut Rig, fresh: bool| {
         let until = Instant::now() + Duration::from_secs(8);
         loop {
@@ -2694,6 +2686,35 @@ print(json.dumps(snapshot))"#
             main.fleet_page.read(cx).queue_messages(cx).to_vec()
         })
     };
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    assert_eq!(wait(&mut rig, true).len(), 1);
+    let local = rig.local.clone();
+    for _ in 0..3 {
+        rig.settle();
+        rig.hide(&local);
+        let hidden = count();
+        // The provider uses wall time, independent of the GPUI test clock.
+        std::thread::sleep(Duration::from_millis(2250));
+        assert_eq!(count(), hidden);
+        rig.show();
+        assert_eq!(wait(&mut rig, true).len(), 1);
+        assert!(count() > hidden);
+        eprintln!(
+            "queue polls before hide {hidden}, hidden 0, after show {}",
+            count() - hidden
+        );
+    }
+    rig.vcx.update(|_, cx| {
+        TlSettings::update(cx, |data| {
+            use tl_ui_settings::fleet::PresetId;
+            let presets = &mut data.settings.fleet.presets;
+            presets.selected = PresetId::Capacity;
+            presets.edit().parts.workloads = false;
+            presets.selected = PresetId::Overview;
+            presets.edit().parts.table = false;
+        });
+    });
+    pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     assert!(wait(&mut rig, true).is_empty());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
     assert!(rig.vcx.debug_bounds("FleetRows").is_some());
@@ -2705,24 +2726,6 @@ print(json.dumps(snapshot))"#
     let table = rig.vcx.debug_bounds("FleetRows").unwrap();
     let panel = rig.vcx.debug_bounds("FleetWorkloads").unwrap();
     assert!(line.bottom() <= table.top() && table.bottom() <= panel.top());
-    let count = || fs::read_to_string(&calls).unwrap().lines().count();
-    assert_eq!(wait(&mut rig, true).len(), 1);
-    let local = rig.local.clone();
-    // Let the first snapshot finish connecting before withholding frames.
-    local.publish_with(|s| legacy_cpu(s, 12.));
-    rig.draw();
-    rig.hide(&local);
-    let hidden = count();
-    // The provider uses wall time, independent of the GPUI test clock.
-    std::thread::sleep(Duration::from_millis(2250));
-    assert_eq!(count(), hidden);
-    rig.show();
-    assert_eq!(wait(&mut rig, true).len(), 1);
-    assert!(count() > hidden);
-    eprintln!(
-        "queue polls before hide {hidden}, hidden 0, after show {}",
-        count() - hidden
-    );
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     assert!(rig.vcx.debug_bounds("FleetWorkloads").is_none());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
