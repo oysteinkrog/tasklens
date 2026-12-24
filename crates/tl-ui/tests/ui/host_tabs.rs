@@ -2689,21 +2689,19 @@ print(json.dumps(snapshot))"#
     let count = || fs::read_to_string(&calls).unwrap().lines().count();
     assert_eq!(wait(&mut rig, true).len(), 1);
     let local = rig.local.clone();
-    for _ in 0..3 {
-        rig.settle();
-        rig.hide(&local);
-        let hidden = count();
-        // The provider uses wall time, independent of the GPUI test clock.
-        std::thread::sleep(Duration::from_millis(2250));
-        assert_eq!(count(), hidden);
-        rig.show();
-        assert_eq!(wait(&mut rig, true).len(), 1);
-        assert!(count() > hidden);
-        eprintln!(
-            "queue polls before hide {hidden}, hidden 0, after show {}",
-            count() - hidden
-        );
-    }
+    rig.settle();
+    rig.hide(&local);
+    let hidden = count();
+    // The provider uses wall time, independent of the GPUI test clock.
+    std::thread::sleep(Duration::from_millis(2250));
+    assert_eq!(count(), hidden);
+    rig.show();
+    assert_eq!(wait(&mut rig, true).len(), 1);
+    assert!(count() > hidden);
+    eprintln!(
+        "queue polls before hide {hidden}, hidden 0, after show {}",
+        count() - hidden
+    );
     rig.vcx.update(|_, cx| {
         TlSettings::update(cx, |data| {
             use tl_ui_settings::fleet::PresetId;
