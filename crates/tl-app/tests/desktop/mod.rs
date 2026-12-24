@@ -1,10 +1,13 @@
-//! A private desktop for tests that start the real programs: its own PID namespace, X server
-//! (`Xvfb`), session bus and XDG folders.
+//! A private desktop for tests that start the real programs: its own PID and network namespace,
+//! X server (`Xvfb`), session bus and XDG folders.
 //!
 //! The PID namespace is what makes these tests safe to run on a PC in use. They end processes
 //! through the real window, and inside the namespace the window sees, and can signal, only the
 //! processes the test started. The control groups are read-only in it, because ending an app
 //! writes to them. Everything in it ends with the test.
+//!
+//! X sockets are shared by the whole PC. Here the socket folder is private, and so is the network,
+//! which holds the abstract sockets: a key press from a test cannot reach another display.
 //!
 //! A missing tool fails the test with its name. It never skips: a skipped test reads as a pass.
 //!
@@ -18,6 +21,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// The longest wait for one step. A debug build on a loaded PC needs about 10 s to open.
@@ -26,6 +30,9 @@ pub const STEP: Duration = Duration::from_secs(60);
 const INSIDE: &str = "TASKLENS_TEST_INSIDE";
 /// Path of the file that stands for `/proc/meminfo` inside the namespace, when a test has one.
 const MEMINFO: &str = "TASKLENS_TEST_MEMINFO";
+/// The X display number: another one for each test, because Xvfb writes `/tmp/server-<n>.xkm`.
+const DISPLAY: &str = "TASKLENS_TEST_DISPLAY";
+static STARTED: AtomicU32 = AtomicU32::new(0);
 
 /// Runs `body` in a new PID namespace, by starting this test program again for the one test
 /// `name`. With `own_meminfo`, `/proc/meminfo` in there is a file the test can write
@@ -44,21 +51,31 @@ pub fn in_own_namespace(name: &str, own_meminfo: bool, body: impl FnOnce()) {
     // Control groups are not part of a PID namespace: End task on an app writes `cgroup.kill`,
     // which could end the terminal this test runs in. So they are read-only in here.
     let mut script = "mount --bind /sys/fs/cgroup /sys/fs/cgroup && \
-         mount -o remount,bind,ro,nosuid,nodev,noexec /sys/fs/cgroup && "
+         mount -o remount,bind,ro,nosuid,nodev,noexec /sys/fs/cgroup && \
+         mkdir -p /tmp/.X11-unix && mount -t tmpfs tmpfs /tmp/.X11-unix && "
         .to_owned();
     if own_meminfo {
         script += "mount --bind \"$TASKLENS_TEST_MEMINFO\" /proc/meminfo && \
              mount --bind /dev/null /proc/pressure/memory && ";
     }
     script += "exec setpriv --ambient-caps=-all --inh-caps=-all \"$0\" \"$@\"";
+    let nth = STARTED.fetch_add(1, Ordering::Relaxed);
+    let display = 1000 + (std::process::id().wrapping_mul(8).wrapping_add(nth)) % 50_000;
     let status = Command::new("unshare")
-        .args(["--user", "--map-current-user", "--keep-caps", "--mount"])
+        .args([
+            "--user",
+            "--map-current-user",
+            "--keep-caps",
+            "--net",
+            "--mount",
+        ])
         .args(["--pid", "--fork", "--kill-child", "--mount-proc"])
         .args(["sh", "-c", &script])
         .arg(std::env::current_exe().unwrap())
         .args([name, "--exact", "--nocapture", "--test-threads=1"])
         .env(INSIDE, "1")
         .env(MEMINFO, &meminfo)
+        .env(DISPLAY, format!(":{display}"))
         .status()
         .expect("start unshare (package util-linux)");
     assert!(
@@ -160,10 +177,13 @@ impl Desktop {
             std::fs::create_dir(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let (xvfb, number) = first_line(
+        let display = std::env::var(DISPLAY).expect("a test inside in_own_namespace");
+        // It prints the number once clients can connect. `-noreset`: without it the server starts
+        // over each time its last client leaves, and refuses a program that connects just then.
+        let (xvfb, _) = first_line(
             Command::new("Xvfb")
-                .args(["-displayfd", "1", "-screen", "0", "1600x1000x24"])
-                .args(["-nolisten", "tcp"]),
+                .args([&display, "-displayfd", "1", "-screen", "0", "1600x1000x24"])
+                .args(["-nolisten", "tcp", "-noreset"]),
             "xorg-server-xvfb, xvfb on Ubuntu",
         );
         let (bus, address) = first_line(
@@ -175,7 +195,7 @@ impl Desktop {
         Desktop {
             bus,
             xvfb,
-            display: format!(":{number}"),
+            display,
             address,
             dir,
         }
@@ -198,17 +218,18 @@ impl Desktop {
             // No helper prompts and no system services from here.
             .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bus")
             .env("VK_ICD_FILENAMES", software_vulkan())
-            .env("TASKLENS_LOG", "info")
+            .env("TASKLENS_LOG", "warn")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd
     }
 
-    /// Starts a Tasklens program (`tasklens`, `tasklens-watch`).
+    /// Starts a Tasklens program (`tasklens`, `tasklens-watch`). What it prints as warnings and
+    /// errors goes to the test's own output.
     pub fn program(&self, name: &str, args: &[&str]) -> Proc {
-        let path = program_path(name);
-        Proc(self.command(&path).args(args).spawn().unwrap())
+        let mut cmd = self.command(program_path(name));
+        Proc(cmd.args(args).stderr(Stdio::inherit()).spawn().unwrap())
     }
 
     /// Starts a copy of the system tool `tool` under the process name `name`.
