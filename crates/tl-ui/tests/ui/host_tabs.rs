@@ -1526,6 +1526,56 @@ fn all_disables_host_actions_and_context_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn fleet_heat_render_budget(cx: &mut TestAppContext) {
+    let names = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n",
+    ];
+    let mut rig = boot(cx, &names);
+    rig.vcx.simulate_resize(gpui_kit::size(px(2400.), px(1000.)));
+    let engines: Vec<_> = std::iter::once(rig.local.clone())
+        .chain(names.map(|name| rig.remotes[name].clone()))
+        .collect();
+    for engine in &engines {
+        reconnect_fleet(engine);
+        engine.publish_with(|s| fleet_cpu(s, 10.));
+    }
+    rig.draw();
+    rig.press("ctrl-shift-a");
+    rig.settle();
+    fleet_click(&mut rig, "FleetHeat");
+    let counts = |rig: &Rig| {
+        rig.vcx.read_entity(&rig.main, |main, cx| {
+            let page = main.fleet_page.read(cx);
+            assert!(page.preset().heat);
+            (page.draws, page.drawn_rows(cx))
+        })
+    };
+    let (page, mut rows) = counts(&rig);
+    let mut tabs = rig.tab_views();
+    assert_eq!(rows.len(), 15);
+    assert_eq!(tabs.len(), 15);
+    for tick in 1..=60 {
+        // Every third sample changes only the sequence and sample time.
+        let changed = tick % 3 != 0;
+        let value = 10 + tick - tick / 3;
+        for engine in &engines {
+            engine.publish_with(|s| fleet_cpu(s, value as f32));
+        }
+        rig.draw();
+        let (now, next) = counts(&rig);
+        let current = rig.tab_views();
+        assert_eq!(now, page);
+        for i in 0..15 {
+            assert_eq!(next[i].1.as_ref(), format!("{value}%"));
+            assert_eq!(next[i].0, rows[i].0 + u64::from(changed));
+            assert_eq!(current[i].draws, tabs[i].draws + u64::from(changed));
+        }
+        rows = next;
+        tabs = current;
+    }
+}
+
+#[gpui_kit::test]
 fn all_only_requests_fleet_and_samples_do_not_render_page(cx: &mut TestAppContext) {
     use tl_model::demand::Demand;
     let mut rig = boot(cx, &["home", "office"]);
@@ -2654,6 +2704,18 @@ print(json.dumps(snapshot))"#
     let table = rig.vcx.debug_bounds("FleetRows").unwrap();
     let panel = rig.vcx.debug_bounds("FleetWorkloads").unwrap();
     assert!(line.bottom() <= table.top() && table.bottom() <= panel.top());
+    let count = || fs::read_to_string(&calls).unwrap().lines().count();
+    assert!(wait(&mut rig, true).is_empty());
+    let local = rig.local.clone();
+    rig.hide(&local);
+    let hidden = count();
+    // The provider uses wall time, independent of the GPUI test clock.
+    std::thread::sleep(Duration::from_millis(2250));
+    assert_eq!(count(), hidden);
+    rig.show();
+    assert!(wait(&mut rig, true).is_empty());
+    assert!(count() > hidden);
+    eprintln!("queue polls before hide {hidden}, hidden 0, after show {}", count() - hidden);
     pick_fleet_preset(&mut rig, "FleetPreset-fleet-preset-capacity");
     assert!(rig.vcx.debug_bounds("FleetWorkloads").is_none());
     assert!(rig.vcx.debug_bounds("FleetQueueLine").is_none());
@@ -2668,7 +2730,6 @@ print(json.dumps(snapshot))"#
     assert_eq!(messages.len(), 1);
     assert!(messages[0].starts_with("office · Queue unavailable · Last updated "));
     assert!(messages[0].ends_with(" s ago"));
-    let count = || fs::read_to_string(&calls).unwrap().lines().count();
     assert!(count() >= 2);
     rig.press("ctrl-1");
     let stopped = count();
