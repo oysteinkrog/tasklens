@@ -16,7 +16,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang mold pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libfontconfig1-dev libvulkan1 mesa-vulkan-drivers \
-            dbus xclip xdotool xvfb
+            dbus ripgrep xclip xdotool xvfb
 
       # tl-app's real_window tests run in their own user and PID namespace.
       - name: Allow unprivileged user namespaces
