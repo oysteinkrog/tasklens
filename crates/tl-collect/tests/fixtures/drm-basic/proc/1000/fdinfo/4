@@ -3,4 +3,8 @@ flags:	02100002
 drm-driver:	amdgpu
 drm-client-id:	12
 drm-pdev:	0000:03:00.0
+drm-memory-vram:	2048 KiB
+drm-resident-vram:	2048 KiB
+drm-total-vram:	4 MiB
+drm-resident-gtt:	512
 drm-engine-gfx:	9999 ns
