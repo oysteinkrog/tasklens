@@ -609,8 +609,10 @@ mod tests {
                     .expect("spawn sh"),
             );
             let pid = guard.pid();
+            // The kernel sets the new name first. For a moment after that the environment is empty.
             let execed = wait_for(|| {
                 std::fs::read(format!("/proc/{pid}/comm")).is_ok_and(|c| c == b"sleep\n")
+                    && std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|e| !e.is_empty())
             });
             assert!(execed, "child never ran sleep");
             assert!(guard.0.try_wait().expect("try_wait").is_none());
